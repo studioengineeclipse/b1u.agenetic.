@@ -1,0 +1,195 @@
+/* Host-side per-frame animation for 3D scenes: camera paths, sun, music phase, figures. */
+#include "b1u/choreo.h"
+#include "b1u/scene.h"
+
+#include <string.h>
+
+float b1u_terrain_height(const b1u_scene *s, const uint8_t *perm, float x, float z);
+
+/* exact mirror of gen_terrain_height(detail = 1) so objects sit on the rendered ground */
+float b1u_terrain_height(const b1u_scene *s, const uint8_t *perm, float x, float z) {
+    float sc = s->terrain_scale > 0 ? s->terrain_scale : 0.08f;
+    float X = x * sc, Z = z * sc;
+    switch (s->terrain) {
+    case B1U_TER_NONE:
+    case B1U_TER_PLANE: return 0.0f;
+    case B1U_TER_MOUNTAINS: {
+        float n = fabsf(b1u_fbm2(perm, X, Z, 7));
+        float r = fmaxf(1.0f - 2.2f * n, 0.0f);
+        r *= r;
+        float rad = sqrtf(x * x + z * z);
+        float fall = b1u_smoothstep(4.0f, 28.0f, rad);
+        float lo = b1u_fbm2(perm, X, Z, 3) * 0.15f;
+        return (lo + (r - lo) * fall) * s->terrain_height;
+    }
+    case B1U_TER_DUNES: {
+        float n = b1u_fbm2(perm, X, Z, 7);
+        float w = X * 2.2f + n * 3.0f + Z * 0.7f;
+        float sn = sinf(w) * 0.5f + 0.5f;
+        sn *= sn;
+        return (n * 0.5f + sn) * s->terrain_height;
+    }
+    case B1U_TER_ISLANDS: return b1u_fbm2(perm, X, Z, 7) * s->terrain_height * 2.0f - s->terrain_height * 0.15f;
+    default: return b1u_fbm2(perm, X, Z, 7) * s->terrain_height;
+    }
+}
+
+static void norm3(float *v) {
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l < 1e-9f) return;
+    v[0] /= l;
+    v[1] /= l;
+    v[2] /= l;
+}
+
+static float hn(const uint8_t *perm, float t, float k) { return b1u_noise2(perm, t, k); }
+
+void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
+    float *U = f->uniforms;
+    float dur = s->duration > 0 ? s->duration : 10.0f;
+    U[B1U_U_TIME] = t;
+    U[B1U_U_FRAME] = (float)frame;
+    U[B1U_U_DUR] = dur;
+    U[B1U_U_PROGRESS] = t / dur;
+    U[B1U_U_FPS] = s->fps;
+    float bpm = s->tempo > 0 ? s->tempo : 120.0f;
+    float beats = t * bpm / 60.0f;
+    U[B1U_U_BEAT] = beats - floorf(beats);
+    U[B1U_U_BAR] = beats / 4.0f - floorf(beats / 4.0f);
+    U[B1U_U_KICK] = expf(-U[B1U_U_BEAT] * 7.0f);
+    float sd[3] = {s->sun_dir[0], s->sun_dir[1], s->sun_dir[2]};
+    norm3(sd);
+    U[B1U_U_SUNX] = sd[0];
+    U[B1U_U_SUNY] = sd[1];
+    U[B1U_U_SUNZ] = sd[2];
+
+    float cam[3], tgt[3];
+    memcpy(cam, s->cam_pos, sizeof cam);
+    memcpy(tgt, s->cam_target, sizeof tgt);
+    float spd = s->cam_speed > 0 ? s->cam_speed : 1.0f;
+    float dist = s->cam_dist > 0 ? s->cam_dist : 8.0f;
+    float shake = s->shake;
+    if (s->nfigures > 0) {
+        b1u_choreo ch;
+        b1u_choreo_plan(&ch, s->seed, dur, s->music_energy / 3.0f, s->arena_center);
+        float J[2][16][3], cen[3], ax, pd;
+        b1u_choreo_pose(&ch, t, J, cen, &ax, &pd);
+        for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
+            float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
+            for (int j = 0; j < 16; j++) {
+                int base = B1U_R3_FIG + (fg * B1U_FIG_JOINTS + j) * 3;
+                /* scale around the figure's ground point */
+                float gx = J[fg][0][0], gz = J[fg][0][2];
+                U[base + 0] = gx + (J[fg][j][0] - gx) * hs;
+                U[base + 1] = J[fg][j][1] * hs + s->arena_center[1];
+                U[base + 2] = gz + (J[fg][j][2] - gz) * hs;
+            }
+        }
+        /* fight camera: follows the pair perpendicular to their axis, lagging slightly */
+        float th_l;
+        {
+            float J2[2][16][3], c2[3], pd2;
+            b1u_choreo_pose(&ch, t - 0.35f, J2, c2, &th_l, &pd2);
+            cen[0] = 0.65f * cen[0] + 0.35f * c2[0];
+            cen[2] = 0.65f * cen[2] + 0.35f * c2[2];
+        }
+        float yaw = th_l + B1U_PI * 0.5f + 0.42f * sinf(t * 0.23f + (float)(s->seed % 7)) + 0.15f * sinf(t * 0.61f);
+        float cd = 3.7f + 0.7f * sinf(t * 0.17f + 1.0f) + 0.35f * pd;
+        float ch_h = 1.15f + 0.35f * sinf(t * 0.29f + 2.0f);
+        if (s->cam_motion == B1U_CAM_CRANE) ch_h += 1.2f;
+        cam[0] = cen[0] + cosf(yaw) * cd;
+        cam[2] = cen[2] + sinf(yaw) * cd;
+        cam[1] = cen[1] + ch_h + s->arena_center[1];
+        tgt[0] = cen[0];
+        tgt[1] = cen[1] + 1.0f + s->arena_center[1];
+        tgt[2] = cen[2];
+        /* impact shake from landed hits */
+        for (int i = 0; i < ch.ncontact; i++) {
+            float dt = t - ch.contact[i].t;
+            if (dt < 0 || dt > 0.5f) continue;
+            float k = ch.contact[i].kind == B1U_CONTACT_HIT ? 0.06f : (ch.contact[i].kind == B1U_CONTACT_BLOCKED ? 0.02f : 0.0f);
+            shake += k * expf(-dt * 10.0f) * 8.0f;
+        }
+    } else {
+        switch (s->cam_motion) {
+        case B1U_CAM_ORBIT: {
+            float a = t * 0.25f * spd + atan2f(cam[2] - tgt[2], cam[0] - tgt[0]);
+            float r = sqrtf((cam[0] - tgt[0]) * (cam[0] - tgt[0]) + (cam[2] - tgt[2]) * (cam[2] - tgt[2]));
+            cam[0] = tgt[0] + cosf(a) * r;
+            cam[2] = tgt[2] + sinf(a) * r;
+            break;
+        }
+        case B1U_CAM_DOLLY: {
+            float k = b1u_smoothstep(0, 1, t / dur) * 0.45f * spd;
+            for (int i = 0; i < 3; i++) cam[i] = cam[i] + (tgt[i] - cam[i]) * k;
+            break;
+        }
+        case B1U_CAM_PAN: {
+            float a = (t / dur - 0.5f) * 0.7f * spd;
+            float dx = tgt[0] - cam[0], dz = tgt[2] - cam[2];
+            tgt[0] = cam[0] + dx * cosf(a) - dz * sinf(a);
+            tgt[2] = cam[2] + dx * sinf(a) + dz * cosf(a);
+            break;
+        }
+        case B1U_CAM_CRANE: {
+            float k = b1u_smoothstep(0, 1, t / dur);
+            cam[1] = cam[1] * 0.35f + k * cam[1] * 1.3f + 0.3f;
+            break;
+        }
+        case B1U_CAM_FLY: {
+            float fwd[3] = {tgt[0] - cam[0], 0, tgt[2] - cam[2]};
+            norm3(fwd);
+            float d = t * 3.2f * spd;
+            cam[0] += fwd[0] * d;
+            cam[2] += fwd[2] * d;
+            tgt[0] += fwd[0] * d;
+            tgt[2] += fwd[2] * d;
+            if (s->terrain != B1U_TER_NONE) {
+                float g = b1u_terrain_height(s, f->perm, cam[0], cam[2]);
+                float g2 = b1u_terrain_height(s, f->perm, cam[0] + fwd[0] * 6, cam[2] + fwd[2] * 6);
+                float base = fmaxf(fmaxf(g, g2), s->water ? s->water_level : -1e9f);
+                float minh = base + 2.5f;
+                if (cam[1] < minh) {
+                    tgt[1] += minh - cam[1];
+                    cam[1] = minh;
+                }
+            }
+            cam[0] += sinf(t * 0.4f) * 0.8f;
+            break;
+        }
+        case B1U_CAM_HANDHELD: shake += 0.03f; break;
+        default: break;
+        }
+        (void)dist;
+    }
+    if (shake > 0) {
+        cam[0] += hn(f->perm, t * 2.1f, 1.3f) * shake;
+        cam[1] += hn(f->perm, t * 2.3f, 7.1f) * shake;
+        tgt[0] += hn(f->perm, t * 1.7f, 3.3f) * shake * 0.6f;
+        tgt[1] += hn(f->perm, t * 1.9f, 9.7f) * shake * 0.6f;
+    }
+    U[B1U_U_CAMX] = cam[0];
+    U[B1U_U_CAMY] = cam[1];
+    U[B1U_U_CAMZ] = cam[2];
+    U[B1U_U_TGTX] = tgt[0];
+    U[B1U_U_TGTY] = tgt[1];
+    U[B1U_U_TGTZ] = tgt[2];
+    float fw[3] = {tgt[0] - cam[0], tgt[1] - cam[1], tgt[2] - cam[2]};
+    norm3(fw);
+    float up[3] = {0, 1, 0};
+    float rt[3] = {fw[1] * up[2] - fw[2] * up[1], fw[2] * up[0] - fw[0] * up[2], fw[0] * up[1] - fw[1] * up[0]};
+    norm3(rt);
+    float uu[3] = {rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0]};
+    U[B1U_R3_RX] = rt[0];
+    U[B1U_R3_RY] = rt[1];
+    U[B1U_R3_RZ] = rt[2];
+    U[B1U_R3_UX] = uu[0];
+    U[B1U_R3_UY] = uu[1];
+    U[B1U_R3_UZ] = uu[2];
+    U[B1U_R3_FX] = fw[0];
+    U[B1U_R3_FY] = fw[1];
+    U[B1U_R3_FZ] = fw[2];
+    float fov = s->fov > 0 ? s->fov : 50.0f;
+    U[B1U_U_FOV] = fov;
+    U[B1U_R3_FL] = 1.0f / tanf(fov * B1U_PI / 360.0f);
+}

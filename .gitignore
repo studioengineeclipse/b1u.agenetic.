@@ -1,0 +1,9 @@
+build/
+bin/
+*.o
+*.d
+/out/
+*.avi
+*.y4m
+/b1u.png
+/b1u.wav

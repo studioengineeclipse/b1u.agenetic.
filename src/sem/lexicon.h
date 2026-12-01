@@ -1,0 +1,40 @@
+/* B1U semantic lexicon: words -> concept bindings. */
+#ifndef B1U_LEXICON_H
+#define B1U_LEXICON_H
+
+enum {
+    L_NONE = 0, L_STOP, L_COLOR, L_SHAPE, L_COMP, L_MAT, L_SKY, L_TER, L_WATER, L_STYLE, L_CAM, L_WX, L_MOOD, L_ANIM,
+    L_NUM, L_SIZE, L_MOTION, L_FIGHT, L_PERSON, L_FOG, L_CLOUD, L_SPEED, L_ARRANGE, L_FAMILY, L_QUALITY, L_ADJ,
+    L_SNOW, L_SPACE, L_VOICE
+};
+
+/* composites (start after primitive shapes) */
+enum {
+    C_TREE = 100, C_PINE, C_PALM, C_HOUSE, C_TOWER, C_CASTLE, C_TORII, C_LIGHTHOUSE, C_CITY, C_FOREST, C_SNOWMAN,
+    C_MUSHROOM, C_PLANET, C_ROBOT, C_ARCH, C_PILLARS, C_CRYSTALS, C_ROCKS, C_LANTERN, C_CAR, C_BOAT, C_PYRAMIDS,
+    C_SCULPTURE, C_PAGODA, C_MONOLITH, C_SPIRAL, C_FLOWER, C_TABLE, C_BRIDGE, C_WINDMILL, C_MOON, C_STAIRS
+};
+
+enum {
+    M_GOLD = 0, M_SILVER, M_CHROME, M_COPPER, M_BRONZE, M_METAL, M_GLASS, M_ICE, M_STONE, M_MARBLE, M_WOOD,
+    M_PLASTIC, M_RUBBER, M_CERAMIC, M_GLOW, M_NEON, M_LAVA, M_CRYSTAL, M_CHECKER, M_STRIPED, M_GRID, M_CONCRETE,
+    M_VELVET, M_PAPER, M_MATTE, M_GLOSSY, M_RUSTY, M_JADE, M_PEARL, M_COUNT
+};
+
+enum { MOOD_CALM = 0, MOOD_DRAMATIC, MOOD_DARK, MOOD_CHEERFUL, MOOD_MYSTERIOUS, MOOD_DREAMY, MOOD_EERIE, MOOD_EPIC,
+       MOOD_COZY, MOOD_LONELY, MOOD_ENERGETIC, MOOD_ROMANTIC };
+
+enum { ARR_AUTO = 0, ARR_ROW, ARR_CIRCLE, ARR_STACK, ARR_GRID, ARR_SCATTER };
+
+typedef struct {
+    const char *w;
+    int cat;
+    int a;
+    float f0, f1, f2;
+} b1u_lex;
+
+const b1u_lex *b1u_lex_find(const char *word);
+int b1u_lex_count(void);
+const b1u_lex *b1u_lex_at(int i);
+
+#endif

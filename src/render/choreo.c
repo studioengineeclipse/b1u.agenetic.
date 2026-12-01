@@ -1,0 +1,379 @@
+#include "b1u/choreo.h"
+
+#include <string.h>
+
+static const char *names[B1U_ACT_COUNT] = {"jab", "cross", "hook", "uppercut", "front-kick", "round-kick", "low-kick",
+                                           "knee", "sweep", "elbow", "slip", "duck", "block", "parry", "check",
+                                           "step-back", "step-in", "circle", "hit-react"};
+
+const char *b1u_action_name(int a) { return (a >= 0 && a < B1U_ACT_COUNT) ? names[a] : "?"; }
+
+static const float act_dur[B1U_ACT_COUNT] = {0.30f, 0.40f, 0.44f, 0.42f, 0.62f, 0.74f, 0.55f, 0.50f, 0.72f, 0.40f,
+                                             0.38f, 0.46f, 0.40f, 0.32f, 0.46f, 0.42f, 0.32f, 0.60f, 0.48f};
+/* 0 high, 1 mid, 2 low */
+static const int act_level[10] = {0, 0, 0, 0, 1, 0, 2, 1, 2, 0};
+static const float act_contact[10] = {0.40f, 0.42f, 0.45f, 0.45f, 0.5f, 0.52f, 0.5f, 0.45f, 0.55f, 0.42f};
+static const float act_lunge[10] = {0.16f, 0.2f, 0.14f, 0.16f, 0.0f, 0.04f, 0.08f, 0.32f, 0.1f, 0.28f};
+
+static void add_ev(b1u_choreo *c, int who, int type, float t0, float dur, float side, float amount) {
+    if (c->nev >= B1U_CHOREO_MAXEV) return;
+    b1u_cevent *e = &c->ev[c->nev++];
+    e->who = who;
+    e->type = type;
+    e->t0 = t0;
+    e->dur = dur;
+    e->side = side;
+    e->amount = amount;
+}
+
+static int pick_attack(b1u_rng *r, int last1, int last2, float energy) {
+    static const float w[10] = {1.6f, 1.4f, 1.1f, 0.8f, 0.8f, 0.9f, 0.9f, 0.6f, 0.35f, 0.6f};
+    for (int tries = 0; tries < 16; tries++) {
+        float tot = 0;
+        for (int i = 0; i < 10; i++) tot += w[i] * (i >= 4 ? 0.7f + energy * 0.6f : 1.0f);
+        float x = (float)b1u_rng_unit(r) * tot;
+        int a = 9;
+        for (int i = 0; i < 10; i++) {
+            x -= w[i] * (i >= 4 ? 0.7f + energy * 0.6f : 1.0f);
+            if (x <= 0) { a = i; break; }
+        }
+        if (a != last1 && a != last2) return a;
+    }
+    return (last1 + 3) % 10;
+}
+
+void b1u_choreo_plan(b1u_choreo *c, uint64_t seed, float duration, float energy, const float arena[3]) {
+    memset(c, 0, sizeof *c);
+    b1u_rng r;
+    b1u_rng_seed(&r, seed ^ 0xC0EB47ULL);
+    c->duration = duration;
+    c->theta0 = b1u_rng_range(&r, -0.6f, 0.6f);
+    if (arena) memcpy(c->base, arena, sizeof c->base);
+    float speed = 0.85f + 0.5f * b1u_clampf(energy, 0, 1);
+    float t = -0.32f + b1u_rng_range(&r, 0.0f, 0.12f); /* already mid-exchange at t = 0 */
+    int att = b1u_rng_int(&r, 0, 1);
+    int last[2][2] = {{-1, -1}, {-1, -1}};
+    while (t < duration + 0.8f && c->nev < B1U_CHOREO_MAXEV - 8) {
+        int a = pick_attack(&r, last[att][0], last[att][1], energy);
+        last[att][1] = last[att][0];
+        last[att][0] = a;
+        float d = act_dur[a] / speed * b1u_rng_range(&r, 0.9f, 1.1f);
+        float side = b1u_rng_unit(&r) < 0.5 ? -1.0f : 1.0f;
+        add_ev(c, att, a, t, d, side, act_lunge[a]);
+        float tc = t + d * act_contact[a];
+        int def = 1 - att;
+        int lvl = act_level[a];
+        float x = (float)b1u_rng_unit(&r);
+        int resp;
+        if (lvl == 0) resp = x < 0.34f ? B1U_ACT_SLIP : (x < 0.52f ? B1U_ACT_DUCK : (x < 0.78f ? B1U_ACT_BLOCK : B1U_ACT_PARRY));
+        else if (lvl == 1) resp = x < 0.4f ? B1U_ACT_BLOCK : (x < 0.8f ? B1U_ACT_STEPBACK : B1U_ACT_PARRY);
+        else resp = x < 0.55f ? B1U_ACT_CHECK : B1U_ACT_STEPBACK;
+        float rs = t + d * b1u_rng_range(&r, 0.06f, 0.2f);
+        float rd = act_dur[resp] / speed;
+        add_ev(c, def, resp, rs, rd, -side, resp == B1U_ACT_STEPBACK ? 0.32f : 0.0f);
+        int kind;
+        if (b1u_rng_unit(&r) < 0.12f + 0.08f * energy) {
+            kind = B1U_CONTACT_HIT;
+            add_ev(c, def, B1U_ACT_HITREACT, tc - 0.02f, act_dur[B1U_ACT_HITREACT] / speed, side, 0.3f);
+        } else if (resp == B1U_ACT_SLIP || resp == B1U_ACT_DUCK || resp == B1U_ACT_STEPBACK) kind = B1U_CONTACT_MISS;
+        else if (resp == B1U_ACT_PARRY) kind = B1U_CONTACT_PARRY;
+        else kind = B1U_CONTACT_BLOCKED;
+        if (c->ncontact < B1U_CHOREO_MAXC) {
+            b1u_contact *ct = &c->contact[c->ncontact++];
+            ct->t = tc;
+            ct->kind = kind;
+            ct->attacker = att;
+            ct->action = a;
+        }
+        /* pair-level motion: pressure pushes the pair, occasional circling */
+        add_ev(c, 3, B1U_ACT_STEPIN, t + d * 0.1f, d * 0.9f, att == 0 ? 1.0f : -1.0f, b1u_rng_range(&r, 0.12f, 0.3f));
+        if (b1u_rng_unit(&r) < 0.35f)
+            add_ev(c, 2, B1U_ACT_CIRCLE, t + d * 0.3f, 0.7f, b1u_rng_unit(&r) < 0.5f ? -1.0f : 1.0f,
+                   b1u_rng_range(&r, 0.25f, 0.6f));
+        /* combo or counter — the next action always begins before this one ends */
+        if (b1u_rng_unit(&r) < 0.28f) {
+            t = t + d * b1u_rng_range(&r, 0.5f, 0.65f);
+        } else {
+            float ct = t + d * b1u_rng_range(&r, 0.52f, 0.78f);
+            if (ct < rs + rd * 0.45f) ct = rs + rd * 0.45f;
+            if (ct > t + d * 0.95f) ct = t + d * 0.95f;
+            t = ct;
+            att = def;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ easing */
+static float ease_out3(float x) { x = b1u_saturate(x); float y = 1.0f - x; return 1.0f - y * y * y; }
+static float ease_io3(float x) {
+    x = b1u_saturate(x);
+    return x < 0.5f ? 4 * x * x * x : 1 - powf(-2 * x + 2, 3) / 2;
+}
+static float strike_env(float u) {
+    if (u <= 0 || u >= 1) return 0;
+    const float a = 0.12f, cpk = 0.42f, d = 0.55f;
+    if (u < a) return -0.12f * ease_io3(u / a);
+    if (u < cpk) return -0.12f + 1.12f * ease_out3((u - a) / (cpk - a));
+    if (u < d) return 1.0f;
+    return 1.0f - ease_io3((u - d) / (1 - d));
+}
+static float def_env(float u) {
+    if (u <= 0 || u >= 1) return 0;
+    return b1u_smoothstep(0, 0.28f, u) * (1.0f - b1u_smoothstep(0.68f, 1.0f, u));
+}
+static float bump(float u) {
+    if (u <= 0 || u >= 1) return 0;
+    return sinf(B1U_PI * u);
+}
+static float prog(const b1u_cevent *e, float t) { return (t - e->t0) / e->dur; }
+
+static float theta_at(const b1u_choreo *c, float t) {
+    float th = c->theta0 + 0.05f * t;
+    for (int i = 0; i < c->nev; i++) {
+        const b1u_cevent *e = &c->ev[i];
+        if (e->who != 2 || t < e->t0) continue;
+        th += e->side * e->amount * ease_io3(prog(e, t));
+    }
+    return th;
+}
+
+/* ------------------------------------------------------------------ IK + pose */
+typedef struct { float x, y, z; } f3;
+static f3 f3m(float x, float y, float z) { f3 v = {x, y, z}; return v; }
+static f3 add3(f3 a, f3 b) { return f3m(a.x + b.x, a.y + b.y, a.z + b.z); }
+static f3 sub3(f3 a, f3 b) { return f3m(a.x - b.x, a.y - b.y, a.z - b.z); }
+static f3 scl3(f3 a, float s) { return f3m(a.x * s, a.y * s, a.z * s); }
+static float dot3(f3 a, f3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static float len3(f3 a) { return sqrtf(dot3(a, a)); }
+static f3 lerp3(f3 a, f3 b, float t) { return add3(a, scl3(sub3(b, a), t)); }
+static f3 bez3(f3 a, f3 c, f3 b, float t) { return lerp3(lerp3(a, c, t), lerp3(c, b, t), t); }
+static f3 roty(f3 v, float a) {
+    float c = cosf(a), s = sinf(a);
+    return f3m(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+static void ik2(f3 root, f3 target, float la, float lb, f3 pole, f3 *mid, f3 *end) {
+    f3 d = sub3(target, root);
+    float dl = len3(d);
+    if (dl < 1e-5f) { d = f3m(0, -1, 0); dl = 1e-5f; }
+    f3 dir = scl3(d, 1.0f / dl);
+    float lo = fabsf(la - lb) + 1e-3f, hi = la + lb - 1e-3f;
+    float L = b1u_clampf(dl, lo, hi);
+    float ca = (la * la + L * L - lb * lb) / (2 * la * L);
+    ca = b1u_clampf(ca, -1, 1);
+    float sa = sqrtf(1 - ca * ca);
+    f3 pp = sub3(pole, scl3(dir, dot3(pole, dir)));
+    float pl = len3(pp);
+    if (pl < 1e-5f) pp = f3m(0, 0, 1); else pp = scl3(pp, 1.0f / pl);
+    *mid = add3(root, add3(scl3(dir, la * ca), scl3(pp, la * sa)));
+    *end = add3(root, scl3(dir, L));
+}
+
+typedef struct {
+    f3 pel, chest_off, head_off, hand[2], foot[2];
+    float twist, lean;
+    int hand_set[2];
+} body_acc;
+
+static void apply_action(const b1u_cevent *e, float u, body_acc *B, const f3 guard_hand[2], const f3 guard_foot[2]) {
+    float s = strike_env(u), d = def_env(u);
+    float side = e->side;
+    int lead = 0, rear = 1; /* left (0) leads */
+    switch (e->type) {
+    case B1U_ACT_JAB:
+        B->hand[lead] = add3(B->hand[lead], scl3(sub3(f3m(-0.04f, 1.47f, 0.78f), guard_hand[lead]), s));
+        B->twist += 0.12f * s;
+        B->pel.z += 0.05f * s;
+        break;
+    case B1U_ACT_CROSS:
+        B->hand[rear] = add3(B->hand[rear], scl3(sub3(f3m(-0.03f, 1.47f, 0.8f), guard_hand[rear]), s));
+        B->twist -= 0.75f * s;
+        B->lean += 0.09f * s;
+        B->pel.z += 0.06f * s;
+        break;
+    case B1U_ACT_HOOK: {
+        int h = side > 0 ? lead : rear;
+        f3 tip = h == lead ? f3m(0.12f, 1.44f, 0.5f) : f3m(-0.12f, 1.44f, 0.5f);
+        f3 ctl = h == lead ? f3m(-0.55f, 1.46f, 0.42f) : f3m(0.55f, 1.46f, 0.42f);
+        f3 p = bez3(guard_hand[h], ctl, tip, b1u_saturate(s));
+        B->hand[h] = add3(B->hand[h], sub3(p, guard_hand[h]));
+        B->twist += (h == lead ? 0.55f : -0.65f) * s;
+        break;
+    }
+    case B1U_ACT_UPPER: {
+        f3 p = bez3(guard_hand[rear], f3m(0.12f, 0.98f, 0.32f), f3m(0.0f, 1.62f, 0.52f), b1u_saturate(s));
+        B->hand[rear] = add3(B->hand[rear], sub3(p, guard_hand[rear]));
+        B->pel.y += -0.07f * bump(b1u_saturate(u * 2.0f)) + 0.03f * s;
+        B->twist -= 0.4f * s;
+        break;
+    }
+    case B1U_ACT_ELBOW:
+        B->hand[lead] = add3(B->hand[lead], scl3(sub3(f3m(0.05f, 1.52f, 0.3f), guard_hand[lead]), s));
+        B->twist += 0.7f * s;
+        B->pel.z += 0.08f * s;
+        break;
+    case B1U_ACT_FRONTKICK: {
+        f3 p = bez3(guard_foot[rear], f3m(0.08f, 0.72f, 0.18f), f3m(0.04f, 0.98f, 0.92f), b1u_saturate(s));
+        B->foot[rear] = add3(B->foot[rear], sub3(p, guard_foot[rear]));
+        B->lean -= 0.14f * s;
+        B->pel.z -= 0.04f * s;
+        break;
+    }
+    case B1U_ACT_ROUNDKICK: {
+        f3 p = bez3(guard_foot[rear], f3m(0.75f, 0.85f, 0.05f), f3m(-0.15f, 1.28f, 0.82f), b1u_saturate(s));
+        B->foot[rear] = add3(B->foot[rear], sub3(p, guard_foot[rear]));
+        B->twist -= 1.05f * s;
+        B->chest_off.x -= 0.14f * s;
+        B->lean -= 0.08f * s;
+        B->hand[rear] = add3(B->hand[rear], scl3(f3m(0.18f, -0.35f, -0.1f), s));
+        break;
+    }
+    case B1U_ACT_LOWKICK: {
+        f3 p = bez3(guard_foot[rear], f3m(0.55f, 0.32f, 0.08f), f3m(-0.15f, 0.45f, 0.78f), b1u_saturate(s));
+        B->foot[rear] = add3(B->foot[rear], sub3(p, guard_foot[rear]));
+        B->twist -= 0.75f * s;
+        break;
+    }
+    case B1U_ACT_KNEE: {
+        f3 p = f3m(0.05f, 0.38f, 0.12f);
+        B->foot[rear] = add3(B->foot[rear], scl3(sub3(p, guard_foot[rear]), s));
+        B->pel.z += 0.1f * s;
+        B->hand[0] = add3(B->hand[0], scl3(sub3(f3m(-0.1f, 1.3f, 0.5f), guard_hand[0]), s));
+        B->hand[1] = add3(B->hand[1], scl3(sub3(f3m(0.1f, 1.3f, 0.5f), guard_hand[1]), s));
+        break;
+    }
+    case B1U_ACT_SWEEP: {
+        float lowr = def_env(u);
+        B->pel.y -= 0.36f * lowr;
+        f3 p = bez3(guard_foot[lead], f3m(-0.8f, 0.03f, 0.25f), f3m(0.25f, 0.03f, 0.95f), b1u_saturate(s));
+        B->foot[lead] = add3(B->foot[lead], sub3(p, guard_foot[lead]));
+        B->twist += 0.9f * s;
+        B->hand[rear] = add3(B->hand[rear], scl3(sub3(f3m(0.35f, 0.25f, -0.05f), guard_hand[rear]), lowr));
+        break;
+    }
+    case B1U_ACT_SLIP:
+        B->pel.x += side * 0.1f * d;
+        B->chest_off.x += side * 0.17f * d;
+        B->chest_off.y -= 0.06f * d;
+        B->twist += side * 0.25f * d;
+        break;
+    case B1U_ACT_DUCK:
+        B->pel.y -= 0.27f * d;
+        B->lean += 0.24f * d;
+        break;
+    case B1U_ACT_BLOCK:
+        B->hand[0] = add3(B->hand[0], scl3(sub3(f3m(-0.11f, 1.63f, 0.24f), guard_hand[0]), d));
+        B->hand[1] = add3(B->hand[1], scl3(sub3(f3m(0.11f, 1.63f, 0.22f), guard_hand[1]), d));
+        B->lean -= 0.04f * d;
+        break;
+    case B1U_ACT_PARRY:
+        B->hand[lead] = add3(B->hand[lead], scl3(sub3(f3m(0.22f, 1.46f, 0.42f), guard_hand[lead]), d));
+        B->twist += 0.2f * d;
+        break;
+    case B1U_ACT_CHECK:
+        B->foot[lead] = add3(B->foot[lead], scl3(sub3(f3m(-0.1f, 0.46f, 0.32f), guard_foot[lead]), d));
+        B->lean -= 0.05f * d;
+        break;
+    case B1U_ACT_STEPBACK: {
+        float bb = bump(u);
+        B->foot[0].y += 0.07f * bb;
+        B->lean -= 0.06f * bb;
+        break;
+    }
+    case B1U_ACT_HITREACT: {
+        float h = def_env(u);
+        B->lean -= 0.24f * h;
+        B->head_off.z -= 0.08f * h;
+        B->twist += side * 0.35f * h;
+        B->pel.z -= 0.08f * h;
+        break;
+    }
+    default: break;
+    }
+}
+
+void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float center[3], float *axis_angle,
+                     float *pair_dist) {
+    float th = theta_at(c, t);
+    f3 cen = f3m(c->base[0], c->base[1], c->base[2]);
+    float dist = 1.18f;
+    for (int i = 0; i < c->nev; i++) {
+        const b1u_cevent *e = &c->ev[i];
+        if (t < e->t0) continue;
+        float u = prog(e, t);
+        if (e->who == 3) {
+            float th0 = theta_at(c, e->t0);
+            f3 dir = f3m(cosf(th0), 0, sinf(th0));
+            cen = add3(cen, scl3(dir, e->side * e->amount * ease_io3(u)));
+        } else if (e->who < 2 && u < 1) {
+            if (e->type < 10) dist -= e->amount * bump(u);
+            if (e->type == B1U_ACT_STEPBACK || e->type == B1U_ACT_HITREACT) dist += e->amount * bump(u);
+        }
+    }
+    /* keep the pair loosely inside the arena */
+    f3 rel = sub3(cen, f3m(c->base[0], c->base[1], c->base[2]));
+    float rl = len3(rel);
+    if (rl > 3.5f) cen = add3(f3m(c->base[0], c->base[1], c->base[2]), scl3(rel, 3.5f / rl * (1.0f + 0.15f * tanhf(rl - 3.5f))));
+    dist = b1u_clampf(dist, 0.78f, 2.2f);
+    f3 F = f3m(cosf(th), 0, sinf(th));
+    for (int fig = 0; fig < 2; fig++) {
+        f3 Ff = fig == 0 ? F : scl3(F, -1.0f);
+        f3 Rv = f3m(-Ff.z, 0, Ff.x);
+        f3 root = add3(cen, scl3(F, fig == 0 ? -dist * 0.5f : dist * 0.5f));
+        f3 gh[2] = {f3m(-0.12f, 1.42f, 0.30f), f3m(0.10f, 1.46f, 0.17f)};
+        f3 gf[2] = {f3m(-0.13f, 0.0f, 0.24f), f3m(0.16f, 0.0f, -0.22f)};
+        body_acc B;
+        memset(&B, 0, sizeof B);
+        B.pel = f3m(0, 0.92f + 0.014f * sinf(t * 7.3f + fig * 1.7f), 0);
+        B.hand[0] = gh[0];
+        B.hand[1] = gh[1];
+        B.foot[0] = gf[0];
+        B.foot[1] = gf[1];
+        B.twist = 0.32f;
+        B.lean = 0.05f;
+        for (int i = 0; i < c->nev; i++) {
+            const b1u_cevent *e = &c->ev[i];
+            if (e->who != fig || t < e->t0) continue;
+            float u = prog(e, t);
+            if (u >= 1) continue;
+            apply_action(e, u, &B, gh, gf);
+        }
+        /* guard breathing on the hands */
+        B.hand[0].y += 0.01f * sinf(t * 5.1f + fig);
+        B.hand[1].y += 0.01f * sinf(t * 4.7f + fig + 1);
+        f3 pel = B.pel;
+        float tp = B.twist * 0.55f, tc = B.twist;
+        f3 chest = add3(pel, f3m(B.chest_off.x, 0.42f + B.chest_off.y, B.lean * 0.9f));
+        f3 neck = add3(chest, f3m(B.chest_off.x * 0.3f, 0.17f, B.lean * 0.35f));
+        f3 head = add3(neck, f3m(B.head_off.x, 0.115f, B.lean * 0.3f + B.head_off.z));
+        f3 lsh = add3(chest, roty(f3m(-0.19f, 0.03f, 0), tc));
+        f3 rsh = add3(chest, roty(f3m(0.19f, 0.03f, 0), tc));
+        f3 lhip = add3(pel, roty(f3m(-0.1f, -0.05f, 0), tp));
+        f3 rhip = add3(pel, roty(f3m(0.1f, -0.05f, 0), tp));
+        f3 shift = add3(sub3(pel, f3m(0, 0.92f, 0)), B.chest_off);
+        f3 hl = add3(B.hand[0], shift), hr = add3(B.hand[1], shift);
+        f3 lel, rel2, lha, rha;
+        ik2(lsh, hl, 0.29f, 0.27f, f3m(-0.7f, -1.0f, -0.35f), &lel, &lha);
+        ik2(rsh, hr, 0.29f, 0.27f, f3m(0.7f, -1.0f, -0.35f), &rel2, &rha);
+        f3 fl = B.foot[0], fr = B.foot[1];
+        fl.y = fmaxf(fl.y, 0.0f) + 0.05f;
+        fr.y = fmaxf(fr.y, 0.0f) + 0.05f;
+        f3 lkn, rkn, lft, rft;
+        ik2(lhip, fl, 0.45f, 0.44f, f3m(-0.15f, 0.25f, 1.0f), &lkn, &lft);
+        ik2(rhip, fr, 0.45f, 0.44f, f3m(0.15f, 0.25f, 1.0f), &rkn, &rft);
+        f3 loc[16] = {pel, chest, neck, head, lsh, lel, lha, rsh, rel2, rha, lhip, lkn, lft, rhip, rkn, rft};
+        for (int j = 0; j < 16; j++) {
+            f3 w = add3(root, add3(add3(scl3(Rv, loc[j].x), f3m(0, loc[j].y, 0)), scl3(Ff, loc[j].z)));
+            joints[fig][j][0] = w.x;
+            joints[fig][j][1] = w.y;
+            joints[fig][j][2] = w.z;
+        }
+    }
+    if (center) {
+        center[0] = cen.x;
+        center[1] = cen.y;
+        center[2] = cen.z;
+    }
+    if (axis_angle) *axis_angle = th;
+    if (pair_dist) *pair_dist = dist;
+}

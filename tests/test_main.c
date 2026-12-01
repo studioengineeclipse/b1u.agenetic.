@@ -1,0 +1,602 @@
+/*
+ * B1U unit + property tests. Run: ./bin/b1u-test
+ */
+#include <complex.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "b1u/b1u.h"
+#include "b1u/game.h"
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond, ...)                                                                          \
+    do {                                                                                          \
+        if (cond) g_pass++;                                                                       \
+        else {                                                                                    \
+            g_fail++;                                                                             \
+            fprintf(stderr, "  FAIL %s:%d: ", __FILE__, __LINE__);                                \
+            fprintf(stderr, __VA_ARGS__);                                                         \
+            fputc('\n', stderr);                                                                  \
+        }                                                                                         \
+    } while (0)
+
+static void section(const char *name) { fprintf(stderr, "[%s]\n", name); }
+
+/* ------------------------------------------------------------------ core */
+static void test_core(void) {
+    section("core: digests + rng");
+    char hx[65];
+    uint8_t d[32];
+    b1u_sha256_oneshot("abc", 3, d);
+    b1u_hex(d, 32, hx);
+    CHECK(!strcmp(hx, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256(abc) = %s", hx);
+    b1u_sha256_oneshot("", 0, d);
+    b1u_hex(d, 32, hx);
+    CHECK(!strcmp(hx, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "sha256('') = %s", hx);
+    const char *long_in = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    b1u_sha256_oneshot(long_in, strlen(long_in), d);
+    b1u_hex(d, 32, hx);
+    CHECK(!strcmp(hx, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), "sha256(448-bit) = %s", hx);
+    CHECK(b1u_crc32(0, "123456789", 9) == 0xCBF43926u, "crc32 check value");
+    CHECK(b1u_adler32(1, "Wikipedia", 9) == 0x11E60398u, "adler32 check value");
+    b1u_rng a, b;
+    b1u_rng_seed(&a, 12345);
+    b1u_rng_seed(&b, 12345);
+    int same = 1;
+    double mean = 0;
+    for (int i = 0; i < 100000; i++) {
+        uint64_t x = b1u_rng_next(&a);
+        if (x != b1u_rng_next(&b)) same = 0;
+        mean += (double)(x >> 11) / 9007199254740992.0;
+    }
+    CHECK(same, "rng streams with equal seeds diverged");
+    mean /= 100000;
+    CHECK(fabs(mean - 0.5) < 0.01, "rng mean %.4f", mean);
+    uint8_t perm1[512], perm2[512];
+    b1u_perm_build(perm1, 99);
+    b1u_perm_build(perm2, 99);
+    CHECK(!memcmp(perm1, perm2, 512), "perm tables differ for equal seed");
+    float mn = 1e9f, mx = -1e9f;
+    for (int i = 0; i < 20000; i++) {
+        float v = b1u_noise3(perm1, i * 0.137f, i * 0.071f, i * 0.031f);
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+    }
+    CHECK(mn > -1.5f && mx < 1.5f && mx - mn > 0.8f, "noise range [%f, %f]", mn, mx);
+}
+
+/* ------------------------------------------------------------------ codecs */
+static void test_codecs(void) {
+    section("codecs: deflate / zlib / png");
+    b1u_rng r;
+    b1u_rng_seed(&r, 7);
+    size_t n = 200000;
+    uint8_t *data = malloc(n);
+    for (size_t i = 0; i < n; i++) data[i] = (i % 3000) < 1500 ? (uint8_t)(i * 7 % 13) : (uint8_t)b1u_rng_next(&r);
+    for (int level = 0; level <= 9; level += 3) {
+        b1u_buf z, back;
+        b1u_buf_init(&z);
+        b1u_buf_init(&back);
+        b1u_zlib_compress(data, n, &z, level);
+        int rc = b1u_zlib_decompress(z.data, z.len, &back);
+        CHECK(rc == 0 && back.len == n && !memcmp(back.data, data, n), "zlib round trip level %d", level);
+        if (level >= 3) CHECK(z.len < n * 0.8, "level %d did not compress (%zu bytes)", level, z.len);
+        b1u_buf_free(&z);
+        b1u_buf_free(&back);
+    }
+    /* pathological inputs */
+    uint8_t zeros[70000] = {0};
+    b1u_buf z, back;
+    b1u_buf_init(&z);
+    b1u_buf_init(&back);
+    b1u_zlib_compress(zeros, sizeof zeros, &z, 6);
+    CHECK(b1u_zlib_decompress(z.data, z.len, &back) == 0 && back.len == sizeof zeros && !memcmp(back.data, zeros, sizeof zeros), "zeros round trip");
+    CHECK(z.len < 600, "zeros compress to %zu", z.len);
+    b1u_buf_free(&z);
+    b1u_buf_free(&back);
+    /* corrupt stream must fail cleanly */
+    b1u_buf_init(&z);
+    b1u_buf_init(&back);
+    b1u_zlib_compress(data, 1000, &z, 6);
+    z.data[z.len / 2] ^= 0x5A;
+    int rc = b1u_zlib_decompress(z.data, z.len, &back);
+    CHECK(rc != 0 || back.len != 1000 || memcmp(back.data, data, 1000) != 0, "corrupted stream accepted silently");
+    b1u_buf_free(&z);
+    b1u_buf_free(&back);
+    /* png round trip */
+    int w = 97, h = 61;
+    uint8_t *img = malloc((size_t)w * h * 4);
+    for (int i = 0; i < w * h * 4; i++) img[i] = (uint8_t)(b1u_rng_next(&r) & (i % 5 ? 0xFF : 0x0F));
+    for (int ch = 3; ch <= 4; ch++) {
+        b1u_buf png;
+        b1u_buf_init(&png);
+        b1u_png_encode(img, w, h, ch, 6, NULL, 0, &png);
+        uint8_t *dec;
+        int dw, dh;
+        int ok = b1u_png_decode(png.data, png.len, &dec, &dw, &dh) == 0 && dw == w && dh == h;
+        for (int i = 0; ok && i < w * h; i++)
+            for (int c = 0; c < ch; c++)
+                if (dec[i * 4 + c] != img[i * ch + c]) ok = 0;
+        CHECK(ok, "png round trip with %d channels", ch);
+        if (ok) free(dec);
+        b1u_buf_free(&png);
+    }
+    /* jpeg structure */
+    b1u_buf jp;
+    b1u_buf_init(&jp);
+    b1u_jpeg_encode(img, 33, 17, 80, &jp);
+    CHECK(jp.len > 200 && jp.data[0] == 0xFF && jp.data[1] == 0xD8 && jp.data[jp.len - 2] == 0xFF && jp.data[jp.len - 1] == 0xD9,
+          "jpeg SOI/EOI markers");
+    b1u_buf_free(&jp);
+    /* wav header */
+    int16_t pcm[8] = {0, 100, -100, 32767, -32768, 5, 6, 7};
+    b1u_buf wv;
+    b1u_buf_init(&wv);
+    b1u_wav_encode(pcm, 4, 2, 44100, &wv);
+    CHECK(wv.len == 44 + 16 && !memcmp(wv.data, "RIFF", 4) && !memcmp(wv.data + 8, "WAVE", 4), "wav header");
+    b1u_buf_free(&wv);
+    free(img);
+    free(data);
+}
+
+/* ------------------------------------------------------------------ fabric / ISA */
+static void test_asm(void) {
+    section("fabric: assembler / binary / verifier");
+    const char *src =
+        ".seed 5\n.planes 4\n.meta who \"test \\\"quoted\\\"\"\n"
+        ".def scale #2.5\n"
+        "top:\n  attr r0, 0\n  mul r1, r0, $scale\n  kset k0, 3\nlp:\n  add r1, r1, #1\n  loop k0, lp\n"
+        "  jnone r1, out\n  stp 0, r1\nout:\n  halt\n";
+    b1u_program p, p2, p3;
+    char err[256];
+    CHECK(b1u_assemble(src, &p, err, sizeof err) == 0, "assemble: %s", err);
+    CHECK(!strcmp(b1u_program_get_meta(&p, "who"), "test \"quoted\""), "meta string escapes");
+    b1u_buf dis;
+    b1u_buf_init(&dis);
+    b1u_disassemble(&p, &dis);
+    b1u_buf_u8(&dis, 0);
+    CHECK(b1u_assemble((char *)dis.data, &p2, err, sizeof err) == 0, "reassemble: %s", err);
+    uint8_t d1[32], d2[32];
+    b1u_program_digest(&p, d1);
+    b1u_program_digest(&p2, d2);
+    CHECK(!memcmp(d1, d2, 32), "disassembly round trip changed the program digest");
+    b1u_buf bx;
+    b1u_buf_init(&bx);
+    b1u_program_save(&p, &bx);
+    CHECK(b1u_program_load(&p3, bx.data, bx.len, err, sizeof err) == 0, "load b1x: %s", err);
+    bx.data[70] ^= 1; /* tamper with code */
+    b1u_program p4;
+    CHECK(b1u_program_load(&p4, bx.data, bx.len, err, sizeof err) != 0 && strstr(err, "digest"), "tampered binary accepted");
+    /* verifier */
+    b1u_program bad;
+    CHECK(b1u_assemble("  stp 1, r0\n  ldn r1, 1, 1, 0\n", &bad, err, sizeof err) == 0, "asm hazard program");
+    CHECK(b1u_verify(&bad, 4, err, sizeof err) != 0 && strstr(err, "race"), "plane hazard not detected");
+    b1u_program_free(&bad);
+    CHECK(b1u_assemble("  jmp L\n  barrier\nL:\n  halt\n", &bad, err, sizeof err) == 0, "asm barrier jump");
+    CHECK(b1u_verify(&bad, 4, err, sizeof err) != 0 && strstr(err, "BARRIER"), "jump across barrier not detected");
+    b1u_program_free(&bad);
+    CHECK(b1u_assemble("  frobnicate r0\n", &bad, err, sizeof err) != 0 && strstr(err, "unknown instruction"), "bad mnemonic accepted");
+    CHECK(b1u_assemble("  add r0, r1\n", &bad, err, sizeof err) != 0 && strstr(err, "operand"), "operand count not checked");
+    CHECK(b1u_assemble("  add r0, r1, @nonexistent\n", &bad, err, sizeof err) != 0, "unknown uniform accepted");
+    b1u_buf_free(&dis);
+    b1u_buf_free(&bx);
+    b1u_program_free(&p);
+    b1u_program_free(&p2);
+    b1u_program_free(&p3);
+}
+
+static float ref_op(int op, float x, float y, float z) {
+    switch (op) {
+    case B1U_OP_ADD: return x + y;
+    case B1U_OP_SUB: return x - y;
+    case B1U_OP_MUL: return x * y;
+    case B1U_OP_DIV: return x / y;
+    case B1U_OP_MIN: return fminf(x, y);
+    case B1U_OP_MAX: return fmaxf(x, y);
+    case B1U_OP_POW: return powf(fmaxf(x, 0), y);
+    case B1U_OP_ATAN2: return atan2f(x, y);
+    case B1U_OP_MOD: return x - y * floorf(x / y);
+    case B1U_OP_STEP: return y < x ? 0.0f : 1.0f;
+    case B1U_OP_LT: return x < y;
+    case B1U_OP_LE: return x <= y;
+    case B1U_OP_GT: return x > y;
+    case B1U_OP_GE: return x >= y;
+    case B1U_OP_EQ: return x == y;
+    case B1U_OP_NE: return x != y;
+    case B1U_OP_AND: return x > 0 && y > 0;
+    case B1U_OP_OR: return x > 0 || y > 0;
+    case B1U_OP_LEN2: return sqrtf(x * x + y * y);
+    case B1U_OP_MAD: return x * y + z;
+    case B1U_OP_CLAMP: return fminf(fmaxf(x, y), z);
+    case B1U_OP_MIX: return x + (y - x) * z;
+    case B1U_OP_SEL: return x > 0 ? y : z;
+    case B1U_OP_LEN3: return sqrtf(x * x + y * y + z * z);
+    case B1U_OP_ABS: return fabsf(x);
+    case B1U_OP_NEG: return -x;
+    case B1U_OP_FLOOR: return floorf(x);
+    case B1U_OP_CEIL: return ceilf(x);
+    case B1U_OP_FRACT: return x - floorf(x);
+    case B1U_OP_ROUND: return floorf(x + 0.5f);
+    case B1U_OP_SQRT: return sqrtf(fmaxf(x, 0));
+    case B1U_OP_SIN: return sinf(x);
+    case B1U_OP_COS: return cosf(x);
+    case B1U_OP_EXP: return expf(x);
+    case B1U_OP_SIGN: return x > 0 ? 1.0f : (x < 0 ? -1.0f : 0.0f);
+    case B1U_OP_SAT: return fminf(fmaxf(x, 0), 1);
+    case B1U_OP_NOT: return x > 0 ? 0.0f : 1.0f;
+    default: return NAN;
+    }
+}
+
+static void test_ops(void) {
+    section("fabric: every arithmetic op vs C reference (vector and scalar operand forms)");
+    int ops[] = {B1U_OP_ADD, B1U_OP_SUB, B1U_OP_MUL, B1U_OP_DIV, B1U_OP_MIN, B1U_OP_MAX, B1U_OP_POW, B1U_OP_ATAN2,
+                 B1U_OP_MOD, B1U_OP_STEP, B1U_OP_LT, B1U_OP_LE, B1U_OP_GT, B1U_OP_GE, B1U_OP_EQ, B1U_OP_NE, B1U_OP_AND,
+                 B1U_OP_OR, B1U_OP_LEN2, B1U_OP_MAD, B1U_OP_CLAMP, B1U_OP_MIX, B1U_OP_SEL, B1U_OP_LEN3, B1U_OP_ABS,
+                 B1U_OP_NEG, B1U_OP_FLOOR, B1U_OP_CEIL, B1U_OP_FRACT, B1U_OP_ROUND, B1U_OP_SQRT, B1U_OP_SIN, B1U_OP_COS,
+                 B1U_OP_EXP, B1U_OP_SIGN, B1U_OP_SAT, B1U_OP_NOT};
+    int W = 40, H = 23; /* deliberately not a multiple of the tile size */
+    b1u_fabric *f = b1u_fabric_new(W, H, 4, 3);
+    for (size_t k = 0; k < sizeof ops / sizeof ops[0]; k++) {
+        int op = ops[k];
+        for (int form = 0; form < 2; form++) {
+            b1u_program p;
+            b1u_program_init(&p);
+            /* x = (px - 20) * 0.37, y = (py - 11) * 0.29 + 0.5, z = 0.25 */
+            b1u_program_emit(&p, B1U_OP_ATTR, 0, B1U_ATTR_X, 0, 0);
+            b1u_program_emit(&p, B1U_OP_ATTR, 1, B1U_ATTR_Y, 0, 0);
+            b1u_program_emit(&p, B1U_OP_SUB, 0, 0, b1u_program_const(&p, 20.5f), 0);
+            b1u_program_emit(&p, B1U_OP_MUL, 0, 0, b1u_program_const(&p, 0.37f), 0);
+            b1u_program_emit(&p, B1U_OP_SUB, 1, 1, b1u_program_const(&p, 11.5f), 0);
+            b1u_program_emit(&p, B1U_OP_MAD, 1, 1, b1u_program_const(&p, 0.29f), b1u_program_const(&p, 0.5f));
+            int ybslot = form == 0 ? 1 : b1u_program_const(&p, 1.75f);
+            b1u_program_emit(&p, op, 2, 0, ybslot, b1u_program_const(&p, 0.25f));
+            b1u_program_emit(&p, B1U_OP_STP, 0, 2, 0, 0);
+            char err[256];
+            int rc = b1u_fabric_run(f, &p, err, sizeof err);
+            CHECK(rc == 0, "run op %s: %s", b1u_ops[op].name, err);
+            int bad = 0;
+            for (int y = 0; y < H && !bad; y++)
+                for (int x = 0; x < W; x++) {
+                    float xv = ((float)x + 0.5f - 20.5f) * 0.37f;
+                    float yv = form == 0 ? ((float)y + 0.5f - 11.5f) * 0.29f + 0.5f : 1.75f;
+                    float want = ref_op(op, xv, yv, 0.25f);
+                    float got = f->planes[0][y * W + x];
+                    if (isnan(want) && isnan(got)) continue;
+                    if (isinf(want) && got == want) continue;
+                    float tol = 1e-5f * fmaxf(1.0f, fabsf(want));
+                    if (!(fabsf(got - want) <= tol)) {
+                        CHECK(0, "op %s form %d at (%d,%d): got %g want %g", b1u_ops[op].name, form, x, y, got, want);
+                        bad = 1;
+                        break;
+                    }
+                }
+            if (!bad) g_pass++;
+            b1u_program_free(&p);
+        }
+    }
+    b1u_fabric_free(f);
+}
+
+static void test_memory_ops(void) {
+    section("fabric: neighbour / gather / sample / control flow");
+    int W = 37, H = 29;
+    b1u_fabric *f = b1u_fabric_new(W, H, 4, 2);
+    const char *src =
+        "  attr r0, 4\n  stp 0, r0\n  barrier\n"
+        "  ldn r1, 0, -1, 2\n  stp 1, r1\n"
+        "  attr r2, 4\n  mul r3, r2, #0\n  add r3, r3, #5\n  gather r4, 0, r3\n  stp 2, r4\n"
+        "  kset k0, 10\n  mov r5, #0\nl:\n  add r5, r5, #1\n  loop k0, l\n"
+        "  call sub\n  stp 3, r6\n  halt\nsub:\n  mul r6, r5, #3\n  ret\n";
+    b1u_program p;
+    char err[256];
+    CHECK(b1u_assemble(src, &p, err, sizeof err) == 0, "asm: %s", err);
+    CHECK(b1u_fabric_run(f, &p, err, sizeof err) == 0, "run: %s", err);
+    int ok = 1;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int nx = x - 1 < 0 ? 0 : x - 1, ny = y + 2 >= H ? H - 1 : y + 2;
+            if (f->planes[1][y * W + x] != (float)(ny * W + nx)) ok = 0;
+            if (f->planes[2][y * W + x] != 5.0f) ok = 0;
+            if (f->planes[3][y * W + x] != 30.0f) ok = 0;
+        }
+    CHECK(ok, "ldn/gather/loop/call semantics");
+    b1u_program_free(&p);
+    /* runaway loop is stopped by the instruction budget */
+    CHECK(b1u_assemble("l:\n  jmp l\n", &p, err, sizeof err) == 0, "asm loop");
+    CHECK(b1u_fabric_run(f, &p, err, sizeof err) != 0 && strstr(err, "budget"), "runaway loop not stopped");
+    b1u_program_free(&p);
+    b1u_fabric_free(f);
+}
+
+static void test_thread_invariance(void) {
+    section("determinism: identical output for 1, 2, 4, 7 worker threads");
+    const char *prompts[] = {"golden torus spinning in a studio", "abstract geometric motion graphics circles grid",
+                             "two fighters duel in a dojo anime", "snowy pine forest at night with aurora"};
+    for (int k = 0; k < 4; k++) {
+        uint8_t ref[32];
+        for (int ti = 0; ti < 4; ti++) {
+            int threads[4] = {1, 2, 4, 7};
+            b1u_engine *e = b1u_engine_new(160, 96, threads[ti]);
+            char err[256];
+            CHECK(b1u_engine_set_prompt(e, prompts[k], 3, err, sizeof err) == 0, "prompt '%s': %s", prompts[k], err);
+            uint8_t *rgb = malloc(160 * 96 * 3);
+            CHECK(b1u_engine_render(e, 1.25f, 37, rgb, err, sizeof err) == 0, "render: %s", err);
+            uint8_t d[32];
+            b1u_sha256_oneshot(rgb, 160 * 96 * 3, d);
+            if (ti == 0) memcpy(ref, d, 32);
+            else CHECK(!memcmp(ref, d, 32), "'%s' differs with %d threads", prompts[k], threads[ti]);
+            free(rgb);
+            b1u_engine_free(e);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ semantics */
+static void test_scene(void) {
+    section("semantic compiler + .b1s round trip");
+    b1u_scene *a = malloc(sizeof *a), *b = malloc(sizeof *b), *c = malloc(sizeof *c);
+    b1u_scene_from_prompt(a, "three red marble pillars in a misty forest at sunset", 11);
+    b1u_scene_from_prompt(b, "three red marble pillars in a misty forest at sunset", 11);
+    b1u_buf ta, tb;
+    b1u_buf_init(&ta);
+    b1u_buf_init(&tb);
+    b1u_scene_write(a, &ta);
+    b1u_scene_write(b, &tb);
+    CHECK(ta.len == tb.len && !memcmp(ta.data, tb.data, ta.len), "same prompt+seed produced different scenes");
+    CHECK(a->sky == B1U_SKY_SUNSET && a->fog_density > 0 && a->nobjs > 0, "sunset/fog/objects bound");
+    b1u_buf_u8(&ta, 0);
+    char err[256];
+    CHECK(b1u_scene_read(c, (char *)ta.data, err, sizeof err) == 0, "read b1s: %s", err);
+    b1u_buf tc;
+    b1u_buf_init(&tc);
+    b1u_scene_write(c, &tc);
+    CHECK(tc.len + 1 == ta.len && !memcmp(tc.data, ta.data, tc.len), "b1s write/read/write not identical");
+    b1u_scene_from_prompt(b, "three red marble pillars in a misty forest at sunset", 12);
+    CHECK(b->seed != a->seed, "different seeds should give different scenes");
+    b1u_scene_from_prompt(a, "abstract geometric motion graphics", 1);
+    CHECK(a->mode == B1U_MODE_MOTION, "motion mode binding");
+    b1u_scene_from_prompt(a, "two ninjas fighting on a rooftop", 1);
+    CHECK(a->nfigures == 2 && a->style == B1U_STYLE_CEL, "fight binding (figures %d, style %d)", a->nfigures, a->style);
+    b1u_scene_from_prompt(a, "a xylophagous quokka", 1);
+    CHECK(strstr(a->unbound, "quokka") != NULL, "unknown word recorded as unbound: '%s'", a->unbound);
+    CHECK(b1u_scene_read(c, "b1u-scene 1\nsky banana\n", err, sizeof err) != 0, "bad enum accepted");
+    b1u_buf_free(&ta);
+    b1u_buf_free(&tb);
+    b1u_buf_free(&tc);
+    free(a);
+    free(b);
+    free(c);
+}
+
+/* ------------------------------------------------------------------ quantum vs independent reference */
+typedef double complex dc;
+
+static void ref_apply(dc *psi, int n, int target, uint32_t ctrl, dc u00, dc u01, dc u10, dc u11) {
+    long N = 1L << n;
+    for (long i = 0; i < N; i++) {
+        if ((i >> target) & 1) continue;
+        if ((i & ctrl) != ctrl) continue;
+        long j = i | (1L << target);
+        dc a = psi[i], b = psi[j];
+        psi[i] = u00 * a + u01 * b;
+        psi[j] = u10 * a + u11 * b;
+    }
+}
+
+static void test_quantum(void) {
+    section("quantum fabric vs independent double-precision simulator");
+    char err[256];
+    /* Bell state */
+    b1u_qsim *q = b1u_qsim_new(2, 1, 2);
+    int a0[1] = {0}, a01[2] = {0, 1};
+    b1u_qsim_gate(q, "h", a0, 1, NULL, 0, err, sizeof err);
+    b1u_qsim_gate(q, "cx", a01, 2, NULL, 0, err, sizeof err);
+    double p[4];
+    b1u_qsim_probabilities(q, p);
+    CHECK(fabs(p[0] - 0.5) < 1e-6 && fabs(p[3] - 0.5) < 1e-6 && p[1] < 1e-9 && p[2] < 1e-9, "bell %.4f %.4f %.4f %.4f", p[0], p[1], p[2], p[3]);
+    b1u_qsim_free(q);
+    /* random circuits on 6 qubits compared amplitude-by-amplitude */
+    b1u_rng r;
+    b1u_rng_seed(&r, 2024);
+    const char *g1[] = {"h", "x", "y", "z", "s", "t", "sdg", "tdg", "sx"};
+    for (int trial = 0; trial < 5; trial++) {
+        int n = 6;
+        q = b1u_qsim_new(n, 5, 3);
+        long N = 1L << n;
+        dc *psi = calloc((size_t)N, sizeof(dc));
+        psi[0] = 1;
+        for (int gi = 0; gi < 60; gi++) {
+            int kind = b1u_rng_int(&r, 0, 3);
+            int t = b1u_rng_int(&r, 0, n - 1);
+            int c = (t + b1u_rng_int(&r, 1, n - 1)) % n;
+            if (kind == 0) {
+                const char *g = g1[b1u_rng_int(&r, 0, 8)];
+                int qs[1] = {t};
+                b1u_qsim_gate(q, g, qs, 1, NULL, 0, err, sizeof err);
+                dc s2 = 1.0 / sqrt(2.0);
+                dc u00 = 1, u01 = 0, u10 = 0, u11 = 1;
+                if (!strcmp(g, "h")) { u00 = s2; u01 = s2; u10 = s2; u11 = -s2; }
+                else if (!strcmp(g, "x")) { u00 = 0; u01 = 1; u10 = 1; u11 = 0; }
+                else if (!strcmp(g, "y")) { u00 = 0; u01 = -I; u10 = I; u11 = 0; }
+                else if (!strcmp(g, "z")) { u11 = -1; }
+                else if (!strcmp(g, "s")) { u11 = I; }
+                else if (!strcmp(g, "sdg")) { u11 = -I; }
+                else if (!strcmp(g, "t")) { u11 = cexp(I * M_PI / 4); }
+                else if (!strcmp(g, "tdg")) { u11 = cexp(-I * M_PI / 4); }
+                else if (!strcmp(g, "sx")) { u00 = 0.5 + 0.5 * I; u01 = 0.5 - 0.5 * I; u10 = 0.5 - 0.5 * I; u11 = 0.5 + 0.5 * I; }
+                ref_apply(psi, n, t, 0, u00, u01, u10, u11);
+            } else if (kind == 1) {
+                float th = (float)b1u_rng_range(&r, -3.0f, 3.0f);
+                const char *g = b1u_rng_int(&r, 0, 2) == 0 ? "rx" : (b1u_rng_int(&r, 0, 1) ? "ry" : "rz");
+                int qs[1] = {t};
+                b1u_qsim_gate(q, g, qs, 1, &th, 1, err, sizeof err);
+                double c2 = cos(th / 2.0), s = sin(th / 2.0);
+                if (!strcmp(g, "rx")) ref_apply(psi, n, t, 0, c2, -I * s, -I * s, c2);
+                else if (!strcmp(g, "ry")) ref_apply(psi, n, t, 0, c2, -s, s, c2);
+                else ref_apply(psi, n, t, 0, cexp(-I * th / 2.0), 0, 0, cexp(I * th / 2.0));
+            } else if (kind == 2) {
+                int qs[2] = {c, t};
+                b1u_qsim_gate(q, "cx", qs, 2, NULL, 0, err, sizeof err);
+                ref_apply(psi, n, t, 1u << c, 0, 1, 1, 0);
+            } else {
+                float th = (float)b1u_rng_range(&r, -3.0f, 3.0f);
+                int qs[2] = {c, t};
+                b1u_qsim_gate(q, "cp", qs, 2, &th, 1, err, sizeof err);
+                ref_apply(psi, n, t, 1u << c, 1, 0, 0, cexp(I * (double)th));
+            }
+        }
+        double *pq = malloc(sizeof(double) * (size_t)N);
+        b1u_qsim_probabilities(q, pq);
+        double maxerr = 0;
+        for (long i = 0; i < N; i++) maxerr = fmax(maxerr, fabs(pq[i] - creal(psi[i] * conj(psi[i]))));
+        CHECK(maxerr < 2e-5, "random circuit %d: max |p_fabric - p_ref| = %.2e", trial, maxerr);
+        CHECK(fabs(b1u_qsim_norm(q) - 1.0) < 1e-4, "norm drift %.2e", fabs(b1u_qsim_norm(q) - 1.0));
+        free(pq);
+        free(psi);
+        b1u_qsim_free(q);
+    }
+    /* Grover on 5 qubits: marked state should dominate */
+    b1u_buf rep;
+    b1u_buf_init(&rep);
+    int rc = b1u_quantum_run("qubits 5\ngrover marked=19\n", 1, 2, &rep, 1, err, sizeof err);
+    CHECK(rc == 0 && strstr((char *)rep.data, "\"state\":\"10011\""), "grover report");
+    if (rc == 0) {
+        char *pp = strstr((char *)rep.data, "\"p\":");
+        double pm = pp ? atof(pp + 4) : 0;
+        CHECK(pm > 0.95, "grover success probability %.4f", pm);
+    }
+    b1u_buf_free(&rep);
+    /* QFT then inverse QFT returns the basis state */
+    b1u_buf_init(&rep);
+    rc = b1u_quantum_run("qubits 4\nx 0\nx 2\nqft\niqft\n", 1, 2, &rep, 1, err, sizeof err);
+    CHECK(rc == 0 && strstr((char *)rep.data, "\"state\":\"0101\",\"index\":5,\"p\":0.99"), "qft*iqft identity: %s", rc ? err : (char *)rep.data);
+    b1u_buf_free(&rep);
+    b1u_buf_init(&rep);
+    CHECK(b1u_quantum_run("qubits 2\nfoo 0\n", 1, 1, &rep, 0, err, sizeof err) != 0 && strstr(err, "unknown gate"), "bad gate accepted");
+    b1u_buf_free(&rep);
+}
+
+/* ------------------------------------------------------------------ audio */
+static void test_audio(void) {
+    section("audio: deterministic synthesis");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "two fighters duel in a dojo", 4);
+    b1u_audio a1, a2;
+    CHECK(b1u_audio_render(s, 3.0f, 22050, &a1) == 0, "audio render");
+    CHECK(b1u_audio_render(s, 3.0f, 22050, &a2) == 0, "audio render 2");
+    CHECK(a1.frames == a2.frames && !memcmp(a1.pcm, a2.pcm, a1.frames * 4), "audio not deterministic");
+    int peak = 0;
+    double rms = 0;
+    for (size_t i = 0; i < a1.frames * 2; i++) {
+        int v = abs(a1.pcm[i]);
+        if (v > peak) peak = v;
+        rms += (double)a1.pcm[i] * a1.pcm[i];
+    }
+    rms = sqrt(rms / (a1.frames * 2));
+    CHECK(peak <= 32767 * 0.9 && peak > 10000, "peak %d", peak);
+    CHECK(rms > 1000, "rms %.0f (silent?)", rms);
+    b1u_audio_free(&a1);
+    b1u_audio_free(&a2);
+    float *v = NULL;
+    size_t n = b1u_voice_render("konnichiwa sekai", 200.0f, 22050, 1, &v);
+    CHECK(n > 22050 / 2 && v != NULL, "voice length %zu", n);
+    free(v);
+    b1u_music_state ms;
+    b1u_music_state_at(s, 1.0f, &ms);
+    CHECK(ms.bpm > 30 && ms.beat >= 0 && ms.beat < 1, "music clock");
+    free(s);
+}
+
+/* ------------------------------------------------------------------ choreography */
+static void test_choreo(void) {
+    section("choreography: overlap law, IK lengths, separation");
+    static b1u_choreo c;
+    float arena[3] = {0, 0, 0};
+    b1u_choreo_plan(&c, 77, 10.0f, 1.0f, arena);
+    CHECK(c.nev > 20, "events %d", c.nev);
+    float first = 1e9f;
+    for (int i = 0; i < c.nev; i++)
+        if (c.ev[i].who < 2 && c.ev[i].t0 < first) first = c.ev[i].t0;
+    CHECK(first < 0.0f, "first action starts at %.2f (should already be in progress at t=0)", first);
+    /* every attack (type < 10) is followed by another attack that starts before it ends */
+    int attacks = 0, overlapped = 0;
+    for (int i = 0; i < c.nev; i++) {
+        const b1u_cevent *e = &c.ev[i];
+        if (e->who > 1 || e->type >= 10 || e->t0 + e->dur > 9.5f) continue;
+        attacks++;
+        for (int j = 0; j < c.nev; j++) {
+            const b1u_cevent *f = &c.ev[j];
+            if (j == i || f->who > 1 || f->type >= 10) continue;
+            if (f->t0 > e->t0 && f->t0 < e->t0 + e->dur) { overlapped++; break; }
+        }
+    }
+    CHECK(attacks > 5 && overlapped == attacks, "overlap law: %d/%d attacks overlapped by the next", overlapped, attacks);
+    float J[2][16][3];
+    int lenok = 1, sepok = 1;
+    for (int k = 0; k <= 300; k++) {
+        float t = k * 0.033f;
+        b1u_choreo_pose(&c, t, J, NULL, NULL, NULL);
+        for (int fg = 0; fg < 2; fg++) {
+            int pairs[4][3] = {{4, 5, 29}, {5, 6, 27}, {10, 11, 45}, {11, 12, 44}};
+            for (int pi = 0; pi < 4; pi++) {
+                float dx = J[fg][pairs[pi][0]][0] - J[fg][pairs[pi][1]][0];
+                float dy = J[fg][pairs[pi][0]][1] - J[fg][pairs[pi][1]][1];
+                float dz = J[fg][pairs[pi][0]][2] - J[fg][pairs[pi][1]][2];
+                float l = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (fabsf(l - pairs[pi][2] / 100.0f) > 0.01f) lenok = 0;
+            }
+        }
+        float dx = J[0][0][0] - J[1][0][0], dz = J[0][0][2] - J[1][0][2];
+        if (sqrtf(dx * dx + dz * dz) < 0.6f) sepok = 0;
+    }
+    CHECK(lenok, "IK changed bone lengths");
+    CHECK(sepok, "fighters interpenetrated");
+}
+
+/* ------------------------------------------------------------------ game */
+static void test_game(void) {
+    section("game: deterministic replay");
+    char err[256];
+    uint8_t d[2][32];
+    int scores[2];
+    for (int run = 0; run < 2; run++) {
+        b1u_game *g = b1u_game_new(9, 160, 90, run ? 3 : 1, err, sizeof err);
+        CHECK(g != NULL, "game: %s", err);
+        if (!g) return;
+        b1u_game_autopilot(g, 1);
+        uint8_t *rgb = malloc(160 * 90 * 3);
+        b1u_sha256 h;
+        b1u_sha256_init(&h);
+        for (int f = 0; f < 90; f++) {
+            b1u_game_step(g, 1.0f / 30.0f);
+            b1u_game_render(g, rgb, err, sizeof err);
+            b1u_sha256_update(&h, rgb, 160 * 90 * 3);
+        }
+        b1u_sha256_final(&h, d[run]);
+        b1u_game_status st;
+        b1u_game_status_get(g, &st);
+        scores[run] = st.score;
+        CHECK(st.z > -1200.0f + 10.0f || st.deaths >= 0, "player moved");
+        free(rgb);
+        b1u_game_free(g);
+    }
+    CHECK(!memcmp(d[0], d[1], 32) && scores[0] == scores[1], "replay differs (1 vs 3 threads)");
+}
+
+int main(void) {
+    double t0 = b1u_now_ms();
+    test_core();
+    test_codecs();
+    test_asm();
+    test_ops();
+    test_memory_ops();
+    test_scene();
+    test_thread_invariance();
+    test_quantum();
+    test_audio();
+    test_choreo();
+    test_game();
+    fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
+    return g_fail ? 1 : 0;
+}

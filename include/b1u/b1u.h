@@ -1,0 +1,55 @@
+/*
+ * B1U — deterministic generative media engine on the B1U Atom Fabric.
+ *
+ * Public umbrella header + high-level engine API.
+ *
+ *   b1u_engine *e = b1u_engine_new(1280, 720, 0);
+ *   b1u_engine_set_prompt(e, "red glass spheres floating over a misty lake at sunset", 7, err, sizeof err);
+ *   b1u_engine_render(e, t, frame, rgb, err, sizeof err);   // any t: random access
+ */
+#ifndef B1U_H
+#define B1U_H
+
+#include "b1u/core.h"
+#include "b1u/fabric.h"
+#include "b1u/codec.h"
+#include "b1u/scene.h"
+#include "b1u/choreo.h"
+#include "b1u/motion.h"
+#include "b1u/audio.h"
+#include "b1u/quantum.h"
+
+typedef struct b1u_engine b1u_engine;
+
+b1u_engine *b1u_engine_new(int w, int h, int threads);
+void b1u_engine_free(b1u_engine *e);
+int  b1u_engine_resize(b1u_engine *e, int w, int h);
+
+/* content sources (each compiles to an atom program) */
+int b1u_engine_set_prompt(b1u_engine *e, const char *prompt, uint64_t seed, char *err, size_t errn);
+int b1u_engine_set_scene(b1u_engine *e, const b1u_scene *s, char *err, size_t errn);
+int b1u_engine_set_program(b1u_engine *e, const b1u_program *p, char *err, size_t errn);
+
+/* render one frame (RGB8, w*h*3) at time t */
+int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err, size_t errn);
+
+/* game / host input channels (uniforms in0..in3) */
+void b1u_engine_set_input(b1u_engine *e, int ch, float v);
+
+const b1u_scene *b1u_engine_scene(const b1u_engine *e);
+const b1u_program *b1u_engine_program(const b1u_engine *e);
+b1u_fabric *b1u_engine_fabric(b1u_engine *e);
+int b1u_engine_width(const b1u_engine *e);
+int b1u_engine_height(const b1u_engine *e);
+
+/* export helpers */
+enum { B1U_FMT_AVI = 0, B1U_FMT_GIF, B1U_FMT_PNGSEQ, B1U_FMT_Y4M };
+typedef void (*b1u_progress_fn)(void *user, int frame, int nframes, double ms);
+int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, float fps, int with_audio,
+                     b1u_progress_fn cb, void *user, char *err, size_t errn);
+int b1u_export_png(b1u_engine *e, const char *path, float t, char *err, size_t errn);
+int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err, size_t errn);
+
+const char *b1u_version(void);
+
+#endif
