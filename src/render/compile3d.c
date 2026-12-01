@@ -647,7 +647,9 @@ static V3 gen_sky(cctx *cx, V3 rd, int detailed) {
     cg_f(b, sy);
     /* below horizon: darker haze */
     int below = cg2(b, OP_(LT), rd.y, cg_c(b, s->sky == B1U_SKY_SPACE ? -2.0f : 0.0f));
-    V3 haze = v3c(b, hor[0] * 0.55f, hor[1] * 0.55f, hor[2] * 0.6f);
+    float fogl[3];
+    lin3(s->fog_color, fogl);
+    V3 haze = v3c(b, hor[0] * 0.5f + fogl[0] * 0.4f, hor[1] * 0.5f + fogl[1] * 0.4f, hor[2] * 0.5f + fogl[2] * 0.4f);
     V3 c2 = v3sel(b, below, haze, col);
     v3assign(b, &col, c2);
     cg_f(b, below);
@@ -1001,6 +1003,19 @@ static void gen_main(cctx *cx, int lab_lo, int lab_hi) {
     cg_f(b, done);
     /* only converged rays are hits; rays that ran out of steps read as sky/fog */
     int hit = hitf;
+    if (s->terrain == B1U_TER_PLANE && !s->water) {
+        /* exact ground-plane intersection for grazing rays that exhausted their steps */
+        int neg = cg2(b, OP_(LT), rd.y, cg_c(b, -1e-4f));
+        int tp = cg2(b, OP_(DIV), ro.y, rd.y);
+        cg_op(b, OP_(NEG), tp, tp, 0, 0);
+        int valid = cg2(b, OP_(LT), tp, cg_c(b, tmax));
+        cgi2(b, OP_(AND), valid, neg);
+        int miss = cg1(b, OP_(NOT), hit);
+        cgi2(b, OP_(AND), valid, miss);
+        cg_op(b, OP_(SEL), t, valid, tp, t);
+        cgi2(b, OP_(OR), hit, valid);
+        cg_f(b, neg); cg_f(b, tp); cg_f(b, valid); cg_f(b, miss);
+    }
 
     /* ---- sky: computed for every atom and spilled to the memory stack right away ---- */
     {
@@ -1421,20 +1436,29 @@ static void gen_post(cctx *cx) {
     if (s->style == B1U_STYLE_INK || s->style == B1U_STYLE_BLUEPRINT) ow = ow > 0.8f ? ow : 0.9f;
     if (ow > 0.01f) {
         int w = s->style == B1U_STYLE_INK ? 2 : 1;
-        const int offs[4][2] = {{w, 0}, {-w, 0}, {0, w}, {0, -w}};
-        for (int i = 0; i < 4; i++) {
-            int dn = ldn(b, 7, offs[i][0], offs[i][1]);
-            int mn = ldn(b, 8, offs[i][0], offs[i][1]);
-            int dd = cg2(b, OP_(SUB), dn, dep);
-            cg_op(b, OP_(ABS), dd, dd, 0, 0);
-            int rel = cg2(b, OP_(MUL), dep, cg_c(b, 0.045f));
-            cgi2(b, OP_(ADD), rel, cg_c(b, 0.02f));
-            int de = cg2(b, OP_(GT), dd, rel);
-            int me = cg2(b, OP_(NE), mn, mid);
+        /* Edges = material changes OR creases/silhouettes in depth. 1/depth is linear across
+         * any plane in screen space, so its second difference is ~0 on flat ground even at
+         * grazing angles (a first-difference test paints false bands near the horizon). */
+        int iz = cg1(b, OP_(RCP), dep);
+        for (int axis = 0; axis < 2; axis++) {
+            int ox = axis == 0 ? w : 0, oy = axis == 0 ? 0 : w;
+            int d1 = ldn(b, 7, ox, oy), d2 = ldn(b, 7, -ox, -oy);
+            int m1 = ldn(b, 8, ox, oy), m2 = ldn(b, 8, -ox, -oy);
+            cg_op(b, OP_(RCP), d1, d1, 0, 0);
+            cg_op(b, OP_(RCP), d2, d2, 0, 0);
+            int lap = cg2(b, OP_(ADD), d1, d2);
+            cg_op(b, OP_(MAD), lap, iz, cg_c(b, -2.0f), lap);
+            cg_op(b, OP_(ABS), lap, lap, 0, 0);
+            int thr = cg2(b, OP_(MUL), iz, cg_c(b, 0.06f));
+            int de = cg2(b, OP_(GT), lap, thr);
+            int me = cg2(b, OP_(NE), m1, mid);
+            int me2 = cg2(b, OP_(NE), m2, mid);
+            cgi2(b, OP_(OR), me, me2);
             cgi2(b, OP_(OR), de, me);
             cgi2(b, OP_(MAX), edge, de);
-            cg_f(b, dn); cg_f(b, mn); cg_f(b, dd); cg_f(b, rel); cg_f(b, de); cg_f(b, me);
+            cg_f(b, d1); cg_f(b, d2); cg_f(b, m1); cg_f(b, m2); cg_f(b, lap); cg_f(b, thr); cg_f(b, de); cg_f(b, me); cg_f(b, me2);
         }
+        cg_f(b, iz);
         /* thin edges fade with distance so far detail doesn't turn to noise */
         int fade = cg3(b, OP_(SSTEP), cg_c(b, cx->tmax * 0.16f), cg_c(b, cx->tmax * 0.05f), dep);
         cgi2(b, OP_(MUL), edge, fade);
@@ -1599,6 +1623,60 @@ static void gen_post(cctx *cx) {
             cg_op(b, OP_(MIX), c.z, c.z, cg_c(b, ink[2]), edge);
         }
         break;
+    }
+    /* ---- anime impact frames at choreography contacts: flash, starburst, shock ring ---- */
+    if (s->nfigures >= 2) {
+        int sxr = cg1(b, OP_(ATTR), B1U_ATTR_SX), syr = cg1(b, OP_(ATTR), B1U_ATTR_SY);
+        for (int k = 0; k < B1U_R3_NFX; k++) {
+            int ub = B1U_R3_IMPACT + k * 4;
+            int skipfx = b1u_pb_label(b);
+            int live = cg2(b, OP_(LT), cg_u(ub + 2), cg_c(b, 0.33f));
+            b1u_pb_jmp(b, OP_(JNONE), live, skipfx);
+            int dx = cg2(b, OP_(SUB), sxr, cg_u(ub)), dy = cg2(b, OP_(SUB), syr, cg_u(ub + 1));
+            int d = cg2(b, OP_(LEN2), dx, dy);
+            int age = cg2(b, OP_(MUL), cg_u(ub + 2), cg_c(b, 1.0f / 0.33f));
+            int fade = cg2(b, OP_(SUB), cg_c(b, 1.0f), age);
+            /* starburst rays */
+            int ang = cg2(b, OP_(ATAN2), dy, dx);
+            cg_op(b, OP_(MUL), ang, ang, cg_c(b, 7.0f), 0);
+            cg_op(b, OP_(ADD), ang, ang, cg_c(b, (float)k * 1.7f), 0);
+            int ray = cg1(b, OP_(COS), ang);
+            cg_op(b, OP_(ABS), ray, ray, 0, 0);
+            cg_op(b, OP_(POW), ray, ray, cg_c(b, 18.0f), 0);
+            int reach = cg3(b, OP_(MAD), age, cg_c(b, 0.5f), cg_c(b, 0.12f));
+            int rfall = cg3(b, OP_(SSTEP), reach, cg_c(b, 0.0f), d);
+            cgi2(b, OP_(MUL), ray, rfall);
+            /* shock ring expanding with age */
+            int rr = cg2(b, OP_(MUL), age, cg_c(b, 0.42f));
+            int rd2 = cg2(b, OP_(SUB), d, rr);
+            cg_op(b, OP_(ABS), rd2, rd2, 0, 0);
+            int ring = cg3(b, OP_(SSTEP), cg_c(b, 0.012f), cg_c(b, 0.0f), rd2);
+            /* core flash */
+            int flash = cg2(b, OP_(MUL), d, cg_c(b, -28.0f));
+            cg_op(b, OP_(EXP), flash, flash, 0, 0);
+            int amt = cg2(b, OP_(MAX), ray, ring);
+            cgi2(b, OP_(MAX), amt, flash);
+            cgi2(b, OP_(MUL), amt, fade);
+            /* hits are white-gold, blocks white-blue, parries orange */
+            int ishit = cg2(b, OP_(EQ), cg_u(ub + 3), cg_c(b, (float)1));
+            int ispar = cg2(b, OP_(EQ), cg_u(ub + 3), cg_c(b, (float)3));
+            int cr = cg3(b, OP_(SEL), ishit, cg_c(b, 1.0f), cg_c(b, 0.85f));
+            int cgc = cg3(b, OP_(SEL), ishit, cg_c(b, 0.92f), cg_c(b, 0.93f));
+            int cbc = cg3(b, OP_(SEL), ishit, cg_c(b, 0.6f), cg_c(b, 1.0f));
+            cg_op(b, OP_(SEL), cr, ispar, cg_c(b, 1.0f), cr);
+            cg_op(b, OP_(SEL), cgc, ispar, cg_c(b, 0.62f), cgc);
+            cg_op(b, OP_(SEL), cbc, ispar, cg_c(b, 0.2f), cbc);
+            cg_op(b, OP_(SAT), amt, amt, 0, 0);
+            cg_op(b, OP_(MIX), c.x, c.x, cr, amt);
+            cg_op(b, OP_(MIX), c.y, c.y, cgc, amt);
+            cg_op(b, OP_(MIX), c.z, c.z, cbc, amt);
+            cg_f(b, dx); cg_f(b, dy); cg_f(b, d); cg_f(b, age); cg_f(b, fade); cg_f(b, ang); cg_f(b, ray); cg_f(b, reach);
+            cg_f(b, rfall); cg_f(b, rr); cg_f(b, rd2); cg_f(b, ring); cg_f(b, flash); cg_f(b, amt); cg_f(b, ishit);
+            cg_f(b, ispar); cg_f(b, cr); cg_f(b, cgc); cg_f(b, cbc);
+            b1u_pb_place(b, skipfx);
+            cg_f(b, live);
+        }
+        cg_f(b, sxr); cg_f(b, syr);
     }
     /* ---- weather layers (screen space, after styling so every style keeps them) ---- */
     if (s->weather != B1U_WX_NONE) {

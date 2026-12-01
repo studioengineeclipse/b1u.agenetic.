@@ -292,6 +292,119 @@ static void apply_action(const b1u_cevent *e, float u, body_acc *B, const f3 gua
     }
 }
 
+/* body accumulator -> 16 world-space joints (shared by fights and solo motion) */
+static void build_joints(const body_acc *Bp, f3 root, f3 Ff, f3 Rv, float out[16][3]) {
+    body_acc B = *Bp;
+    f3 pel = B.pel;
+    float tp = B.twist * 0.55f, tc = B.twist;
+    f3 chest = add3(pel, f3m(B.chest_off.x, 0.42f + B.chest_off.y, B.lean * 0.9f));
+    f3 neck = add3(chest, f3m(B.chest_off.x * 0.3f, 0.17f, B.lean * 0.35f));
+    f3 head = add3(neck, f3m(B.head_off.x, 0.115f + B.head_off.y, B.lean * 0.3f + B.head_off.z));
+    f3 lsh = add3(chest, roty(f3m(-0.19f, 0.03f, 0), tc));
+    f3 rsh = add3(chest, roty(f3m(0.19f, 0.03f, 0), tc));
+    f3 lhip = add3(pel, roty(f3m(-0.1f, -0.05f, 0), tp));
+    f3 rhip = add3(pel, roty(f3m(0.1f, -0.05f, 0), tp));
+    f3 shift = add3(sub3(pel, f3m(0, 0.92f, 0)), B.chest_off);
+    f3 hl = add3(B.hand[0], shift), hr = add3(B.hand[1], shift);
+    f3 lel, rel2, lha, rha;
+    ik2(lsh, hl, 0.29f, 0.27f, f3m(-0.7f, -1.0f, -0.35f), &lel, &lha);
+    ik2(rsh, hr, 0.29f, 0.27f, f3m(0.7f, -1.0f, -0.35f), &rel2, &rha);
+    f3 fl = B.foot[0], fr = B.foot[1];
+    fl.y = fmaxf(fl.y, 0.0f) + 0.05f;
+    fr.y = fmaxf(fr.y, 0.0f) + 0.05f;
+    f3 lkn, rkn, lft, rft;
+    ik2(lhip, fl, 0.45f, 0.44f, f3m(-0.15f, 0.25f, 1.0f), &lkn, &lft);
+    ik2(rhip, fr, 0.45f, 0.44f, f3m(0.15f, 0.25f, 1.0f), &rkn, &rft);
+    f3 loc[16] = {pel, chest, neck, head, lsh, lel, lha, rsh, rel2, rha, lhip, lkn, lft, rhip, rkn, rft};
+    for (int j = 0; j < 16; j++) {
+        f3 w = add3(root, add3(add3(scl3(Rv, loc[j].x), f3m(0, loc[j].y, 0)), scl3(Ff, loc[j].z)));
+        out[j][0] = w.x;
+        out[j][1] = w.y;
+        out[j][2] = w.z;
+    }
+}
+
+/* ------------------------------------------------------------------ solo motion */
+
+void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
+                   float *heading_out) {
+    body_acc B;
+    memset(&B, 0, sizeof B);
+    f3 gh[2] = {f3m(-0.2f, 0.98f, 0.02f), f3m(0.2f, 0.98f, 0.02f)};
+    f3 gf[2] = {f3m(-0.11f, 0.0f, 0.0f), f3m(0.11f, 0.0f, 0.0f)};
+    B.pel = f3m(0, 0.93f, 0);
+    B.hand[0] = gh[0];
+    B.hand[1] = gh[1];
+    B.foot[0] = gf[0];
+    B.foot[1] = gf[1];
+    float ph0 = (float)(seed % 1000) * 0.001f;
+    float heading = 0.3f;
+    f3 root = f3m(arena ? arena[0] : 0, 0, arena ? arena[2] : 0);
+    if (mode == B1U_SOLO_WALK || mode == B1U_SOLO_RUN) {
+        int run = mode == B1U_SOLO_RUN;
+        float T = run ? 0.68f : 1.08f, speed = run ? 3.4f : 1.35f, stride = run ? 1.25f : 0.62f;
+        float R = run ? 9.0f : 5.0f; /* circular path keeps the subject near the arena */
+        float s = speed * t, a = s / R + ph0 * 6.28f;
+        root = add3(root, f3m(cosf(a) * R, 0, sinf(a) * R));
+        heading = a + B1U_PI * 0.5f;
+        float ph = t / T + ph0;
+        for (int leg = 0; leg < 2; leg++) {
+            float u = ph + (leg ? 0.5f : 0.0f);
+            u -= floorf(u);
+            float stance = run ? 0.42f : 0.6f;
+            float z, y;
+            if (u < stance) { z = stride * (0.5f - u / stance); y = 0; }
+            else { float w = (u - stance) / (1 - stance); z = stride * (-0.5f + w); y = (run ? 0.28f : 0.12f) * sinf(B1U_PI * w); }
+            B.foot[leg] = f3m(gf[leg].x, y, z);
+            /* arms swing opposite to the leg on the same side */
+            float sw = sinf(2 * B1U_PI * (u - 0.25f));
+            B.hand[leg] = run ? f3m(gh[leg].x * 0.8f, 1.12f, -0.28f * sw + 0.12f) : f3m(gh[leg].x, 1.0f, -0.22f * sw + 0.02f);
+        }
+        B.pel.y += (run ? 0.05f : 0.025f) * cosf(4 * B1U_PI * ph) - (run ? 0.06f : 0.0f);
+        B.lean = run ? 0.16f : 0.04f;
+        B.twist = (run ? 0.18f : 0.1f) * sinf(2 * B1U_PI * ph);
+    } else if (mode == B1U_SOLO_DANCE) {
+        float beat = t * (bpm > 0 ? bpm : 120.0f) / 60.0f + ph0;
+        float b = beat - floorf(beat);
+        int bi = (int)floorf(beat);
+        float bounce = sinf(B1U_PI * b);
+        B.pel.y += -0.07f * bounce;
+        B.pel.x = 0.09f * sinf(B1U_PI * beat);
+        B.twist = 0.35f * sinf(B1U_PI * beat * 0.5f);
+        float side = (bi & 1) ? 1.0f : -1.0f;
+        B.foot[0] = f3m(-0.16f + (side < 0 ? -0.12f * bounce : 0), side < 0 ? 0.12f * bounce : 0, 0.05f);
+        B.foot[1] = f3m(0.16f + (side > 0 ? 0.12f * bounce : 0), side > 0 ? 0.12f * bounce : 0, -0.05f);
+        int move = (bi / 4) % 3;
+        float up = 0.5f + 0.5f * sinf(B1U_PI * beat);
+        if (move == 0) {
+            B.hand[0] = f3m(-0.3f, 1.25f + 0.45f * up, 0.1f);
+            B.hand[1] = f3m(0.3f, 1.7f - 0.45f * up, 0.1f);
+        } else if (move == 1) {
+            B.hand[0] = f3m(-0.45f, 1.35f, 0.15f * sinf(2 * B1U_PI * b));
+            B.hand[1] = f3m(0.45f, 1.35f, -0.15f * sinf(2 * B1U_PI * b));
+        } else {
+            B.hand[0] = f3m(-0.1f + 0.12f * bounce, 1.5f, 0.3f);
+            B.hand[1] = f3m(0.1f - 0.12f * bounce, 1.5f, 0.3f);
+        }
+        B.head_off.x = 0.03f * sinf(2 * B1U_PI * beat);
+        heading = 0.4f * sinf(t * 0.35f);
+    } else {
+        /* idle: breathing, weight shift, small glances */
+        float br = sinf(t * 1.7f + ph0 * 6.0f);
+        B.chest_off.y = 0.008f * br;
+        B.pel.x = 0.03f * sinf(t * 0.4f + ph0);
+        B.hand[0].y += 0.01f * br;
+        B.hand[1].y += 0.01f * br;
+        B.head_off.x = 0.02f * sinf(t * 0.3f + 1.0f);
+        heading = 0.25f + 0.15f * sinf(t * 0.2f);
+    }
+    f3 Ff = f3m(cosf(heading), 0, sinf(heading));
+    f3 Rv = f3m(-Ff.z, 0, Ff.x);
+    build_joints(&B, root, Ff, Rv, joints);
+    if (root_out) { root_out[0] = root.x; root_out[1] = root.y; root_out[2] = root.z; }
+    if (heading_out) *heading_out = heading;
+}
+
 void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float center[3], float *axis_angle,
                      float *pair_dist) {
     float th = theta_at(c, t);
@@ -341,33 +454,7 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
         /* guard breathing on the hands */
         B.hand[0].y += 0.01f * sinf(t * 5.1f + fig);
         B.hand[1].y += 0.01f * sinf(t * 4.7f + fig + 1);
-        f3 pel = B.pel;
-        float tp = B.twist * 0.55f, tc = B.twist;
-        f3 chest = add3(pel, f3m(B.chest_off.x, 0.42f + B.chest_off.y, B.lean * 0.9f));
-        f3 neck = add3(chest, f3m(B.chest_off.x * 0.3f, 0.17f, B.lean * 0.35f));
-        f3 head = add3(neck, f3m(B.head_off.x, 0.115f, B.lean * 0.3f + B.head_off.z));
-        f3 lsh = add3(chest, roty(f3m(-0.19f, 0.03f, 0), tc));
-        f3 rsh = add3(chest, roty(f3m(0.19f, 0.03f, 0), tc));
-        f3 lhip = add3(pel, roty(f3m(-0.1f, -0.05f, 0), tp));
-        f3 rhip = add3(pel, roty(f3m(0.1f, -0.05f, 0), tp));
-        f3 shift = add3(sub3(pel, f3m(0, 0.92f, 0)), B.chest_off);
-        f3 hl = add3(B.hand[0], shift), hr = add3(B.hand[1], shift);
-        f3 lel, rel2, lha, rha;
-        ik2(lsh, hl, 0.29f, 0.27f, f3m(-0.7f, -1.0f, -0.35f), &lel, &lha);
-        ik2(rsh, hr, 0.29f, 0.27f, f3m(0.7f, -1.0f, -0.35f), &rel2, &rha);
-        f3 fl = B.foot[0], fr = B.foot[1];
-        fl.y = fmaxf(fl.y, 0.0f) + 0.05f;
-        fr.y = fmaxf(fr.y, 0.0f) + 0.05f;
-        f3 lkn, rkn, lft, rft;
-        ik2(lhip, fl, 0.45f, 0.44f, f3m(-0.15f, 0.25f, 1.0f), &lkn, &lft);
-        ik2(rhip, fr, 0.45f, 0.44f, f3m(0.15f, 0.25f, 1.0f), &rkn, &rft);
-        f3 loc[16] = {pel, chest, neck, head, lsh, lel, lha, rsh, rel2, rha, lhip, lkn, lft, rhip, rkn, rft};
-        for (int j = 0; j < 16; j++) {
-            f3 w = add3(root, add3(add3(scl3(Rv, loc[j].x), f3m(0, loc[j].y, 0)), scl3(Ff, loc[j].z)));
-            joints[fig][j][0] = w.x;
-            joints[fig][j][1] = w.y;
-            joints[fig][j][2] = w.z;
-        }
+        build_joints(&B, root, Ff, Rv, joints[fig]);
     }
     if (center) {
         center[0] = cen.x;

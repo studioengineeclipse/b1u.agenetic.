@@ -11,6 +11,8 @@
 
 #include "b1u/scene.h"
 #include "lexicon.h"
+#include "b1u/choreo.h"
+#define B1U_SOLO_IDLE_MODE B1U_SOLO_IDLE
 
 float b1u_terrain_height(const b1u_scene *s, const uint8_t *perm, float x, float z);
 
@@ -269,6 +271,7 @@ typedef struct {
     int aurora;
     int families;
     int ncolors;
+    int action;
 } parse_t;
 
 static int noun_material(const char *w) {
@@ -485,6 +488,10 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_SPEED: P->speed = P->speed > 0 ? P->speed * e->f0 : e->f0; break;
         case L_QUALITY: s->quality = e->a; break;
         case L_VOICE: s->voice = 1; break;
+        case L_ACTION:
+            P->action = e->a;
+            if (e->f0 > 0) P->persons += 1; /* "dancer", "runner" imply a person */
+            break;
         default: break;
         }
     }
@@ -1234,10 +1241,31 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         }
     }
     if (P.aurora) { s->aurora = 1.0f; s->stars = fmaxf(s->stars, 1.0f); }
+    /* a lone figure with an action (or no fight context) moves on its own */
+    if (!P.fight && P.persons == 1) {
+        s->nfigures = 1;
+        s->fig_mode = P.action ? P.action : B1U_SOLO_IDLE_MODE;
+        if (!P.style_set) style_preset(s, B1U_STYLE_CEL);
+        if (s->terrain == B1U_TER_NONE) s->terrain = B1U_TER_PLANE;
+        set3(s->arena_center, 0, 0, 0);
+        s->music_energy = s->fig_mode == 4 ? 3 : (s->fig_mode == 3 ? 2 : 1);
+        if (s->fig_mode == 4) s->tempo = 118;
+        b1u_figure_look *L = &s->figs[0];
+        float skin_tones[4][3] = {{0.98f, 0.82f, 0.7f}, {0.88f, 0.68f, 0.52f}, {0.7f, 0.5f, 0.36f}, {0.95f, 0.76f, 0.62f}};
+        memcpy(L->skin, skin_tones[b1u_rng_next(&r) % 4], sizeof L->skin);
+        float h1 = b1u_rng_range(&r, 0, 1);
+        hsv2rgb(h1, 0.6f, 0.8f, L->cloth);
+        hsv2rgb(h1 + 0.5f, 0.3f, 0.3f, L->cloth2);
+        float hc[4][3] = {{0.08f, 0.07f, 0.08f}, {0.95f, 0.92f, 0.85f}, {0.6f, 0.15f, 0.1f}, {0.15f, 0.2f, 0.45f}};
+        memcpy(L->hair, hc[b1u_rng_next(&r) % 4], sizeof L->hair);
+        L->height = b1u_rng_range(&r, 1.65f, 1.85f);
+        if (P.leftover_color == 99) cp3(L->cloth, P.leftover);
+        if (s->duration < 8) s->duration = 8;
+    }
     /* fights */
-    if (P.fight || P.persons > 0) {
-        s->nfigures = (P.fight || P.persons >= 2) ? 2 : 1;
-        if (s->nfigures == 1) s->nfigures = 2; /* the figure system choreographs exchanges between two */
+    if (P.fight || P.persons >= 2) {
+        s->nfigures = 2;
+        s->fig_mode = 0;
         if (!P.style_set) style_preset(s, B1U_STYLE_CEL);
         if (s->terrain == B1U_TER_NONE) s->terrain = B1U_TER_PLANE;
         if (!P.sky_set) sky_preset(s, (b1u_rng_next(&r) & 1) ? B1U_SKY_SUNSET : B1U_SKY_DAY);
@@ -1345,6 +1373,8 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         if (P.leftover_color == 99) cp3(base, P.leftover);
         s->terrain_mat = add_mat(s, base, 0.7f, 0, 0, 0);
     }
+    if (P.action == 4 && !s->nfigures)
+        for (int gi = 0; gi < P.ng; gi++) P.g[gi].anim |= B1U_ANIM_SWAY | B1U_ANIM_BOUNCE;
     for (int i = 0; i < P.nmoods; i++) apply_mood(s, &P, P.moods[i]);
     if (P.speed > 0) { s->cam_speed *= P.speed; s->tempo *= P.speed > 1 ? 1.15f : 0.9f; }
     if (s->sky == B1U_SKY_STORM && s->weather == B1U_WX_NONE && b1u_rng_unit(&r) < 0.6) { s->weather = B1U_WX_RAIN; s->weather_amount = 0.7f; }

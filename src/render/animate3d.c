@@ -70,7 +70,56 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     float spd = s->cam_speed > 0 ? s->cam_speed : 1.0f;
     float dist = s->cam_dist > 0 ? s->cam_dist : 8.0f;
     float shake = s->shake;
-    if (s->nfigures > 0) {
+    int nfx = 0;
+    float fxp[B1U_R3_NFX][3], fxa[B1U_R3_NFX], fxk[B1U_R3_NFX];
+    for (int k = 0; k < B1U_R3_NFX; k++) U[B1U_R3_IMPACT + k * 4 + 2] = 9.0f; /* no active impact */
+    if (s->nfigures == 1 && s->fig_mode > 0) {
+        float J[16][3], root[3], hd;
+        b1u_solo_pose(s->fig_mode, t, s->tempo, s->seed, s->arena_center, J, root, &hd);
+        float hs = s->figs[0].height > 0 ? s->figs[0].height / 1.75f : 1.0f;
+        for (int j = 0; j < 16; j++) {
+            int base = B1U_R3_FIG + j * 3;
+            U[base + 0] = root[0] + (J[j][0] - root[0]) * hs;
+            U[base + 1] = J[j][1] * hs + s->arena_center[1];
+            U[base + 2] = root[2] + (J[j][2] - root[2]) * hs;
+        }
+        static const int sgroups[5][6] = {{0, 1, 2, 3, 4, 7}, {4, 5, 6, -1, -1, -1}, {7, 8, 9, -1, -1, -1},
+                                          {10, 11, 12, -1, -1, -1}, {13, 14, 15, -1, -1, -1}};
+        static const float sthick[5] = {0.24f, 0.11f, 0.11f, 0.12f, 0.12f};
+        for (int g = 0; g < 5; g++) {
+            float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, c[3], rad = 0;
+            for (int k = 0; k < 6 && sgroups[g][k] >= 0; k++)
+                for (int a = 0; a < 3; a++) {
+                    float v = U[B1U_R3_FIG + sgroups[g][k] * 3 + a];
+                    lo[a] = fminf(lo[a], v);
+                    hi[a] = fmaxf(hi[a], v);
+                }
+            for (int a = 0; a < 3; a++) c[a] = 0.5f * (lo[a] + hi[a]);
+            for (int k = 0; k < 6 && sgroups[g][k] >= 0; k++) {
+                float d2 = 0;
+                for (int a = 0; a < 3; a++) {
+                    float v = U[B1U_R3_FIG + sgroups[g][k] * 3 + a] - c[a];
+                    d2 += v * v;
+                }
+                rad = fmaxf(rad, sqrtf(d2));
+            }
+            int base = B1U_R3_FIGEXTRA + g * 4;
+            U[base] = c[0]; U[base + 1] = c[1]; U[base + 2] = c[2];
+            U[base + 3] = rad + sthick[g] * hs + 0.02f;
+        }
+        /* camera: a slow arc that keeps the moving figure framed, slightly lagging */
+        float lag = s->fig_mode == B1U_SOLO_RUN ? 0.25f : 0.5f;
+        float J2[16][3], root2[3], hd2;
+        b1u_solo_pose(s->fig_mode, t - lag, s->tempo, s->seed, s->arena_center, J2, root2, &hd2);
+        float yaw = hd2 + B1U_PI * 0.5f + 0.5f + 0.3f * sinf(t * 0.21f);
+        float cd = s->fig_mode == B1U_SOLO_RUN ? 4.6f : 3.4f;
+        cam[0] = root2[0] + cosf(yaw) * cd;
+        cam[2] = root2[2] + sinf(yaw) * cd;
+        cam[1] = s->arena_center[1] + 1.35f + 0.2f * sinf(t * 0.3f);
+        tgt[0] = root[0];
+        tgt[1] = s->arena_center[1] + 1.05f * hs;
+        tgt[2] = root[2];
+    } else if (s->nfigures > 0) {
         b1u_choreo ch;
         b1u_choreo_plan(&ch, s->seed, dur, s->music_energy / 3.0f, s->arena_center);
         float J[2][16][3], cen[3], ax, pd;
@@ -141,6 +190,22 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             if (dt < 0 || dt > 0.5f) continue;
             float k = ch.contact[i].kind == B1U_CONTACT_HIT ? 0.06f : (ch.contact[i].kind == B1U_CONTACT_BLOCKED ? 0.02f : 0.0f);
             shake += k * expf(-dt * 10.0f) * 8.0f;
+        }
+        /* impact effects: the contact point lies between the defender's chest and the attacker */
+        for (int i = ch.ncontact - 1; i >= 0 && nfx < B1U_R3_NFX; i--) {
+            float dt = t - ch.contact[i].t;
+            if (dt < 0 || dt > 0.32f || ch.contact[i].kind == B1U_CONTACT_MISS) continue;
+            float Jc[2][16][3], cc[3], aa, pp;
+            b1u_choreo_pose(&ch, ch.contact[i].t, Jc, cc, &aa, &pp);
+            int def = 1 - ch.contact[i].attacker;
+            float hs = s->figs[def].height > 0 ? s->figs[def].height / 1.75f : 1.0f;
+            fxp[nfx][0] = 0.7f * Jc[def][1][0] + 0.3f * Jc[1 - def][1][0];
+            fxp[nfx][2] = 0.7f * Jc[def][1][2] + 0.3f * Jc[1 - def][1][2];
+            fxp[nfx][1] = (ch.contact[i].action == B1U_ACT_LOWKICK || ch.contact[i].action == B1U_ACT_SWEEP ? 0.55f : 1.3f) * hs +
+                          s->arena_center[1];
+            fxa[nfx] = dt;
+            fxk[nfx] = (float)ch.contact[i].kind;
+            nfx++;
         }
     } else {
         switch (s->cam_motion) {
@@ -224,4 +289,15 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     float fov = s->fov > 0 ? s->fov : 50.0f;
     U[B1U_U_FOV] = fov;
     U[B1U_R3_FL] = 1.0f / tanf(fov * B1U_PI / 360.0f);
+    /* project active impact points to the same screen coordinates the atoms use (sx, sy) */
+    for (int k = 0; k < nfx; k++) {
+        float v[3] = {fxp[k][0] - cam[0], fxp[k][1] - cam[1], fxp[k][2] - cam[2]};
+        float zf = v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2];
+        if (zf < 0.2f) continue;
+        float fl = U[B1U_R3_FL];
+        U[B1U_R3_IMPACT + k * 4 + 0] = fl * (v[0] * rt[0] + v[1] * rt[1] + v[2] * rt[2]) / zf;
+        U[B1U_R3_IMPACT + k * 4 + 1] = fl * (v[0] * uu[0] + v[1] * uu[1] + v[2] * uu[2]) / zf;
+        U[B1U_R3_IMPACT + k * 4 + 2] = fxa[k];
+        U[B1U_R3_IMPACT + k * 4 + 3] = fxk[k];
+    }
 }

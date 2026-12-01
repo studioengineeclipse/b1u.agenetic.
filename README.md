@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 274 unit/property checks + 34 end-to-end checks
+make test            # 288 unit/property checks + 34 end-to-end checks
 ```
 
 ## Use it
@@ -60,7 +60,8 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 - **Styles:** cinematic, anime/cel (ink outlines with 2–3-tone shadows), flat, ink/sumi-e, pixel art, watercolor/painterly, neon, blueprint, noir, and pastel.
 - **Camera and motion:** orbit, dolly, pan, crane, flyover, handheld, close-up, aerial, low-angle; spinning, floating, bouncing, pulsing, swaying.
 - **Counts, sizes, moods, and arrangements:** "three", "giant", "dramatic", "in a circle", and so on.
-- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded, with foley synced to every contact.
+- **People:** "a woman walking in the rain", "a runner on a road", "a dancer at sunset". A single figure walks or runs with a real gait cycle, dances locked to the music's beat, or idles, and the camera tracks it.
+- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, and shock ring) and foley synced to every contact.
 - **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
 
 Words B1U has no model for are reported as *unbound*, still perturb the seed, and become

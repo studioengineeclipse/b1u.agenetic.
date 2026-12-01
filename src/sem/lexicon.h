@@ -5,7 +5,7 @@
 enum {
     L_NONE = 0, L_STOP, L_COLOR, L_SHAPE, L_COMP, L_MAT, L_SKY, L_TER, L_WATER, L_STYLE, L_CAM, L_WX, L_MOOD, L_ANIM,
     L_NUM, L_SIZE, L_MOTION, L_FIGHT, L_PERSON, L_FOG, L_CLOUD, L_SPEED, L_ARRANGE, L_FAMILY, L_QUALITY, L_ADJ,
-    L_SNOW, L_SPACE, L_VOICE
+    L_SNOW, L_SPACE, L_VOICE, L_ACTION
 };
 
 /* composites (start after primitive shapes) */

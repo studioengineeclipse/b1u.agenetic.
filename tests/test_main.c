@@ -554,6 +554,39 @@ static void test_choreo(void) {
     CHECK(sepok, "fighters interpenetrated");
 }
 
+static void test_solo(void) {
+    section("solo figures: walk / run / dance / idle bindings and IK");
+    b1u_scene *s = malloc(sizeof *s);
+    const char *prompts[4] = {"a woman walking in the rain", "a runner on a road at dawn", "a dancer at sunset", "a man standing in a field"};
+    int modes[4] = {B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE, B1U_SOLO_IDLE};
+    for (int k = 0; k < 4; k++) {
+        b1u_scene_from_prompt(s, prompts[k], 1);
+        CHECK(s->nfigures == 1 && s->fig_mode == modes[k], "'%s' -> figures %d mode %d", prompts[k], s->nfigures, s->fig_mode);
+        float J[16][3], root[3], hd;
+        int lenok = 1, ground = 1;
+        float prev_root[3] = {0, 0, 0};
+        float travelled = 0;
+        for (int f = 0; f < 120; f++) {
+            float t = f / 30.0f;
+            b1u_solo_pose(modes[k], t, 120.0f, 3, NULL, J, root, &hd);
+            int pairs[4][3] = {{4, 5, 29}, {5, 6, 27}, {10, 11, 45}, {11, 12, 44}};
+            for (int pi = 0; pi < 4; pi++) {
+                float dx = J[pairs[pi][0]][0] - J[pairs[pi][1]][0], dy = J[pairs[pi][0]][1] - J[pairs[pi][1]][1],
+                      dz = J[pairs[pi][0]][2] - J[pairs[pi][1]][2];
+                if (fabsf(sqrtf(dx * dx + dy * dy + dz * dz) - pairs[pi][2] / 100.0f) > 0.01f) lenok = 0;
+            }
+            if (J[12][1] < 0.0f || J[15][1] < 0.0f) ground = 0;
+            if (f) travelled += sqrtf((root[0] - prev_root[0]) * (root[0] - prev_root[0]) + (root[2] - prev_root[2]) * (root[2] - prev_root[2]));
+            memcpy(prev_root, root, sizeof root);
+        }
+        CHECK(lenok, "'%s': IK changed bone lengths", prompts[k]);
+        CHECK(ground, "'%s': a foot went below the ground", prompts[k]);
+        if (modes[k] == B1U_SOLO_WALK) CHECK(travelled > 4.0f && travelled < 7.0f, "walk distance in 4 s: %.2f m", travelled);
+        if (modes[k] == B1U_SOLO_RUN) CHECK(travelled > 10.0f, "run distance in 4 s: %.2f m", travelled);
+    }
+    free(s);
+}
+
 /* ------------------------------------------------------------------ game */
 static void test_game(void) {
     section("game: deterministic replay");
@@ -596,6 +629,7 @@ int main(void) {
     test_quantum();
     test_audio();
     test_choreo();
+    test_solo();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

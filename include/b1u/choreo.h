@@ -56,4 +56,9 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
                      float *pair_dist);
 const char *b1u_action_name(int a);
 
+/* single-figure motion: walk / run follow a circular path, dance locks to the beat */
+enum { B1U_SOLO_IDLE = 1, B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE };
+void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root[3],
+                   float *heading);
+
 #endif

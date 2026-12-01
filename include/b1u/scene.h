@@ -117,6 +117,7 @@ typedef struct b1u_scene {
     b1u_object objs[B1U_MAX_OBJS];
     int nobjs;
     int nfigures;
+    int fig_mode;     /* 0 fight (two figures), 1 idle, 2 walk, 3 run, 4 dance */
     b1u_figure_look figs[B1U_MAX_FIGS];
     float arena_center[3];
     /* motion graphics */
@@ -148,8 +149,10 @@ enum {
     B1U_R3_RX = B1U_U_P0, B1U_R3_RY, B1U_R3_RZ, B1U_R3_UX, B1U_R3_UY, B1U_R3_UZ,
     B1U_R3_FX, B1U_R3_FY, B1U_R3_FZ, B1U_R3_FL,
     B1U_R3_FIG = B1U_U_P0 + 16, /* figures: 2 x 16 joints x 3 floats */
-    B1U_R3_FIGEXTRA = B1U_U_P0 + 16 + B1U_MAX_FIGS * B1U_FIG_JOINTS * 3
+    B1U_R3_FIGEXTRA = B1U_U_P0 + 16 + B1U_MAX_FIGS * B1U_FIG_JOINTS * 3,
+    B1U_R3_IMPACT = B1U_R3_FIGEXTRA + B1U_MAX_FIGS * 5 * 4 /* 3 impact effects x (sx, sy, age, kind) */
 };
+#define B1U_R3_NFX 3
 
 #define B1U_3D_PLANES 12
 
