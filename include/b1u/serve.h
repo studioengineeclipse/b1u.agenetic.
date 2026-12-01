@@ -6,6 +6,11 @@
 #ifndef B1U_SERVE_H
 #define B1U_SERVE_H
 
+#include <stddef.h>
+
 int b1u_serve(const char *host, int port, int w, int h, int threads, int max_seconds);
+/* optional, before b1u_serve: every render generates its final pixels from this learned
+ * corpus (B1U SYNTH); a request can opt out with synth=0 */
+int b1u_serve_set_corpus(const char *path, char *err, size_t errn);
 
 #endif

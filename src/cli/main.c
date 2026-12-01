@@ -54,7 +54,7 @@ static void usage(void) {
             "  verify  in.b1x|in.b1a                              static verification\n"
             "  run     in.b1x|in.b1a [-o out.png] [-t sec]        execute a raw atom program\n"
             "  quantum circuit.b1q [--json]                       quantum circuit on the fabric\n"
-            "  serve   [--port 8080] [--host 127.0.0.1]           live server (MJPEG streaming)\n"
+            "  serve   [--port 8080] [--host 127.0.0.1] [--corpus c.b1w]  live server (MJPEG streaming)\n"
             "  inspect image.png                                  image analysis on the fabric\n"
             "  bench                                              fabric throughput\n"
             "  lexicon                                            list bound concepts\n"
@@ -978,7 +978,13 @@ int main(int argc, char **argv) {
         b1u_buf_free(&rep);
         return 0;
     }
-    if (!strcmp(cmd, "serve")) return b1u_serve(o.host, o.port, o.w, o.h, o.threads, o.max_seconds);
+    if (!strcmp(cmd, "serve")) {
+        if (o.corpus) {
+            if (b1u_serve_set_corpus(o.corpus, err, sizeof err)) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+            fprintf(stderr, "  synth: every render generates from %s (add &synth=0 to a request to opt out)\n", o.corpus);
+        }
+        return b1u_serve(o.host, o.port, o.w, o.h, o.threads, o.max_seconds);
+    }
     if (!strcmp(cmd, "inspect")) {
         if (!o.prompt) { fprintf(stderr, "b1u inspect image.png\n"); return 2; }
         return cmd_inspect(o.prompt);

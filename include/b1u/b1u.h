@@ -48,6 +48,9 @@ int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char 
 typedef int (*b1u_post_fn)(void *user, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err,
                            size_t errn);
 void b1u_engine_set_post(b1u_engine *e, b1u_post_fn fn, void *user);
+/* the same, and the engine owns user: free_user(user) runs when the engine is freed or the
+ * post stage is replaced */
+void b1u_engine_set_post_owned(b1u_engine *e, b1u_post_fn fn, void *user, void (*free_user)(void *));
 
 /* game / host input channels (uniforms in0..in3) */
 void b1u_engine_set_input(b1u_engine *e, int ch, float v);

@@ -21,6 +21,8 @@ b1u learn forest.mp4 --tags "forest ruins path stone trees moth creature" \
 b1u render "a forest path with old stone ruins and god rays" --corpus anime.b1w -o still.png
 b1u video  "a forest glade at dawn" --corpus anime.b1w -d 6 -o glade.avi
 b1u render "..." --corpus anime.b1w --guide guide.png     # also save the guide frame
+b1u serve --corpus anime.b1w                               # live studio: every stream, still and video
+B1U_SYNTH_DEBUG=dbg/x b1u render "..." --corpus anime.b1w   # dump stacked bands, subject maps, field
 ```
 
 ## The corpus (`.b1w`)
@@ -44,14 +46,22 @@ RGB. It is used only for that.
 kept frame are dropped.
 
 **Subject maps.** The map separates drawn subjects from painted scenery without a neural
-net, using what anime looks like:
+net. It combines three cues:
 
-1. Characters and creatures are inked: thin lines darker than both sides. Painted backgrounds
-   are not. Line density, relative to the frame's own median (so a halftone or a busy
-   painting does not count as all subject), finds the inked cores.
-2. A colour model learned from those cores grows them over the cel fills between the lines,
-   such as a wing membrane or a coat. Only colours far more likely on the subject than on the
-   scenery, and only near a core, join.
+1. **Ink.** Characters and creatures are inked: thin lines darker than both sides. Painted
+   backgrounds are not. Line density, relative to the frame's own median (so a halftone or a
+   busy painting does not count as all subject), finds inked cores.
+2. **Motion.** For video, each frame is compared with its neighbouring frames from the same
+   source after the camera's shift between them is removed. The shift is searched at quarter
+   resolution, then refined to the pixel. Whatever still differs is moving against its world,
+   which catches characters whose outlines are soft.
+3. **Colour.** The cores from 1 and 2 give a colour model of the subjects, and the far-away
+   rest of the frame gives one of the scenery. Colours far more likely on the subjects, and
+   within reach of a core, join them. This fills the cel areas between the lines, such as a
+   jacket or a wing.
+
+Each map is split into connected components, one per character, and each component records
+its box, colour and silhouette.
 
 **Captions.** Captions are how a prompt finds its material, the same way a captioned dataset
 is searched. They work as follows:
@@ -88,9 +98,17 @@ Frames are chosen in this order:
 2. A **descriptor** ranks frames within a tier. It combines tone and colour layout on a 4×4 grid,
    contrast, and texture energy (busy foliage and drawn detail versus flat walls and sky).
    Near-duplicates are skipped.
-3. When the guide contains a **character**, the last one or two slots hold corpus frames with a
-   drawn subject, picked by caption, subject colour, and build. Each one is resampled so that its
-   subject's bounding box lands on the guide's subject.
+3. Each **figure** in the guide gets its own slot, or two when there is one figure. The slot holds
+   the corpus character that fits best. Fit is judged by:
+   - caption, scored on the prompt's character words;
+   - silhouette overlap (IoU on a 24×24 grid);
+   - completeness (characters cut off by the frame edge cost more);
+   - colour;
+   - scale (magnifying a small subject blurs it).
+
+   The frame is resampled so that this character's box lands on that figure's box. Atoms on a
+   figure start their search on it, in place. Figures come from PAINT's drawn characters and
+   from the fight compiler's fighters: both write their coverage to plane 16.
 
 ### Matching
 

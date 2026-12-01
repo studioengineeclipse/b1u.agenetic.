@@ -66,6 +66,10 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *o, char 
  * (temporal coherence for video); it is ignored if the size changed. */
 int b1u_synth_frame(b1u_synth *s, const uint8_t *guide_rgb, const float *subject, int w, int h, uint8_t *out_rgb,
                     int continue_field, char *err, size_t errn);
+/* where frame i of a sequence (n frames of w x h RGB8; src[j] = source of frame j, or NULL)
+ * has drawn subjects, 0..1: ink lines, motion against the camera-compensated neighbours of
+ * the same source, and a colour model grown from those cores. No learned model. */
+void b1u_synth_subject_map(const uint8_t *frames, const int *src, int n, int i, int w, int h, float *out);
 /* rank corpus frames by how many of the prompt's words their captions carry: scenery words
  * for the world, character words (by B1U's lexicon) for the subject slots */
 void b1u_synth_set_prompt(b1u_synth *s, const char *prompt);
@@ -84,5 +88,9 @@ typedef struct {
 } b1u_synth_stats;
 void b1u_synth_get_stats(const b1u_synth *s, b1u_synth_stats *st);
 void b1u_synth_free(b1u_synth *s);
+void b1u_synth_free_void(void *s); /* for b1u_engine_set_post_owned */
+/* a synthesiser of its own (field, fabrics, prompt ranking) over proto's corpus, which is
+ * shared read-only: proto must outlive it. For many concurrent sessions over one corpus. */
+b1u_synth *b1u_synth_share(const b1u_synth *proto);
 
 #endif

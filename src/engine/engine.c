@@ -14,6 +14,7 @@ struct b1u_engine {
     float input[4];
     b1u_post_fn post;
     void *post_user;
+    void (*post_free)(void *);
 };
 
 const char *b1u_version(void) { return B1U_VERSION_STRING; }
@@ -31,6 +32,7 @@ b1u_engine *b1u_engine_new(int w, int h, int threads) {
 
 void b1u_engine_free(b1u_engine *e) {
     if (!e) return;
+    if (e->post_free) e->post_free(e->post_user);
     b1u_fabric_free(e->fab);
     b1u_program_free(&e->prog);
     free(e);
@@ -156,9 +158,13 @@ int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err
     return 0;
 }
 
-void b1u_engine_set_post(b1u_engine *e, b1u_post_fn fn, void *user) {
+void b1u_engine_set_post(b1u_engine *e, b1u_post_fn fn, void *user) { b1u_engine_set_post_owned(e, fn, user, NULL); }
+
+void b1u_engine_set_post_owned(b1u_engine *e, b1u_post_fn fn, void *user, void (*free_user)(void *)) {
+    if (e->post_free && e->post_user != user) e->post_free(e->post_user);
     e->post = fn;
     e->post_user = user;
+    e->post_free = free_user;
 }
 
 int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char *err, size_t errn) {

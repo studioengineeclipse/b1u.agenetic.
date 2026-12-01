@@ -728,7 +728,9 @@ static void test_tensors(void) {
     b1u_tpack_init(&pk);
     b1u_tensor *a = b1u_tpack_add(&pk, "a.f32", B1U_DT_F32, 2, sh);
     memcpy(a->data, t.data, b1u_tensor_nbytes(&t));
-    b1u_tensor_convert(&t, b1u_tpack_add(&pk, "a.f16", B1U_DT_F32, 0, NULL), B1U_DT_F16);
+    b1u_tensor *f16 = b1u_tpack_add(&pk, "a.f16", B1U_DT_F32, 0, NULL);
+    b1u_tensor_free(f16);
+    b1u_tensor_convert(&t, f16, B1U_DT_F16);
     b1u_tensor *u8 = b1u_tpack_add(&pk, "a.u8", B1U_DT_F32, 0, NULL);
     b1u_tensor_free(u8);
     b1u_tensor_convert(&t, u8, B1U_DT_U8);
@@ -1233,6 +1235,59 @@ static void test_synth(void) {
     b1u_tpack_free(&pk2);
     remove(paths[0]);
     remove(paths[1]);
+
+    /* subject maps: a red figure moving against a textured world the camera pans across */
+    {
+        const int w = 160, h = 96, nf = 3;
+        uint8_t *fr = malloc((size_t)nf * w * h * 3);
+        int src3[3] = {0, 0, 0};
+        for (int f = 0; f < nf; f++)
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    uint8_t *px = fr + (((size_t)f * h + y) * w + x) * 3;
+                    float n = b1u_hash2f(7, (float)((x + 6 * f) / 3), (float)(y / 3)); /* world, panning 6 px/frame */
+                    px[0] = (uint8_t)(40 + 60 * n);
+                    px[1] = (uint8_t)(110 + 70 * n);
+                    px[2] = (uint8_t)(60 + 40 * n);
+                    int fx = 50 + 14 * f, fy = 30; /* the figure moves its own way */
+                    if (x >= fx && x < fx + 22 && y >= fy && y < fy + 44) {
+                        int edge = x == fx || x == fx + 21 || y == fy || y == fy + 43;
+                        px[0] = edge ? 20 : 200;
+                        px[1] = edge ? 10 : 30;
+                        px[2] = edge ? 15 : 40;
+                    }
+                }
+        float *sm = malloc(sizeof(float) * w * h);
+        b1u_synth_subject_map(fr, src3, nf, 1, w, h, sm);
+        double in = 0, outv = 0;
+        int ni = 0, no = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                int fx = 64;
+                if (x >= fx + 3 && x < fx + 19 && y >= 33 && y < 71) { in += sm[y * w + x]; ni++; }
+                else if (x < fx - 12 || x > fx + 34 || y > 86) { outv += sm[y * w + x]; no++; }
+            }
+        in /= ni;
+        outv /= no;
+        CHECK(in > 0.5 && outv < 0.15, "subject map: figure %.2f, world %.2f", in, outv);
+        free(sm);
+        free(fr);
+    }
+    /* fighters write the subject mask that the post stage receives */
+    {
+        b1u_engine *ef = b1u_engine_new(160, 90, 0);
+        CHECK(b1u_engine_set_prompt(ef, "two fighters duel in a dojo anime", 3, err, sizeof err) == 0, "fight prompt: %s", err);
+        double best = 0;
+        for (int k = 0; k < 6; k++) {
+            b1u_engine_render(ef, 0.6f * k, k, NULL, err, sizeof err);
+            const float *pl = b1u_engine_fabric(ef)->planes[B1U_PL_SUBJECT];
+            double c = 0;
+            for (int i = 0; i < 160 * 90; i++) c += pl[i] > 0.5f;
+            if (c / (160 * 90) > best) best = c / (160 * 90);
+        }
+        CHECK(best > 0.01, "fighters cover %.3f of the subject plane", best);
+        b1u_engine_free(ef);
+    }
 }
 
 int main(void) {

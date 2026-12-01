@@ -1430,6 +1430,15 @@ static void gen_post(cctx *cx) {
         c.z = cg1(b, OP_(LDP), 6);
     }
     int dep = cg1(b, OP_(LDP), 7), mid = cg1(b, OP_(LDP), 8);
+    /* subject mask (engine plane 16): where the fighters are, for the post stage (SYNTH) */
+    if (s->nfigures > 0) {
+        int sf = cg2(b, OP_(GE), mid, cg_c(b, (float)cx->fig_mat0));
+        int s1 = cg2(b, OP_(LT), mid, cg_c(b, (float)(cx->fig_mat0 + 4 * s->nfigures)));
+        cgi2(b, OP_(MUL), sf, s1);
+        cg_op(b, OP_(STP), B1U_PL_SUBJECT, sf, 0, 0);
+        cg_f(b, sf);
+        cg_f(b, s1);
+    }
     /* ---- edge detection (depth + material) ---- */
     int edge = cg1(b, OP_(MOV), cg_c(b, 0.0f));
     float ow = s->outline;
@@ -1963,7 +1972,7 @@ static void gen_post(cctx *cx) {
 int b1u_compile_3d(const b1u_scene *s, b1u_program *out, char *err, size_t errn) {
     b1u_program_init(out);
     out->seed = s->seed;
-    out->nplanes = B1U_3D_PLANES;
+    out->nplanes = s->nfigures > 0 ? B1U_ENGINE_PLANES : B1U_3D_PLANES;
     b1u_pb pb;
     b1u_pb_init(&pb, out);
     cctx cx;

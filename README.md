@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 480 unit/property checks + 56 end-to-end checks
+make test            # 483 unit/property checks + 58 end-to-end checks
 ```
 
 ## Use it
@@ -186,6 +186,7 @@ generated pixel is a corpus pixel and that output is identical across thread cou
 ./bin/b1u learn forest.mp4 --tags "forest ruins path stone trees" ref.png --tags "forest ruins" -o anime.b1w
 ./bin/b1u render "a forest path with old stone ruins and god rays" --corpus anime.b1w -o still.png
 ./bin/b1u video  "a forest glade at dawn" --corpus anime.b1w -d 6 -o glade.avi
+./bin/b1u serve  --corpus anime.b1w     # the live studio generates from the corpus too
 ```
 
 ## Tensors and parameters

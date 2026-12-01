@@ -32,6 +32,18 @@
 #include <unistd.h>
 
 static int g_w = 640, g_h = 360, g_threads = 0, g_max_seconds = 120;
+static b1u_synth *g_synth; /* corpus loaded at start (b1u_serve_set_corpus); sessions share it */
+
+int b1u_serve_set_corpus(const char *path, char *err, size_t errn) {
+    b1u_tpack pk;
+    if (b1u_tpack_load(&pk, path, err, errn)) return -1;
+    b1u_synth_opts o;
+    b1u_synth_defaults(&o);
+    o.threads = g_threads;
+    g_synth = b1u_synth_new(&pk, &o, err, errn);
+    b1u_tpack_free(&pk);
+    return g_synth ? 0 : -1;
+}
 
 extern const char *b1u_studio_html;
 
@@ -125,6 +137,14 @@ static b1u_engine *engine_for(const char *q, int *w, int *h, char *err, size_t e
     if (dur > 0) s->duration = dur;
     b1u_scene_finalize(s);
     int rc = b1u_engine_set_scene(e, s, err, errn);
+    /* with a corpus, the final pixels are generated from it (unless &synth=0) */
+    char sy[8] = "1";
+    qparam(q, "synth", sy, sizeof sy);
+    if (rc == 0 && g_synth && atoi(sy) != 0) {
+        b1u_synth *ss = b1u_synth_share(g_synth);
+        b1u_synth_set_prompt(ss, prompt);
+        b1u_engine_set_post_owned(e, b1u_synth_post, ss, b1u_synth_free_void);
+    }
     free(s);
     if (rc) { b1u_engine_free(e); return NULL; }
     return e;

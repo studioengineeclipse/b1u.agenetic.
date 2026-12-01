@@ -406,6 +406,10 @@ float b1u_fbm3(const uint8_t *perm, float x, float y, float z, int oct) {
     return sum;
 }
 
+/* float -> cell index; NaN and coordinates beyond int32 map to cell 0 (a C cast would be
+ * undefined there, and could differ between scalar and vector code) */
+static inline int32_t cellf(float v) { return fabsf(v) < 2.0e9f ? (int32_t)floorf(v) : 0; }
+
 static inline uint32_t hcell(uint32_t seed, int32_t x, int32_t y, int32_t z) {
     uint32_t h = seed ^ 0x9E3779B9U;
     h = b1u_hash_u32(h ^ (uint32_t)x);
@@ -415,14 +419,17 @@ static inline uint32_t hcell(uint32_t seed, int32_t x, int32_t y, int32_t z) {
 }
 
 float b1u_hash2f(uint32_t seed, float x, float y) {
-    return (float)(hcell(seed, (int32_t)floorf(x), (int32_t)floorf(y), 0) >> 8) * (1.0f / 16777216.0f);
+    return (float)(hcell(seed, cellf(x), cellf(y), 0) >> 8) * (1.0f / 16777216.0f);
 }
 
 float b1u_hash3f(uint32_t seed, float x, float y, float z) {
-    return (float)(hcell(seed, (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z)) >> 8) * (1.0f / 16777216.0f);
+    return (float)(hcell(seed, cellf(x), cellf(y), cellf(z)) >> 8) * (1.0f / 16777216.0f);
 }
 
 void b1u_voro2(uint32_t seed, float x, float y, float jitter, float out[5]) {
+    /* cells are addressed as int32: keep non-finite or enormous coordinates in range */
+    if (!(fabsf(x) < 1e9f)) x = 0.0f;
+    if (!(fabsf(y) < 1e9f)) y = 0.0f;
     float fx = floorf(x), fy = floorf(y);
     float b1 = 64.0f, b2 = 64.0f, bid = 0.0f, bdx = 0.0f, bdy = 0.0f;
     for (int j = -1; j <= 1; j++)

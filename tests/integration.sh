@@ -45,6 +45,22 @@ run "render with corpus" "$B" render "a forest glade with ruins" -w 320 -h 180 -
 run "render with corpus (4 threads)" "$B" render "a forest glade with ruins" -w 320 -h 180 --corpus "$OUT/c.b1w" --k 2 -o "$OUT/syn4.png" --threads 4
 if cmp -s "$OUT/syn1.png" "$OUT/syn4.png"; then ok "synth is thread-invariant (byte-identical PNG)"; else bad "synth differs across threads"; fi
 run "video with corpus (field carried)" "$B" video "a forest glade with ruins" -w 160 -h 90 -d 0.5 --fps 8 --corpus "$OUT/c.b1w" --k 2 --no-audio -o "$OUT/syn.gif"
+if command -v curl >/dev/null 2>&1; then
+    PORT=$((20000 + RANDOM % 20000))
+    "$B" serve --port $PORT --corpus "$OUT/c.b1w" -w 320 -h 180 >"$OUT/serve.log" 2>&1 &
+    SPID=$!
+    for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.2; done
+    Q="prompt=a%20forest%20glade%20with%20ruins&w=320&h=180&t=1"
+    if curl -sf -o "$OUT/srv_syn.png" "http://127.0.0.1:$PORT/frame.png?$Q" && curl -sf -o "$OUT/srv_raw.png" "http://127.0.0.1:$PORT/frame.png?$Q&synth=0"; then
+        if cmp -s "$OUT/srv_syn.png" "$OUT/srv_raw.png"; then bad "serve --corpus: synth frame equals the raw frame"; else ok "serve --corpus generates from the corpus (synth=0 opts out)"; fi
+    else
+        bad "serve --corpus frame requests"
+    fi
+    if timeout 4 curl -s -o "$OUT/stream.mjpg" "http://127.0.0.1:$PORT/stream?$Q&fps=6"; [ "$(grep -ac 'image/jpeg' "$OUT/stream.mjpg")" -ge 2 ]; then ok "live MJPEG stream through the corpus"; else bad "live stream with corpus"; fi
+    kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
+else
+    echo "  (curl not found: serve checks skipped)"
+fi
 for q in examples/quantum/*.b1q; do run "quantum $(basename "$q")" "$B" quantum "$q"; done
 
 echo "[determinism]"
