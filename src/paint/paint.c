@@ -856,735 +856,541 @@ static void fg_grass(pctx *P) {
 
 /* ------------------------------------------------------------------ forest program */
 
-/* ------------------------------------------------------------------ characters in the world */
+/* ------------------------------------------------------------------ characters, drawn */
 
 /*
- * Generated characters, compiled from their genome into one distance field and ray-marched
- * inside the painted world. Body: tapered limbs smooth-blended into a torso, a head with a
- * chin, fists, feet. Garments: hard-edged shells around the body parts they cover (jacket,
- * kimono robe with wide sleeves, trousers, skirt / hakama, belt with knot and tails, a cape
- * flattened behind the back, a hood). Hair styles, ears, horns and tails from the genome.
- * Each limb group is culled per tile against host-computed bounding spheres. Shading: cel
- * bands under the world's sun and canopy dapple, rim light, inked silhouette and contours,
- * the face drawn on the head, garment patterns (koi, stripes, checks, dots, seigaiha).
+ * Characters are drawn, not modelled: the host projects the pose to the screen, and every atom
+ * paints the illustration directly in screen space, back to front, the way an animator lays
+ * a cel. Each part is a tapered stroke shape filled with flat colour, a cel shadow band on the
+ * side away from the sun, hatching in the shadow, and an inked outline whose weight follows
+ * the figure's scale. Hair is drawn as tapered locks (fringe, spikes, falling strands) with a
+ * highlight ring; the face is drawn with anime conventions (lash line, iris gradient, pupil,
+ * two highlights, brows, nose tick, mouth); clothes are silhouettes with fold strokes.
  */
 typedef struct {
     pctx *P;
-    int f;           /* figure index */
-    V3 p;            /* sample point */
-    int d, m;        /* running distance and material (local id: 0 skin, 1 hair, 2+g garment) */
-    int want_n;
-    V3 n;            /* normal of the winning part (only when want_n) */
-    float hs, G, Lm, Hd;
-} fsdf;
+    int f;
+    int x, y;      /* pixel in screen units */
+    V3 out;        /* colour being painted (in place) */
+    int cov;       /* coverage of the character */
+    int k;         /* screen units per metre at the figure */
+    int aa, lw;    /* antialias width, ink width */
+    float L2[2];   /* light direction on screen */
+} fdr;
 
-static V3 fjoint(int f, int j) { return v3u(B1U_R3_FIG + (f * B1U_FIG_JOINTS + j) * 3); }
-static V3 fpt(int f, int k) { return v3u(B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + k * 3); }
+static int d2x(int f, int i) { return cg_u(B1U_R3_FIG2D + f * B1U_FIG2D_SZ + i * 2); }
+static int d2y(int f, int i) { return cg_u(B1U_R3_FIG2D + f * B1U_FIG2D_SZ + i * 2 + 1); }
+#define DJ(j) (j)
+#define DP(k) (16 + (k))
 
-/* tapered capsule between A and B (radii ra -> rb); q receives the offset from the axis */
-static int f_cone(b1u_pb *b, V3 p, V3 A, V3 B, float ra, float rb, V3 *q_out) {
-    V3 pa = v3sub(b, p, A), ba = v3sub(b, B, A);
-    int h = v3dot(b, pa, ba), bb = v3dot(b, ba, ba);
-    cg_op(b, OP_(MAX), bb, bb, C(1e-6f), 0);
-    cgi2(b, OP_(DIV), h, bb);
+/* tapered stroke from point a to point b (indices), radii in metres; returns distance, and
+ * the offset from the stroke's axis (for the cel shadow) in qx, qy */
+static int dseg(fdr *D, int a, int bb, float ra, float rb, int *qx, int *qy) {
+    b1u_pb *b = D->P->b;
+    int f = D->f;
+    int pax = cg2(b, OP_(SUB), D->x, d2x(f, a)), pay = cg2(b, OP_(SUB), D->y, d2y(f, a));
+    int bax = cg2(b, OP_(SUB), d2x(f, bb), d2x(f, a)), bay = cg2(b, OP_(SUB), d2y(f, bb), d2y(f, a));
+    int h = cg2(b, OP_(MUL), pax, bax);
+    cg_op(b, OP_(MAD), h, pay, bay, h);
+    int l2 = cg2(b, OP_(MUL), bax, bax);
+    cg_op(b, OP_(MAD), l2, bay, bay, l2);
+    cg_op(b, OP_(MAX), l2, l2, C(1e-9f), 0);
+    cgi2(b, OP_(DIV), h, l2);
     cg_op(b, OP_(SAT), h, h, 0, 0);
-    cg_op(b, OP_(NEG), bb, h, 0, 0);
-    V3 q = v3mad(b, ba, bb, pa);
-    int d = v3len(b, q);
-    cg_op(b, OP_(MIX), bb, C(ra), C(rb), h);
-    cgi2(b, OP_(SUB), d, bb);
-    v3free(b, pa); v3free(b, ba);
-    FREE(h, bb);
-    if (q_out) *q_out = q; else v3free(b, q);
+    cg_op(b, OP_(MUL), l2, bax, h, 0);
+    cgi2(b, OP_(SUB), pax, l2);
+    cg_op(b, OP_(MUL), l2, bay, h, 0);
+    cgi2(b, OP_(SUB), pay, l2);
+    int d = cg2(b, OP_(LEN2), pax, pay);
+    cg_op(b, OP_(MIX), l2, C(ra), C(rb), h);
+    cgi2(b, OP_(MUL), l2, D->k);
+    cgi2(b, OP_(SUB), d, l2);
+    FREE(bax, bay, h, l2);
+    if (qx) { *qx = pax; *qy = pay; } else FREE(pax, pay);
     return d;
 }
 
-/* fold part (d, material, q direction) into the accumulator; k > 0 blends smoothly */
-static void f_add(fsdf *S, int d, float mat, V3 q, int has_q, float k) {
-    b1u_pb *b = S->P->b;
-    int lt = cg2(b, OP_(LT), d, S->d);
-    cg_op(b, OP_(SEL), S->m, lt, C(mat), S->m);
-    if (S->want_n && has_q) {
-        cg_op(b, OP_(SEL), S->n.x, lt, q.x, S->n.x);
-        cg_op(b, OP_(SEL), S->n.y, lt, q.y, S->n.y);
-        cg_op(b, OP_(SEL), S->n.z, lt, q.z, S->n.z);
-    }
-    if (k > 0) {
-        /* polynomial smooth min */
-        int h = cg2(b, OP_(SUB), d, S->d);
-        cg_op(b, OP_(MAD), h, h, C(-0.5f / k), C(0.5f));
-        cg_op(b, OP_(SAT), h, h, 0, 0);
-        int mm = cg3(b, OP_(MIX), S->d, d, h);
-        int om = cg2(b, OP_(SUB), C(1.0f), h);
-        cgi2(b, OP_(MUL), om, h);
-        cg_op(b, OP_(MAD), S->d, om, C(-k), mm);
-        FREE(h, mm, om);
-    } else {
-        cg_op(b, OP_(MIN), S->d, S->d, d, 0);
-    }
-    cg_f(b, lt);
+/* disc around point a */
+static int ddisc(fdr *D, int a, float r, float ox, float oy, int *qx, int *qy) {
+    b1u_pb *b = D->P->b;
+    int f = D->f;
+    int x = cg2(b, OP_(SUB), D->x, d2x(f, a)), y = cg2(b, OP_(SUB), D->y, d2y(f, a));
+    if (ox != 0) cg_op(b, OP_(MAD), x, D->k, C(-ox), x);
+    if (oy != 0) cg_op(b, OP_(MAD), y, D->k, C(-oy), y);
+    int d = cg2(b, OP_(LEN2), x, y);
+    int rr = cg2(b, OP_(MUL), D->k, C(r));
+    cgi2(b, OP_(SUB), d, rr);
+    cg_f(b, rr);
+    if (qx) { *qx = x; *qy = y; } else FREE(x, y);
+    return d;
 }
 
-static void f_cone_add(fsdf *S, V3 A, V3 B, float ra, float rb, float mat, float k) {
-    b1u_pb *b = S->P->b;
+/* lay one shape: flat fill, cel shadow on the side away from the light (offset q, radius r),
+ * hatching in the shadow, inked outline */
+static void dlay(fdr *D, int d, const float *col, int qx, int qy, float rad, float shadow_k) {
+    b1u_pb *b = D->P->b;
     SCOPE_BEGIN
-    V3 q;
-    int d = f_cone(b, S->p, A, B, ra * S->hs, rb * S->hs, S->want_n ? &q : NULL);
-    f_add(S, d, mat, q, S->want_n, k);
+    int in = cg2(b, OP_(SUB), C(0.0f), d);
+    cgi2(b, OP_(DIV), in, D->aa);
+    cg_op(b, OP_(MAD), in, in, C(0.5f), C(0.5f));
+    cg_op(b, OP_(SAT), in, in, 0, 0);
+    V3 c = v3mov(b, K3(b, col));
+    if (qx >= 0) {
+        /* shadow band: offset along the light, relative to the local radius */
+        int s = cg2(b, OP_(MUL), qx, C(D->L2[0]));
+        cg_op(b, OP_(MAD), s, qy, C(D->L2[1]), s);
+        int rr = cg2(b, OP_(MUL), D->k, C(rad));
+        cgi2(b, OP_(DIV), s, rr);
+        int sh = cg3(b, OP_(SSTEP), C(-0.05f), C(-0.2f), s);
+        cgi2(b, OP_(MUL), sh, C(shadow_k));
+        /* hatching inside the shadow */
+        int hx = cg2(b, OP_(ADD), D->x, D->y);
+        cg_op(b, OP_(DIV), hx, hx, D->aa, 0);
+        cgi2(b, OP_(MUL), hx, C(0.22f));
+        cg_op(b, OP_(FRACT), hx, hx, 0, 0);
+        cg_op(b, OP_(SSTEP), hx, C(0.72f), C(0.86f), hx);
+        cgi2(b, OP_(MUL), hx, sh);
+        cgi2(b, OP_(MUL), hx, C(0.35f));
+        cg_op(b, OP_(MIX), c.x, c.x, cg2(b, OP_(MUL), c.x, C(0.62f)), sh);
+        cg_op(b, OP_(MIX), c.y, c.y, cg2(b, OP_(MUL), c.y, C(0.6f)), sh);
+        cg_op(b, OP_(MIX), c.z, c.z, cg2(b, OP_(MUL), c.z, C(0.72f)), sh);
+        cg_op(b, OP_(MIX), c.x, c.x, C(0.1f), hx);
+        cg_op(b, OP_(MIX), c.y, c.y, C(0.08f), hx);
+        cg_op(b, OP_(MIX), c.z, c.z, C(0.12f), hx);
+    }
+    cg_op(b, OP_(MIX), D->out.x, D->out.x, c.x, in);
+    cg_op(b, OP_(MIX), D->out.y, D->out.y, c.y, in);
+    cg_op(b, OP_(MIX), D->out.z, D->out.z, c.z, in);
+    /* ink outline, pressure varying along the contour */
+    int ad = cg1(b, OP_(ABS), d);
+    int pr = cg2(b, OP_(NOISE2), cg2(b, OP_(DIV), D->x, cg2(b, OP_(MUL), D->aa, C(14.0f))), cg2(b, OP_(DIV), D->y, cg2(b, OP_(MUL), D->aa, C(14.0f))));
+    cg_op(b, OP_(MAD), pr, pr, C(0.6f), C(1.0f));
+    cgi2(b, OP_(MUL), pr, D->lw);
+    int e = cg2(b, OP_(ADD), pr, D->aa);
+    int ln = cg3(b, OP_(SSTEP), e, pr, ad);
+    cg_op(b, OP_(MIX), D->out.x, D->out.x, C(0.10f), ln);
+    cg_op(b, OP_(MIX), D->out.y, D->out.y, C(0.08f), ln);
+    cg_op(b, OP_(MIX), D->out.z, D->out.z, C(0.12f), ln);
+    cgi2(b, OP_(MAX), D->cov, in);
+    cgi2(b, OP_(MAX), D->cov, ln);
     SCOPE_END
 }
 
-static void f_sphere_add(fsdf *S, V3 C0, float r, float mat, float k) {
-    b1u_pb *b = S->P->b;
+/* a stroke shape: dseg + dlay */
+static void dstroke(fdr *D, int a, int bb, float ra, float rb, const float *col, float sk) {
+    b1u_pb *b = D->P->b;
     SCOPE_BEGIN
-    V3 q = v3sub(b, S->p, C0);
-    int d = v3len(b, q);
-    cgi2(b, OP_(SUB), d, C(r * S->hs));
-    f_add(S, d, mat, q, 1, k);
+    int qx, qy;
+    int d = dseg(D, a, bb, ra, rb, &qx, &qy);
+    dlay(D, d, col, qx, qy, ra > rb ? ra : rb, sk);
     SCOPE_END
 }
 
-/* local coordinates of p in a frame (side, up, face) around origin O */
-static void f_local(b1u_pb *b, V3 p, V3 O, int f, int up_frame, int *lx, int *ly, int *lz) {
-    V3 q = v3sub(b, p, O);
-    V3 sd = fpt(f, B1U_FF_SIDE), fc = fpt(f, B1U_FF_FACE), up = fpt(f, up_frame);
-    *lx = v3dot(b, q, sd);
-    *ly = v3dot(b, q, up);
-    *lz = v3dot(b, q, fc);
-    v3free(b, q);
-}
-
-static int garm_index(const b1u_figure_look *L, int type) {
-    for (int g = 0; g < L->ngarm; g++)
-        if ((int)L->garm[g].type == type) return g;
-    return -1;
-}
-
-/* begin a culled group: returns the skip label (tiles where no lane is near the group) */
-static int f_group_begin(fsdf *S, int g) {
-    b1u_pb *b = S->P->b;
-    DBG("fig-group");
-    V3 Cg = v3u(B1U_R3_FIGEXTRA + (S->f * 5 + g) * 4);
-    int r = cg_u(B1U_R3_FIGEXTRA + (S->f * 5 + g) * 4 + 3);
-    V3 q = v3sub(b, S->p, Cg);
-    int d = v3len(b, q);
-    cgi2(b, OP_(SUB), d, r);
-    cg_op(b, OP_(LT), d, d, S->d, 0);
-    int lab = b1u_pb_label(b);
-    b1u_pb_jmp(b, OP_(JNONE), d, lab);
-    v3free(b, q);
-    cg_f(b, d);
-    return lab;
-}
-
-static void f_hair(fsdf *S, const b1u_figure_look *L) {
-    b1u_pb *b = S->P->b;
-    int f = S->f;
-    float Hd = S->Hd, hs = S->hs;
-    if (L->hair_style == B1U_HAIR_BALD) return;
+/* an ink-only line (folds, collars): a thin stroke without fill */
+static void dline(fdr *D, int a, int bb, float w) {
+    b1u_pb *b = D->P->b;
     SCOPE_BEGIN
-    int lx, ly, lz;
-    f_local(b, S->p, fjoint(f, 3), f, B1U_FF_HEADUP, &lx, &ly, &lz);
-    V3 q = v3sub(b, S->p, fpt(f, B1U_FP_HAIR));
-    int d = v3len(b, q);
-    float cap = (L->hair_style == B1U_HAIR_SHORT ? 0.108f : L->hair_style == B1U_HAIR_BOB ? 0.118f : 0.113f) * Hd * hs;
-    cgi2(b, OP_(SUB), d, C(cap));
-    if (L->hair_style == B1U_HAIR_SPIKY) {
-        /* spikes radiating from the crown, swept back */
-        int az = cg2(b, OP_(ATAN2), lx, cg1(b, OP_(NEG), lz));
-        cg_op(b, OP_(MAD), az, az, C(7.0f), cg2(b, OP_(MUL), ly, C(28.0f / hs)));
-        cg_op(b, OP_(SIN), az, az, 0, 0);
-        cg_op(b, OP_(MAX), az, az, C(0.0f), 0);
-        cgi2(b, OP_(MUL), az, az);
-        int w = cg3(b, OP_(SSTEP), C(-0.03f * hs), C(0.07f * hs), cg3(b, OP_(MAD), lz, C(-0.4f), ly));
-        cgi2(b, OP_(MUL), az, w);
-        cg_op(b, OP_(MAD), d, az, C(-0.045f * Hd * hs), d);
-        cgi2(b, OP_(MUL), d, C(0.6f));
-    }
-    /* the face stays clear: remove the front-low region, with a jagged fringe line */
-    {
-        int fr = cg2(b, OP_(MUL), lx, C(60.0f / (Hd * hs)));
-        cg_op(b, OP_(SIN), fr, fr, 0, 0);
-        cg_op(b, OP_(MAD), fr, fr, C(0.012f * Hd * hs), C(0.032f * Hd * hs));
-        int fl = cg2(b, OP_(SUB), fr, ly); /* > 0 below the fringe */
-        int ff = cg2(b, OP_(SUB), lz, C(0.02f * Hd * hs));
-        cgi2(b, OP_(MIN), fl, ff);
-        cgi2(b, OP_(MAX), d, fl);
-        FREE(fr, fl, ff);
-        if (L->hair_style == B1U_HAIR_BOB) {
-            int cut = cg2(b, OP_(SUB), C(-0.085f * Hd * hs), ly);
-            cgi2(b, OP_(MAX), d, cut);
-            cg_f(b, cut);
-        } else if (L->hair_style != B1U_HAIR_LONG) {
-            int cut = cg2(b, OP_(SUB), C(-0.045f * Hd * hs), ly);
-            cg_op(b, OP_(MAD), cut, lz, C(-0.6f), cut); /* lower at the back of the head */
-            cgi2(b, OP_(MAX), d, cut);
-            cg_f(b, cut);
-        }
-    }
-    f_add(S, d, 1.0f, q, 1, 0.0f);
+    int d = dseg(D, a, bb, 0, 0, NULL, NULL);
+    int ww = cg2(b, OP_(MUL), D->lw, C(w));
+    int e = cg2(b, OP_(ADD), ww, D->aa);
+    int ln = cg3(b, OP_(SSTEP), e, ww, d);
+    cg_op(b, OP_(MIX), D->out.x, D->out.x, C(0.10f), ln);
+    cg_op(b, OP_(MIX), D->out.y, D->out.y, C(0.08f), ln);
+    cg_op(b, OP_(MIX), D->out.z, D->out.z, C(0.12f), ln);
     SCOPE_END
-    /* extras by style */
-    if (L->hair_style == B1U_HAIR_LONG) {
-        SCOPE_BEGIN
-        V3 H = fjoint(f, 3), fc = fpt(f, B1U_FF_FACE), bu = fpt(f, B1U_FF_BODYUP);
-        V3 A = {cg3(b, OP_(MAD), fc.x, C(-0.05f * Hd * hs), H.x), cg3(b, OP_(MAD), fc.y, C(-0.05f * Hd * hs), H.y),
-                cg3(b, OP_(MAD), fc.z, C(-0.05f * Hd * hs), H.z)};
-        V3 B = {cg3(b, OP_(MAD), bu.x, C(-L->hair_len * hs), A.x), cg3(b, OP_(MAD), bu.y, C(-L->hair_len * hs), A.y),
-                cg3(b, OP_(MAD), bu.z, C(-L->hair_len * hs), A.z)};
-        cg_op(b, OP_(MAD), B.x, fc.x, C(-0.05f * hs), B.x);
-        cg_op(b, OP_(MAD), B.z, fc.z, C(-0.05f * hs), B.z);
-        f_cone_add(S, A, B, 0.1f * Hd, 0.075f * Hd, 1.0f, 0.03f * hs);
-        SCOPE_END
-    } else if (L->hair_style == B1U_HAIR_PONY) {
-        SCOPE_BEGIN
-        V3 Hh = fpt(f, B1U_FP_HAIR), fc = fpt(f, B1U_FF_FACE), bu = fpt(f, B1U_FF_BODYUP);
-        V3 T = {cg3(b, OP_(MAD), fc.x, C(-0.115f * Hd * hs), Hh.x), cg3(b, OP_(MAD), fc.y, C(-0.115f * Hd * hs), Hh.y),
-                cg3(b, OP_(MAD), fc.z, C(-0.115f * Hd * hs), Hh.z)};
-        f_sphere_add(S, T, 0.032f * Hd, 1.0f, 0.0f);
-        V3 E = {cg3(b, OP_(MAD), bu.x, C(-L->hair_len * hs), T.x), cg3(b, OP_(MAD), bu.y, C(-L->hair_len * hs), T.y),
-                cg3(b, OP_(MAD), bu.z, C(-L->hair_len * hs), T.z)};
-        cg_op(b, OP_(MAD), E.x, fc.x, C(-0.08f * hs), E.x);
-        cg_op(b, OP_(MAD), E.z, fc.z, C(-0.08f * hs), E.z);
-        f_cone_add(S, T, E, 0.045f * Hd, 0.016f * Hd, 1.0f, 0.02f * hs);
-        SCOPE_END
-    } else if (L->hair_style == B1U_HAIR_BUN) {
-        SCOPE_BEGIN
-        V3 Hh = fpt(f, B1U_FP_HAIR), fc = fpt(f, B1U_FF_FACE), hu = fpt(f, B1U_FF_HEADUP);
-        V3 T = {cg3(b, OP_(MAD), fc.x, C(-0.05f * Hd * hs), Hh.x), cg3(b, OP_(MAD), fc.y, C(-0.05f * Hd * hs), Hh.y),
-                cg3(b, OP_(MAD), fc.z, C(-0.05f * Hd * hs), Hh.z)};
-        cg_op(b, OP_(MAD), T.x, hu.x, C(0.095f * Hd * hs), T.x);
-        cg_op(b, OP_(MAD), T.y, hu.y, C(0.095f * Hd * hs), T.y);
-        cg_op(b, OP_(MAD), T.z, hu.z, C(0.095f * Hd * hs), T.z);
-        f_sphere_add(S, T, 0.05f * Hd, 1.0f, 0.015f * hs);
-        SCOPE_END
-    }
 }
 
-/* the whole character distance field at S->p */
-static void f_map(fsdf *S) {
-    b1u_pb *b = S->P->b;
-    const b1u_figure_look *L = &S->P->s->figs[S->f];
-    int f = S->f;
-    float G = S->G, Lm = S->Lm, Hd = S->Hd, hs = S->hs, sk = 0.035f * hs;
-    cg_op(b, OP_(MOV), S->d, C(1e3f), 0, 0);
-    cg_op(b, OP_(MOV), S->m, C(0.0f), 0, 0);
-    if (S->want_n) {
-        cg_op(b, OP_(MOV), S->n.x, C(0.0f), 0, 0);
-        cg_op(b, OP_(MOV), S->n.y, C(1.0f), 0, 0);
-        cg_op(b, OP_(MOV), S->n.z, C(0.0f), 0, 0);
-    }
-    int gj = garm_index(L, B1U_GARM_JACKET), gr = garm_index(L, B1U_GARM_ROBE), gp = garm_index(L, B1U_GARM_PANTS);
-    int gs = garm_index(L, B1U_GARM_SKIRT), gb = garm_index(L, B1U_GARM_BELT), gc = garm_index(L, B1U_GARM_CAPE);
-    int gh = garm_index(L, B1U_GARM_HOOD);
-    int top = gr >= 0 ? gr : gj;
-    /* ---- torso group: body core, head, hair, torso garments, belt, cape, hood, ears, horns, tail */
-    {
-        int lab = f_group_begin(S, 0);
-        f_cone_add(S, fjoint(f, 0), fjoint(f, 1), 0.112f * G, 0.13f * G, 0, 0);
-        f_cone_add(S, fjoint(f, 4), fjoint(f, 7), 0.058f * G, 0.058f * G, 0, sk);
-        f_cone_add(S, fjoint(f, 10), fjoint(f, 13), 0.085f * G, 0.085f * G, 0, sk);
-        f_cone_add(S, fjoint(f, 2), fjoint(f, 3), 0.045f, 0.042f, 0, sk);
-        f_sphere_add(S, fjoint(f, 3), 0.1f * Hd, 0, sk * 0.6f);
-        f_cone_add(S, fjoint(f, 3), fpt(f, B1U_FP_CHIN), 0.088f * Hd, 0.048f * Hd, 0, 0.03f * hs);
-        if (top >= 0) {
-            const b1u_garment *T = &L->garm[top];
-            float mt = 2.0f + top;
-            if (gr >= 0) f_cone_add(S, fjoint(f, 1), fpt(f, B1U_FP_ROBEHEM), 0.145f * G + 0.012f, 0.15f * G + 0.03f + T->flare, mt, 0);
-            else f_cone_add(S, fpt(f, B1U_FP_HEM), fjoint(f, 1), 0.135f * G + 0.012f, 0.148f * G + 0.012f, mt, 0);
-            f_cone_add(S, fjoint(f, 4), fjoint(f, 7), 0.074f * G, 0.074f * G, mt, 0.02f * hs);
-        }
-        if (gs >= 0) {
-            const b1u_garment *T = &L->garm[gs];
-            f_cone_add(S, fpt(f, B1U_FP_BELT), fpt(f, B1U_FP_SKIRTHEM), 0.135f * G, 0.135f * G + T->flare, 2.0f + gs, 0);
-        }
-        if (gb >= 0) {
-            SCOPE_BEGIN
-            int lx, ly, lz;
-            f_local(b, S->p, fpt(f, B1U_FP_BELT), f, B1U_FF_BODYUP, &lx, &ly, &lz);
-            int rad = cg2(b, OP_(LEN2), lx, lz);
-            int d = cg1(b, OP_(ABS), ly);
-            cgi2(b, OP_(SUB), d, C(0.026f * hs));
-            cgi2(b, OP_(SUB), rad, C((0.152f * G + 0.03f) * hs));
-            cgi2(b, OP_(MAX), d, rad);
-            V3 q = {lx, cg1(b, OP_(MOV), C(0.0f)), lz};
-            f_add(S, d, 2.0f + gb, q, 0, 0);
-            SCOPE_END
-            f_sphere_add(S, fpt(f, B1U_FP_KNOT), 0.03f, 2.0f + gb, 0);
-            f_cone_add(S, fpt(f, B1U_FP_KNOT), fpt(f, B1U_FP_TAILL), 0.02f, 0.016f, 2.0f + gb, 0);
-            f_cone_add(S, fpt(f, B1U_FP_KNOT), fpt(f, B1U_FP_TAILR), 0.02f, 0.016f, 2.0f + gb, 0);
-        }
-        if (gc >= 0) {
-            /* cape: a tapered cone squashed along the facing axis into a sheet */
-            SCOPE_BEGIN
-            V3 A = fpt(f, B1U_FP_CAPETOP), fc = fpt(f, B1U_FF_FACE);
-            V3 q0 = v3sub(b, S->p, A);
-            int along = v3dot(b, q0, fc);
-            V3 ps = {cg3(b, OP_(MAD), fc.x, cg2(b, OP_(MUL), along, C(3.0f)), S->p.x),
-                     cg3(b, OP_(MAD), fc.y, cg2(b, OP_(MUL), along, C(3.0f)), S->p.y),
-                     cg3(b, OP_(MAD), fc.z, cg2(b, OP_(MUL), along, C(3.0f)), S->p.z)};
-            V3 q;
-            int d = f_cone(b, ps, A, fpt(f, B1U_FP_CAPEBOT), 0.17f * G * hs, 0.27f * G * hs, &q);
-            cgi2(b, OP_(MUL), d, C(0.25f));
-            f_add(S, d, 2.0f + gc, q, 1, 0);
-            SCOPE_END
-        }
-        if (gh >= 0) {
-            SCOPE_BEGIN
-            int lx, ly, lz;
-            f_local(b, S->p, fjoint(f, 3), f, B1U_FF_HEADUP, &lx, &ly, &lz);
-            V3 q = v3sub(b, S->p, fpt(f, B1U_FP_HAIR));
-            int d = v3len(b, q);
-            cgi2(b, OP_(SUB), d, C(0.138f * Hd * hs));
-            int open = cg2(b, OP_(SUB), C(0.035f * Hd * hs), lz); /* the face opening */
-            int o2 = cg2(b, OP_(ADD), ly, C(0.06f * Hd * hs));
-            cgi2(b, OP_(MAX), open, cg1(b, OP_(NEG), o2));
-            cgi2(b, OP_(MAX), d, open);
-            f_add(S, d, 2.0f + gh, q, 1, 0);
-            SCOPE_END
-        } else {
-            f_hair(S, L);
-        }
-        if (L->ears != B1U_EARS_NONE) {
-            float em = L->ears == B1U_EARS_ELF ? 0.0f : 1.0f;
-            if (L->ears == B1U_EARS_BEAR) {
-                f_sphere_add(S, fpt(f, B1U_FP_EARBL), 0.036f * Hd, em, 0.01f * hs);
-                f_sphere_add(S, fpt(f, B1U_FP_EARBR), 0.036f * Hd, em, 0.01f * hs);
-            } else {
-                float r0 = L->ears == B1U_EARS_ELF ? 0.02f : 0.032f;
-                f_cone_add(S, fpt(f, B1U_FP_EARBL), fpt(f, B1U_FP_EARTL), r0 * Hd, 0.003f, em, 0.01f * hs);
-                f_cone_add(S, fpt(f, B1U_FP_EARBR), fpt(f, B1U_FP_EARTR), r0 * Hd, 0.003f, em, 0.01f * hs);
-            }
-        }
-        if (L->horns) {
-            f_cone_add(S, fpt(f, B1U_FP_HORNBL), fpt(f, B1U_FP_HORNTL), 0.026f * Hd, 0.004f, 1.0f, 0.008f * hs);
-            f_cone_add(S, fpt(f, B1U_FP_HORNBR), fpt(f, B1U_FP_HORNTR), 0.026f * Hd, 0.004f, 1.0f, 0.008f * hs);
-        }
-        if (L->tail > 0) {
-            f_cone_add(S, fpt(f, B1U_FP_TAIL0), fpt(f, B1U_FP_TAIL1), 0.04f, 0.05f, 1.0f, 0.02f * hs);
-            f_cone_add(S, fpt(f, B1U_FP_TAIL1), fpt(f, B1U_FP_TAIL2), 0.05f, 0.045f, 1.0f, 0.02f * hs);
-            f_cone_add(S, fpt(f, B1U_FP_TAIL2), fpt(f, B1U_FP_TAIL3), 0.045f, 0.012f, 1.0f, 0.02f * hs);
-        }
-        b1u_pb_place(b, lab);
-    }
-    /* ---- arms: upper arm, forearm, fist; sleeves */
-    for (int side = 0; side < 2; side++) {
-        int lab = f_group_begin(S, side ? 2 : 1);
-        int sh = side ? 7 : 4, el = side ? 8 : 5, ha = side ? 9 : 6;
-        f_cone_add(S, fjoint(f, sh), fjoint(f, el), 0.048f * Lm, 0.04f * Lm, 0, sk);
-        f_cone_add(S, fjoint(f, el), fjoint(f, ha), 0.04f * Lm, 0.031f * Lm, 0, sk);
-        f_cone_add(S, fjoint(f, ha), fpt(f, side ? B1U_FP_FISTR : B1U_FP_FISTL), 0.033f * Lm, 0.043f * Lm, 0, 0.015f * hs);
-        if (top >= 0) {
-            const b1u_garment *T = &L->garm[top];
-            float mt = 2.0f + top;
-            int slv = side ? B1U_FP_SLVR : B1U_FP_SLVL;
-            float flare = gr >= 0 ? 0.05f + T->flare * 0.5f : T->flare;
-            if (T->sleeve > 0.5f) {
-                f_cone_add(S, fjoint(f, sh), fjoint(f, el), 0.062f * Lm, 0.054f * Lm, mt, 0);
-                f_cone_add(S, fjoint(f, el), fpt(f, slv), 0.054f * Lm, 0.056f * Lm + flare, mt, 0.012f * hs);
-            } else if (T->sleeve > 0.05f) {
-                f_cone_add(S, fjoint(f, sh), fpt(f, slv), 0.062f * Lm, 0.058f * Lm + flare, mt, 0);
-            }
-        }
-        b1u_pb_place(b, lab);
-    }
-    /* ---- legs: thigh, shin, foot; trousers */
-    for (int side = 0; side < 2; side++) {
-        int lab = f_group_begin(S, side ? 4 : 3);
-        int hp = side ? 13 : 10, kn = side ? 14 : 11;
-        int heel = side ? B1U_FP_HEELR : B1U_FP_HEELL, toe = side ? B1U_FP_TOER : B1U_FP_TOEL;
-        f_cone_add(S, fjoint(f, hp), fjoint(f, kn), 0.072f * Lm, 0.054f * Lm, 0, sk);
-        f_cone_add(S, fjoint(f, kn), fpt(f, heel), 0.054f * Lm, 0.04f * Lm, 0, sk);
-        f_cone_add(S, fpt(f, heel), fpt(f, toe), 0.042f * Lm, 0.03f * Lm, 0, 0.02f * hs);
-        if (gp >= 0) {
-            const b1u_garment *T = &L->garm[gp];
-            int hem = side ? B1U_FP_PHEMR : B1U_FP_PHEML;
-            f_cone_add(S, fjoint(f, hp), fjoint(f, kn), 0.084f * Lm + 0.01f, 0.068f * Lm + 0.012f, 2.0f + gp, 0);
-            f_cone_add(S, fjoint(f, kn), fpt(f, hem), 0.068f * Lm + 0.012f, 0.068f * Lm + 0.014f + T->flare, 2.0f + gp, 0.01f * hs);
-        }
-        b1u_pb_place(b, lab);
-    }
+/* a tapered lock of hair from the crown region: offsets in head radii relative to point a */
+static void dlock(fdr *D, int a, float R, float x0, float y0, float x1, float y1, float w, const float *col) {
+    b1u_pb *b = D->P->b;
+    int f = D->f;
+    SCOPE_BEGIN
+    int ax = cg3(b, OP_(MAD), D->k, C(x0 * R), d2x(f, a)), ay = cg3(b, OP_(MAD), D->k, C(y0 * R), d2y(f, a));
+    int bx = cg3(b, OP_(MAD), D->k, C(x1 * R), d2x(f, a)), by = cg3(b, OP_(MAD), D->k, C(y1 * R), d2y(f, a));
+    int pax = cg2(b, OP_(SUB), D->x, ax), pay = cg2(b, OP_(SUB), D->y, ay);
+    cgi2(b, OP_(SUB), bx, ax);
+    cgi2(b, OP_(SUB), by, ay);
+    int h = cg2(b, OP_(MUL), pax, bx);
+    cg_op(b, OP_(MAD), h, pay, by, h);
+    int l2 = cg2(b, OP_(MUL), bx, bx);
+    cg_op(b, OP_(MAD), l2, by, by, l2);
+    cg_op(b, OP_(MAX), l2, l2, C(1e-9f), 0);
+    cgi2(b, OP_(DIV), h, l2);
+    cg_op(b, OP_(SAT), h, h, 0, 0);
+    cg_op(b, OP_(MAD), pax, bx, cg1(b, OP_(NEG), h), pax);
+    cg_op(b, OP_(MAD), pay, by, cg1(b, OP_(NEG), h), pay);
+    int d = cg2(b, OP_(LEN2), pax, pay);
+    /* lock profile: full at the root, a sharp tip */
+    int wr = cg2(b, OP_(SUB), C(1.0f), h);
+    cg_op(b, OP_(SQRT), wr, wr, 0, 0);
+    cgi2(b, OP_(MUL), wr, D->k);
+    cgi2(b, OP_(MUL), wr, C(w * R));
+    cgi2(b, OP_(SUB), d, wr);
+    dlay(D, d, col, pax, pay, w * R, 0.8f);
+    SCOPE_END
 }
 
-/* garment pattern value (0 base colour, 1 secondary, 2 white) at body-local (u, v) */
-static int f_pattern(b1u_pb *b, int pat, int u, int v) {
-    switch (pat) {
-    case B1U_CPAT_STRIPES: {
-        int x = cg2(b, OP_(MUL), v, C(11.0f));
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cg_op(b, OP_(SSTEP), x, C(0.45f), C(0.55f), x);
-        return x;
-    }
-    case B1U_CPAT_CHECK: {
-        int x = cg2(b, OP_(MUL), u, C(9.0f)), y = cg2(b, OP_(MUL), v, C(9.0f));
-        cg_op(b, OP_(FLOOR), x, x, 0, 0);
-        cg_op(b, OP_(FLOOR), y, y, 0, 0);
-        cgi2(b, OP_(ADD), x, y);
-        cgi2(b, OP_(MUL), x, C(0.5f));
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cgi2(b, OP_(MUL), x, C(2.0f));
-        cg_f(b, y);
-        return x;
-    }
-    case B1U_CPAT_DOTS: {
-        int x = cg2(b, OP_(MUL), u, C(14.0f)), y = cg2(b, OP_(MUL), v, C(14.0f));
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cg_op(b, OP_(FRACT), y, y, 0, 0);
-        cgi2(b, OP_(SUB), x, C(0.5f));
-        cgi2(b, OP_(SUB), y, C(0.5f));
-        cg_op(b, OP_(LEN2), x, x, y, 0);
-        cg_op(b, OP_(SSTEP), x, C(0.24f), C(0.2f), x);
-        cg_f(b, y);
-        return x;
-    }
-    case B1U_CPAT_WAVES: { /* seigaiha: overlapping concentric arcs */
-        int x = cg2(b, OP_(MUL), u, C(9.0f)), y = cg2(b, OP_(MUL), v, C(18.0f));
-        int row = cg1(b, OP_(FLOOR), y);
-        cg_op(b, OP_(MUL), row, row, C(0.5f), 0);
-        cgi2(b, OP_(ADD), x, row);
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cg_op(b, OP_(FRACT), y, y, 0, 0);
-        cgi2(b, OP_(SUB), x, C(0.5f));
-        cg_op(b, OP_(LEN2), x, x, y, 0);
-        cgi2(b, OP_(MUL), x, C(3.0f));
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cg_op(b, OP_(SSTEP), x, C(0.55f), C(0.65f), x);
-        FREE(y, row);
-        return x;
-    }
-    case B1U_CPAT_KOI: { /* koi swimming across the cloth: orange bodies with white patches */
-        int x = cg2(b, OP_(MUL), u, C(6.5f)), y = cg2(b, OP_(MUL), v, C(6.5f));
-        int cx = cg1(b, OP_(FLOOR), x), cy = cg1(b, OP_(FLOOR), y);
-        int h = cg2(b, OP_(HASH2), cx, cy);
-        int a = cg2(b, OP_(MUL), h, C(6.2831f));
-        cg_op(b, OP_(FRACT), x, x, 0, 0);
-        cg_op(b, OP_(FRACT), y, y, 0, 0);
-        cgi2(b, OP_(SUB), x, C(0.5f));
-        cgi2(b, OP_(SUB), y, C(0.5f));
-        int ca = cg1(b, OP_(COS), a), sa = cg1(b, OP_(SIN), a);
-        int fx = cg2(b, OP_(MUL), x, ca);
-        cg_op(b, OP_(MAD), fx, y, sa, fx);
-        int fy = cg2(b, OP_(MUL), y, ca);
-        cg_op(b, OP_(MAD), fy, x, cg1(b, OP_(NEG), sa), fy);
-        /* body ellipse + forked tail behind it */
-        int e = cg2(b, OP_(MUL), fx, C(1.0f / 0.3f));
-        cgi2(b, OP_(MUL), e, e);
-        int e2 = cg2(b, OP_(MUL), fy, C(1.0f / 0.11f));
-        cg_op(b, OP_(MAD), e, e2, e2, e);
-        int body = cg3(b, OP_(SSTEP), C(1.0f), C(0.8f), e);
-        cg_op(b, OP_(ADD), e2, fx, C(0.33f), 0);
-        int tl = cg1(b, OP_(ABS), fy);
-        cg_op(b, OP_(MAD), tl, e2, C(-0.9f), tl);
-        cg_op(b, OP_(SSTEP), tl, C(0.02f), C(0.0f), tl);
-        cgi2(b, OP_(MUL), tl, cg3(b, OP_(SSTEP), C(0.12f), C(0.1f), cg1(b, OP_(ABS), e2)));
-        cgi2(b, OP_(MAX), body, tl);
-        cgi2(b, OP_(MUL), body, cg2(b, OP_(GT), h, C(0.35f)));
-        /* white patches on the fish */
-        int wp = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), fx, C(12.0f)), cg3(b, OP_(MAD), fy, C(12.0f), cg2(b, OP_(MUL), h, C(50.0f))));
-        cg_op(b, OP_(SSTEP), wp, C(0.05f), C(0.15f), wp);
-        cg_op(b, OP_(MAD), body, wp, body, body); /* 1 orange, 2 white */
-        FREE(x, y, cx, cy, h, a, ca, sa, fx, fy, e, e2, tl, wp);
-        return body;
-    }
-    default: return cg1(b, OP_(MOV), C(0.0f));
-    }
-}
-
-/* render every figure into the accumulator, depth-tested against plane 7 */
-static void gen_figures_paint(pctx *P) {
+static void gen_figures_drawn(pctx *P) {
     b1u_pb *b = P->b;
     const b1u_scene *sc = P->s;
     for (int f = 0; f < sc->nfigures && f < 2; f++) {
         const b1u_figure_look *L = &sc->figs[f];
         SCOPE_BEGIN
-        DBG("fig-start");
-        float hs = L->height > 0 ? L->height / 1.75f : 1.0f;
-        /* normalised ray */
-        int rl = v3len(b, P->rd);
-        cg_op(b, OP_(RCP), rl, rl, 0, 0);
-        V3 rd = v3scale(b, P->rd, rl);
-        cg_f(b, rl);
-        /* whole-figure bounding sphere */
-        V3 Cb = fpt(f, B1U_FF_BOUND);
-        int R = cg_u(B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_BRAD * 3);
-        V3 oc = v3sub(b, P->ro, Cb);
-        int bq = v3dot(b, oc, rd);
-        int cc = v3dot(b, oc, oc);
-        cg_op(b, OP_(MAD), cc, R, cg1(b, OP_(NEG), R), cc);
-        int disc = cg2(b, OP_(MUL), bq, bq);
-        cgi2(b, OP_(SUB), disc, cc);
-        v3free(b, oc);
-        int inb = cg2(b, OP_(GT), disc, C(0.0f));
+        const int base = B1U_R3_FIG2D + f * B1U_FIG2D_SZ + B1U_FIG2D_NPT * 2;
+        /* screen bounding box: tiles outside it skip the whole figure */
+        int inb = cg2(b, OP_(GT), P->sx, cg_u(base + 4));
+        cgi2(b, OP_(MUL), inb, cg2(b, OP_(LT), P->sx, cg_u(base + 5)));
+        cgi2(b, OP_(MUL), inb, cg2(b, OP_(GT), P->sy, cg_u(base + 6)));
+        cgi2(b, OP_(MUL), inb, cg2(b, OP_(LT), P->sy, cg_u(base + 7)));
         int skipf = b1u_pb_label(b);
         b1u_pb_jmp(b, OP_(JNONE), inb, skipf);
-        cg_op(b, OP_(MAX), disc, disc, C(0.0f), 0);
-        cg_op(b, OP_(SQRT), disc, disc, 0, 0);
-        int t = cg2(b, OP_(SUB), cg1(b, OP_(NEG), bq), disc);
-        int t1 = cg2(b, OP_(SUB), disc, bq);
-        cg_op(b, OP_(MAX), t, t, C(0.05f), 0);
-        FREE(bq, cc, disc);
-        /* sphere trace */
-        fsdf S;
-        memset(&S, 0, sizeof S);
-        S.P = P;
-        S.f = f;
-        S.hs = hs;
-        S.G = L->girth > 0 ? L->girth : 1.0f;
-        S.Lm = L->limb > 0 ? L->limb : 1.0f;
-        S.Hd = L->head > 0 ? L->head : 1.0f;
-        S.p = v3r(b);
-        S.d = cg_r(b);
-        S.m = cg_r(b);
-        int hit = cg1(b, OP_(MOV), C(0.0f)), done = cg_r(b);
-        cg_op(b, OP_(SEL), done, inb, C(0.0f), C(1.0f));
-        int mind = cg1(b, OP_(MOV), C(1e3f)), tmin = cg1(b, OP_(MOV), C(0.0f));
-        int k = b1u_pb_k(b);
-        int top = b1u_pb_label(b), out = b1u_pb_label(b);
-        cg_op(b, OP_(KSET), k, 44, 0, 0);
-        b1u_pb_place(b, top);
+        fdr D;
+        memset(&D, 0, sizeof D);
+        D.P = P;
+        D.f = f;
+        D.x = P->sx;
+        D.y = P->sy;
+        D.k = cg_u(base + 0);
+        D.aa = cg2(b, OP_(DIV), C(2.2f), cg_u(B1U_U_HEIGHT));
+        D.lw = cg2(b, OP_(MUL), D.k, C(0.0065f));
+        cg_op(b, OP_(MAX), D.lw, D.lw, cg2(b, OP_(MUL), D.aa, C(0.55f)), 0);
+        float lx = P->L[0], ly = P->L[1], ll = sqrtf(lx * lx + ly * ly);
+        D.L2[0] = ll > 1e-3f ? lx / ll : 0.6f;
+        D.L2[1] = ll > 1e-3f ? ly / ll : 0.8f;
+        D.out = (V3){cg1(b, OP_(LDP), 4), cg1(b, OP_(LDP), 5), cg1(b, OP_(LDP), 6)};
+        D.cov = cg1(b, OP_(MOV), C(0.0f));
+        /* palette from the genome, lit by the world */
+        const palette *pl = &P->pal;
+        float lightk[3];
+        for (int i = 0; i < 3; i++) lightk[i] = 0.55f + 0.45f * pl->sun[i];
+        float skin[3], hair[3], top[3] = {0}, bot[3] = {0}, belt[3] = {0}, cape[3] = {0}, hood[3] = {0}, shoe[3];
+        for (int i = 0; i < 3; i++) { skin[i] = L->skin[i] * lightk[i]; hair[i] = L->hair[i] * lightk[i]; shoe[i] = 0.18f * lightk[i]; }
+        int gj = -1, gr = -1, gp = -1, gs = -1, gb = -1, gc = -1, gh = -1;
+        for (int g = 0; g < L->ngarm; g++) {
+            int ty = (int)L->garm[g].type;
+            float cc[3];
+            for (int i = 0; i < 3; i++) cc[i] = L->garm[g].color[i] * lightk[i];
+            if (ty == B1U_GARM_JACKET) { gj = g; memcpy(top, cc, sizeof cc); }
+            if (ty == B1U_GARM_ROBE) { gr = g; memcpy(top, cc, sizeof cc); }
+            if (ty == B1U_GARM_PANTS) { gp = g; memcpy(bot, cc, sizeof cc); }
+            if (ty == B1U_GARM_SKIRT) { gs = g; memcpy(bot, cc, sizeof cc); }
+            if (ty == B1U_GARM_BELT) { gb = g; memcpy(belt, cc, sizeof cc); }
+            if (ty == B1U_GARM_CAPE) { gc = g; memcpy(cape, cc, sizeof cc); }
+            if (ty == B1U_GARM_HOOD) { gh = g; memcpy(hood, cc, sizeof cc); }
+        }
+        const int has_top = gj >= 0 || gr >= 0;
+        const float *topc = has_top ? top : skin;
+        float G = L->girth > 0 ? L->girth : 1.0f, Lm = L->limb > 0 ? L->limb : 1.0f, Hd = L->head > 0 ? L->head : 1.0f;
+        float hs = L->height > 0 ? L->height / 1.75f : 1.0f;
+        float R = 0.105f * Hd * hs; /* head radius, metres */
+        G *= hs;
+        Lm *= hs;
+        /* ---- behind the body: cape, long hair, tail ---- */
+        if (gc >= 0) dstroke(&D, DP(B1U_FP_CAPETOP), DP(B1U_FP_CAPEBOT), 0.17f * G, 0.3f * G, cape, 1.0f);
+        if (gh < 0 && L->hair_style == B1U_HAIR_LONG) {
+            dlock(&D, DJ(3), R, -0.95f, 0.2f, -1.15f, -2.0f - L->hair_len * 2.0f, 0.55f, hair);
+            dlock(&D, DJ(3), R, 0.95f, 0.2f, 1.15f, -2.0f - L->hair_len * 2.0f, 0.55f, hair);
+            dlock(&D, DJ(3), R, 0.0f, 0.3f, 0.0f, -2.2f - L->hair_len * 2.0f, 0.9f, hair);
+        }
+        if (gh < 0 && L->hair_style == B1U_HAIR_PONY) dlock(&D, DJ(3), R, 0.55f, 0.6f, 1.25f, -2.3f, 0.45f, hair);
+        if (L->tail > 0) {
+            dstroke(&D, DP(B1U_FP_TAIL0), DP(B1U_FP_TAIL1), 0.04f, 0.055f, hair, 0.8f);
+            dstroke(&D, DP(B1U_FP_TAIL1), DP(B1U_FP_TAIL2), 0.055f, 0.05f, hair, 0.8f);
+            dstroke(&D, DP(B1U_FP_TAIL2), DP(B1U_FP_TAIL3), 0.05f, 0.012f, hair, 0.8f);
+        }
+        /* ---- legs: thigh + shin as one shape, feet ---- */
+        for (int side = 0; side < 2; side++) {
+            int hp = side ? 13 : 10, kn = side ? 14 : 11, heel = DP(side ? B1U_FP_HEELR : B1U_FP_HEELL), toe = DP(side ? B1U_FP_TOER : B1U_FP_TOEL);
+            int hem = DP(side ? B1U_FP_PHEMR : B1U_FP_PHEML);
+            const float *lc = gp >= 0 ? bot : skin;
+            float fl = gp >= 0 ? L->garm[gp].flare : 0.0f, pw = gp >= 0 ? 0.015f : 0.0f;
+            SCOPE_BEGIN
+            int qx, qy, qx2, qy2;
+            int d = dseg(&D, DJ(hp), DJ(kn), 0.075f * Lm + pw, 0.058f * Lm + pw, &qx, &qy);
+            int d2 = dseg(&D, DJ(kn), gp >= 0 ? hem : heel, 0.058f * Lm + pw, 0.05f * Lm + pw + fl, &qx2, &qy2);
+            int lt = cg2(b, OP_(LT), d2, d);
+            cg_op(b, OP_(SEL), qx, lt, qx2, qx);
+            cg_op(b, OP_(SEL), qy, lt, qy2, qy);
+            cgi2(b, OP_(MIN), d, d2);
+            dlay(&D, d, lc, qx, qy, 0.07f * Lm, 1.0f);
+            SCOPE_END
+            if (gp >= 0) dstroke(&D, hem, heel, 0.04f * Lm, 0.036f * Lm, skin, 0.8f);
+            dstroke(&D, heel, toe, 0.045f * Lm, 0.035f * Lm, shoe, 0.6f);
+            if (gp >= 0) dline(&D, DJ(kn), hem, 0.55f); /* trouser crease */
+        }
+        /* ---- skirt / hakama ---- */
+        if (gs >= 0) {
+            dstroke(&D, DP(B1U_FP_BELT), DP(B1U_FP_SKIRTHEM), 0.15f * G, 0.15f * G + L->garm[gs].flare * hs, bot, 1.0f);
+            dline(&D, DP(B1U_FP_BELT), DP(B1U_FP_SKIRTHEM), 0.6f); /* centre pleat */
+        }
+        /* ---- torso (garment or skin), robe skirt, shoulders ---- */
         {
             SCOPE_BEGIN
-            cg_op(b, OP_(MAD), S.p.x, rd.x, t, P->ro.x);
-            cg_op(b, OP_(MAD), S.p.y, rd.y, t, P->ro.y);
-            cg_op(b, OP_(MAD), S.p.z, rd.z, t, P->ro.z);
-            S.want_n = 0;
-            f_map(&S);
-            /* outline: the closest pass of rays that miss, measured in pixels at that depth */
-            int dp = cg2(b, OP_(DIV), S.d, t);
-            int closer = cg2(b, OP_(LT), dp, mind);
-            int nd = cg1(b, OP_(NOT), done);
-            cgi2(b, OP_(MUL), closer, nd);
-            cg_op(b, OP_(SEL), mind, closer, dp, mind);
-            cg_op(b, OP_(SEL), tmin, closer, t, tmin);
-            int eps = cg2(b, OP_(MUL), t, C(0.0015f));
-            int h = cg2(b, OP_(LT), S.d, eps);
-            cgi2(b, OP_(MUL), h, nd);
-            cgi2(b, OP_(MAX), hit, h);
-            int far = cg2(b, OP_(GT), t, t1);
-            cgi2(b, OP_(MAX), done, h);
-            cgi2(b, OP_(MAX), done, far);
-            cg_op(b, OP_(NOT), nd, done, 0, 0);
-            int stp = cg2(b, OP_(MUL), S.d, C(0.85f));
-            cg_op(b, OP_(MAD), t, stp, nd, t);
-            b1u_pb_jmp(b, OP_(JNONE), nd, out);
+            int qx, qy, qx2, qy2;
+            int d = dseg(&D, DJ(0), DJ(1), 0.13f * G, 0.15f * G, &qx, &qy);
+            int d2 = dseg(&D, DJ(4), DJ(7), 0.075f * G, 0.075f * G, &qx2, &qy2);
+            cgi2(b, OP_(MIN), d, d2);
+            if (gr >= 0) {
+                int d3 = dseg(&D, DJ(1), DP(B1U_FP_ROBEHEM), 0.15f * G, 0.17f * G + L->garm[gr].flare * hs, NULL, NULL);
+                cgi2(b, OP_(MIN), d, d3);
+            } else if (gj >= 0) {
+                int d3 = dseg(&D, DJ(1), DP(B1U_FP_HEM), 0.15f * G, 0.15f * G, NULL, NULL);
+                cgi2(b, OP_(MIN), d, d3);
+            }
+            dlay(&D, d, topc, qx, qy, 0.15f * G, 1.0f);
+            SCOPE_END
+            if (has_top) {
+                /* collar: the crossed lapels of a kimono / gi, or a jacket's opening */
+                dline(&D, DJ(2), DP(B1U_FP_BELT), 0.7f);
+                dline(&D, DJ(4), DJ(2), 0.5f);
+                dline(&D, DJ(7), DJ(2), 0.5f);
+            }
+            if (gr >= 0) {
+                dline(&D, DP(B1U_FP_BELT), DP(B1U_FP_ROBEHEM), 0.55f);
+            }
+        }
+        /* ---- belt / sash with its knot and tails ---- */
+        if (gb >= 0) {
+            dstroke(&D, DJ(10), DJ(13), 0.11f * G, 0.11f * G, belt, 0.7f);
+            dstroke(&D, DP(B1U_FP_KNOT), DP(B1U_FP_TAILL), 0.022f, 0.016f, belt, 0.7f);
+            dstroke(&D, DP(B1U_FP_KNOT), DP(B1U_FP_TAILR), 0.022f, 0.016f, belt, 0.7f);
+        }
+        /* ---- arms: sleeve over upper arm and forearm, then the bare forearm and hand ---- */
+        for (int side = 0; side < 2; side++) {
+            int sh = side ? 7 : 4, el = side ? 8 : 5, ha = side ? 9 : 6;
+            int slv = DP(side ? B1U_FP_SLVR : B1U_FP_SLVL), fist = DP(side ? B1U_FP_FISTR : B1U_FP_FISTL);
+            float wide = gr >= 0 ? 0.05f + L->garm[gr].flare * 0.5f : 0.0f;
+            dstroke(&D, DJ(el), DJ(ha), 0.04f * Lm, 0.032f * Lm, skin, 0.8f);
+            dstroke(&D, DJ(ha), fist, 0.036f * Lm, 0.044f * Lm, skin, 0.8f);
+            if (has_top) {
+                SCOPE_BEGIN
+                int qx, qy, qx2, qy2;
+                int d = dseg(&D, DJ(sh), DJ(el), 0.06f * Lm, 0.056f * Lm, &qx, &qy);
+                int d2 = dseg(&D, DJ(el), slv, 0.056f * Lm, 0.058f * Lm + wide * hs, &qx2, &qy2);
+                int lt = cg2(b, OP_(LT), d2, d);
+                cg_op(b, OP_(SEL), qx, lt, qx2, qx);
+                cg_op(b, OP_(SEL), qy, lt, qy2, qy);
+                cgi2(b, OP_(MIN), d, d2);
+                dlay(&D, d, top, qx, qy, 0.06f * Lm, 1.0f);
+                SCOPE_END
+            } else {
+                dstroke(&D, DJ(sh), DJ(el), 0.046f * Lm, 0.04f * Lm, skin, 0.8f);
+            }
+        }
+        /* ---- neck, head with jaw ---- */
+        dstroke(&D, DJ(2), DJ(3), 0.04f * hs, 0.038f * hs, skin, 0.9f);
+        if (L->ears == B1U_EARS_ELF) {
+            dstroke(&D, DP(B1U_FP_EARBL), DP(B1U_FP_EARTL), 0.022f * Hd, 0.002f, skin, 0.6f);
+            dstroke(&D, DP(B1U_FP_EARBR), DP(B1U_FP_EARTR), 0.022f * Hd, 0.002f, skin, 0.6f);
+        }
+        {
+            SCOPE_BEGIN
+            int qx, qy;
+            int d = ddisc(&D, DJ(3), R, 0, 0, &qx, &qy);
+            int d2 = dseg(&D, DJ(3), DP(B1U_FP_CHIN), 0.085f * Hd * hs, 0.035f * Hd * hs, NULL, NULL);
+            cgi2(b, OP_(MIN), d, d2);
+            dlay(&D, d, skin, qx, qy, R, 0.7f);
             SCOPE_END
         }
-        b1u_pb_loop(b, k, top);
-        b1u_pb_place(b, out);
-        b1u_pb_free_k(b, k);
-        /* visibility against the world's depth, and the ink outline */
-        int zc = cg2(b, OP_(MUL), t, rd.z);
-        int zs = cg1(b, OP_(LDP), 7);
-        int vis = cg2(b, OP_(LT), zc, zs);
-        cgi2(b, OP_(MUL), vis, hit);
-        int ol;
-        {
-            int pix = cg2(b, OP_(MUL), cg_u(B1U_U_HEIGHT), cg_u(PU_FOCAL));
-            cg_op(b, OP_(DIV), pix, C(2.6f), pix, 0);
-            int p4 = cg2(b, OP_(MUL), pix, C(0.4f));
-            ol = cg3(b, OP_(SSTEP), pix, p4, mind);
-            cg_op(b, OP_(MUL), p4, tmin, rd.z, 0);
-            cg_op(b, OP_(LT), p4, p4, zs, 0);
-            cgi2(b, OP_(MUL), ol, p4);
-            cg_op(b, OP_(NOT), p4, hit, 0, 0);
-            cgi2(b, OP_(MUL), ol, p4);
-            FREE(pix, p4);
-        }
-        FREE(done, t1, inb, mind, tmin);
-        int any = cg2(b, OP_(MAX), vis, ol);
-        int skips = b1u_pb_label(b);
-        b1u_pb_jmp(b, OP_(JNONE), any, skips);
+        /* ---- the face, drawn ---- */
         {
             SCOPE_BEGIN
-            /* final evaluation with normals and material */
-            cg_op(b, OP_(MAD), S.p.x, rd.x, t, P->ro.x);
-            cg_op(b, OP_(MAD), S.p.y, rd.y, t, P->ro.y);
-            cg_op(b, OP_(MAD), S.p.z, rd.z, t, P->ro.z);
-            S.want_n = 1;
-            S.n = v3r(b);
-            DBG("fig-final");
-            f_map(&S);
-            /* guarded normalise: lanes that missed carry a zero normal and must stay finite */
-            V3 nn;
-            {
-                int l = v3len(b, S.n);
-                cg_op(b, OP_(MAX), l, l, C(1e-6f), 0);
-                cg_op(b, OP_(RCP), l, l, 0, 0);
-                nn = v3scale(b, S.n, l);
-                cg_f(b, l);
-            }
-            v3free(b, S.n);
-            /* albedo by material */
-            V3 alb = v3mov(b, K3(b, L->skin));
-            {
-                int e = cg2(b, OP_(EQ), S.m, C(1.0f));
-                cg_op(b, OP_(SEL), alb.x, e, C(L->hair[0]), alb.x);
-                cg_op(b, OP_(SEL), alb.y, e, C(L->hair[1]), alb.y);
-                cg_op(b, OP_(SEL), alb.z, e, C(L->hair[2]), alb.z);
-                cg_f(b, e);
-            }
-            for (int g = 0; g < L->ngarm; g++) {
-                const b1u_garment *Gm = &L->garm[g];
+            int turn = cg_u(base + 2);
+            int hx = cg2(b, OP_(SUB), D.x, d2x(f, DJ(3))), hy = cg2(b, OP_(SUB), D.y, d2y(f, DJ(3)));
+            int Rk = cg2(b, OP_(MUL), D.k, C(R));
+            cgi2(b, OP_(DIV), hx, Rk);
+            cgi2(b, OP_(DIV), hy, Rk); /* head-radius units, y up */
+            cg_op(b, OP_(MAD), hx, turn, C(-0.28f), hx); /* features slide toward the facing side */
+            float es = L->eye_size > 0 ? L->eye_size : 1.0f;
+            for (int e = 0; e < 2; e++) {
                 SCOPE_BEGIN
-                int e = cg2(b, OP_(EQ), S.m, C(2.0f + g));
-                int skg = b1u_pb_label(b);
-                b1u_pb_jmp(b, OP_(JNONE), e, skg);
-                V3 gc = v3mov(b, K3(b, Gm->color));
-                if ((int)Gm->pattern != B1U_CPAT_SOLID) {
-                    int lx, ly, lz;
-                    f_local(b, S.p, fjoint(f, 0), f, B1U_FF_BODYUP, &lx, &ly, &lz);
-                    /* wrap around the body: angle around the body axis as u */
-                    int u = cg2(b, OP_(ATAN2), lx, lz);
-                    cgi2(b, OP_(MUL), u, C(0.16f));
-                    int pv = f_pattern(b, (int)Gm->pattern, u, cg2(b, OP_(MUL), ly, C(1.0f / hs)));
-                    int p1 = cg3(b, OP_(SSTEP), C(0.0f), C(1.0f), pv);
-                    cg_op(b, OP_(MIX), gc.x, gc.x, C(Gm->color2[0]), p1);
-                    cg_op(b, OP_(MIX), gc.y, gc.y, C(Gm->color2[1]), p1);
-                    cg_op(b, OP_(MIX), gc.z, gc.z, C(Gm->color2[2]), p1);
-                    int p2 = cg3(b, OP_(SSTEP), C(1.0f), C(2.0f), pv);
-                    cg_op(b, OP_(MIX), gc.x, gc.x, C(0.97f), p2);
-                    cg_op(b, OP_(MIX), gc.y, gc.y, C(0.96f), p2);
-                    cg_op(b, OP_(MIX), gc.z, gc.z, C(0.92f), p2);
-                }
-                /* cloth folds: creases where ridged noise crosses zero */
-                {
-                    int fn = cg3(b, OP_(NOISE3), cg2(b, OP_(MUL), S.p.x, C(16.0f / hs)), cg2(b, OP_(MUL), S.p.y, C(6.0f / hs)),
-                                 cg2(b, OP_(MUL), S.p.z, C(16.0f / hs)));
-                    cg_op(b, OP_(ABS), fn, fn, 0, 0);
-                    cg_op(b, OP_(SSTEP), fn, C(0.05f), C(0.0f), fn);
-                    cg_op(b, OP_(MAD), fn, fn, C(-0.3f), C(1.0f));
-                    cgi2(b, OP_(MUL), gc.x, fn);
-                    cgi2(b, OP_(MUL), gc.y, fn);
-                    cgi2(b, OP_(MUL), gc.z, fn);
-                }
-                cg_op(b, OP_(SEL), alb.x, e, gc.x, alb.x);
-                cg_op(b, OP_(SEL), alb.y, e, gc.y, alb.y);
-                cg_op(b, OP_(SEL), alb.z, e, gc.z, alb.z);
-                b1u_pb_place(b, skg);
+                float sgn = e ? 1.0f : -1.0f;
+                int ex = cg2(b, OP_(SUB), hx, C(sgn * 0.4f)), ey = cg2(b, OP_(ADD), hy, C(0.12f));
+                /* the far eye narrows as the head turns */
+                int wsc = cg3(b, OP_(MAD), turn, C(sgn * 0.35f), C(1.0f));
+                cg_op(b, OP_(MAX), wsc, wsc, C(0.45f), 0);
+                int u = cg2(b, OP_(DIV), ex, cg2(b, OP_(MUL), wsc, C(0.2f * es)));
+                int v = cg2(b, OP_(MUL), ey, C(1.0f / (0.26f * es)));
+                int r2 = cg2(b, OP_(MUL), u, u);
+                cg_op(b, OP_(MAD), r2, v, v, r2);
+                int eye = cg3(b, OP_(SSTEP), C(1.0f), C(0.85f), r2);
+                /* iris: darker at the top, a pupil, two highlights */
+                int iv = cg2(b, OP_(MUL), u, C(1.25f));
+                int irr = cg2(b, OP_(MUL), iv, iv);
+                cg_op(b, OP_(MAD), irr, v, v, irr);
+                int iris = cg3(b, OP_(SSTEP), C(0.75f), C(0.6f), irr);
+                cgi2(b, OP_(MUL), iris, eye);
+                V3 ic = v3mov(b, K3(b, L->eye_color));
+                int grd = cg3(b, OP_(SSTEP), C(0.6f), C(-0.4f), v);
+                cg_op(b, OP_(MAD), grd, grd, C(0.55f), C(0.45f));
+                cgi2(b, OP_(MUL), ic.x, grd);
+                cgi2(b, OP_(MUL), ic.y, grd);
+                cgi2(b, OP_(MUL), ic.z, grd);
+                int pup = cg3(b, OP_(SSTEP), C(0.16f), C(0.09f), irr);
+                cg_op(b, OP_(MIX), ic.x, ic.x, C(0.03f), pup);
+                cg_op(b, OP_(MIX), ic.y, ic.y, C(0.02f), pup);
+                cg_op(b, OP_(MIX), ic.z, ic.z, C(0.05f), pup);
+                int h1 = cg2(b, OP_(ADD), u, C(0.3f));
+                int h1y = cg2(b, OP_(SUB), v, C(0.35f));
+                cg_op(b, OP_(LEN2), h1, h1, h1y, 0);
+                cg_op(b, OP_(SSTEP), h1, C(0.22f), C(0.15f), h1);
+                int h2 = cg2(b, OP_(SUB), u, C(0.3f));
+                cg_op(b, OP_(ADD), h1y, v, C(0.4f), 0);
+                cg_op(b, OP_(LEN2), h2, h2, h1y, 0);
+                cg_op(b, OP_(SSTEP), h2, C(0.1f), C(0.06f), h2);
+                cgi2(b, OP_(MAX), h1, h2);
+                V3 ew = v3mov(b, v3c(b, 0.97f, 0.97f, 1.0f));
+                cg_op(b, OP_(MIX), ew.x, ew.x, ic.x, iris);
+                cg_op(b, OP_(MIX), ew.y, ew.y, ic.y, iris);
+                cg_op(b, OP_(MIX), ew.z, ew.z, ic.z, iris);
+                cg_op(b, OP_(MIX), ew.x, ew.x, C(1.0f), h1);
+                cg_op(b, OP_(MIX), ew.y, ew.y, C(1.0f), h1);
+                cg_op(b, OP_(MIX), ew.z, ew.z, C(1.0f), h1);
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, ew.x, eye);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, ew.y, eye);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, ew.z, eye);
+                /* upper lash line: a thick arc over the eye with a flick at the outer corner */
+                int lash = cg1(b, OP_(SQRT), r2);
+                cgi2(b, OP_(SUB), lash, C(1.0f));
+                cg_op(b, OP_(ABS), lash, lash, 0, 0);
+                int la = cg3(b, OP_(SSTEP), C(0.22f), C(0.1f), lash);
+                cgi2(b, OP_(MUL), la, cg3(b, OP_(SSTEP), C(0.05f), C(0.35f), v));
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, C(0.06f), la);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, C(0.05f), la);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, C(0.08f), la);
+                /* brow: a short tapered stroke, angle from the genome */
+                int bx = cg2(b, OP_(SUB), hx, C(sgn * 0.42f));
+                int byy = cg2(b, OP_(SUB), hy, C(0.32f));
+                cg_op(b, OP_(MAD), byy, bx, C(sgn * (0.25f + 0.35f * L->brow)), byy);
+                cg_op(b, OP_(ABS), byy, byy, 0, 0);
+                int br = cg3(b, OP_(SSTEP), C(0.055f), C(0.025f), byy);
+                cgi2(b, OP_(MUL), br, cg3(b, OP_(SSTEP), C(0.26f), C(0.2f), cg1(b, OP_(ABS), bx)));
+                V3 bc = v3c(b, L->hair[0] * 0.45f, L->hair[1] * 0.4f, L->hair[2] * 0.45f);
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, bc.x, br);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, bc.y, br);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, bc.z, br);
                 SCOPE_END
             }
-            /* the face: eyes with iris and highlight, brows, mouth (skin near the head front) */
+            /* nose tick and mouth */
             {
-                SCOPE_BEGIN
-                int e = cg2(b, OP_(EQ), S.m, C(0.0f));
-                int lx, ly, lz;
-                f_local(b, S.p, fjoint(f, 3), f, B1U_FF_HEADUP, &lx, &ly, &lz);
-                float Hs = S.Hd * hs, es = L->eye_size > 0 ? L->eye_size : 1.0f;
-                int front = cg2(b, OP_(GT), lz, C(0.045f * Hs));
-                cgi2(b, OP_(MUL), e, front);
-                int skf = b1u_pb_label(b);
-                b1u_pb_jmp(b, OP_(JNONE), e, skf);
-                int ax = cg1(b, OP_(ABS), lx);
-                int ex = cg2(b, OP_(SUB), ax, C(0.036f * Hs));
-                int ey = cg2(b, OP_(ADD), ly, C(0.006f * Hs)); /* anime eyes sit a little low */
-                int ee = cg2(b, OP_(MUL), ex, C(1.0f / (0.017f * Hs * es)));
-                cgi2(b, OP_(MUL), ee, ee);
-                int t2 = cg2(b, OP_(MUL), ey, C(1.0f / (0.024f * Hs * es)));
-                cg_op(b, OP_(MAD), ee, t2, t2, ee);
-                int eye = cg3(b, OP_(SSTEP), C(1.0f), C(0.85f), ee);
-                cgi2(b, OP_(MUL), eye, e);
-                int iris = cg3(b, OP_(SSTEP), C(0.55f), C(0.4f), ee);
-                int hl = cg2(b, OP_(ADD), ex, C(0.006f * Hs * es));
-                int hy = cg2(b, OP_(SUB), ey, C(0.009f * Hs * es));
-                cg_op(b, OP_(LEN2), hl, hl, hy, 0);
-                cg_op(b, OP_(SSTEP), hl, C(0.0065f * Hs * es), C(0.004f * Hs * es), hl);
-                V3 ec = v3mix(b, v3c(b, 0.08f, 0.06f, 0.10f), K3(b, L->eye_color), iris);
-                /* lash line across the top of the eye */
-                int lash = cg2(b, OP_(GT), ey, C(0.0f));
-                cgi2(b, OP_(MUL), lash, cg3(b, OP_(SSTEP), C(0.45f), C(0.9f), ee));
-                cg_op(b, OP_(MIX), ec.x, ec.x, C(0.05f), lash);
-                cg_op(b, OP_(MIX), ec.y, ec.y, C(0.04f), lash);
-                cg_op(b, OP_(MIX), ec.z, ec.z, C(0.06f), lash);
-                cg_op(b, OP_(MIX), ec.x, ec.x, C(1.0f), hl);
-                cg_op(b, OP_(MIX), ec.y, ec.y, C(1.0f), hl);
-                cg_op(b, OP_(MIX), ec.z, ec.z, C(1.0f), hl);
-                cg_op(b, OP_(MIX), alb.x, alb.x, ec.x, eye);
-                cg_op(b, OP_(MIX), alb.y, alb.y, ec.y, eye);
-                cg_op(b, OP_(MIX), alb.z, alb.z, ec.z, eye);
-                /* brows: angled up-out when gentle, down-in when fierce */
-                int by = cg2(b, OP_(SUB), ax, C(0.034f * Hs));
-                cg_op(b, OP_(MUL), by, by, C(0.25f + 0.25f * L->brow), 0);
-                cg_op(b, OP_(ADD), by, by, C(0.04f * Hs * (0.8f + 0.2f * es)), 0);
-                cg_op(b, OP_(SUB), by, ly, by, 0);
-                cg_op(b, OP_(ABS), by, by, 0, 0);
-                int brow = cg3(b, OP_(SSTEP), C(0.0048f * Hs), C(0.003f * Hs), by);
-                cgi2(b, OP_(MUL), brow, cg3(b, OP_(SSTEP), C(0.06f * Hs), C(0.052f * Hs), ax));
-                cgi2(b, OP_(MUL), brow, cg3(b, OP_(SSTEP), C(0.012f * Hs), C(0.018f * Hs), ax));
-                cgi2(b, OP_(MUL), brow, e);
-                /* mouth: a short line under the nose */
-                int my = cg2(b, OP_(ADD), ly, C(0.05f * Hs));
-                cg_op(b, OP_(ABS), my, my, 0, 0);
-                int mouth = cg3(b, OP_(SSTEP), C(0.0035f * Hs), C(0.002f * Hs), my);
-                cgi2(b, OP_(MUL), mouth, cg3(b, OP_(SSTEP), C(0.016f * Hs), C(0.011f * Hs), ax));
-                cgi2(b, OP_(MUL), mouth, e);
-                cgi2(b, OP_(MAX), brow, mouth);
-                V3 dk = v3c(b, L->hair[0] * 0.5f, L->hair[1] * 0.45f, L->hair[2] * 0.5f);
-                cg_op(b, OP_(MIX), alb.x, alb.x, dk.x, brow);
-                cg_op(b, OP_(MIX), alb.y, alb.y, dk.y, brow);
-                cg_op(b, OP_(MIX), alb.z, alb.z, dk.z, brow);
+                int nx = cg2(b, OP_(SUB), hx, C(0.05f)), ny = cg2(b, OP_(ADD), hy, C(0.38f));
+                cg_op(b, OP_(LEN2), nx, nx, ny, 0);
+                cg_op(b, OP_(SSTEP), nx, C(0.05f), C(0.025f), nx);
+                cgi2(b, OP_(MUL), nx, C(0.6f));
+                cg_op(b, OP_(ADD), ny, hy, C(0.62f), 0);
+                cg_op(b, OP_(MAD), ny, cg2(b, OP_(MUL), hx, hx), C(-0.8f), ny); /* a slight smile */
+                cg_op(b, OP_(ABS), ny, ny, 0, 0);
+                int mo = cg3(b, OP_(SSTEP), C(0.035f), C(0.015f), ny);
+                cgi2(b, OP_(MUL), mo, cg3(b, OP_(SSTEP), C(0.2f), C(0.12f), cg1(b, OP_(ABS), hx)));
+                cgi2(b, OP_(MAX), nx, mo);
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, C(0.35f * skin[0]), nx);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, C(0.25f * skin[1]), nx);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, C(0.25f * skin[2]), nx);
                 /* blush */
-                int bx = cg2(b, OP_(SUB), ax, C(0.045f * Hs));
-                int byy = cg2(b, OP_(ADD), ly, C(0.022f * Hs));
-                cg_op(b, OP_(LEN2), bx, bx, byy, 0);
-                cg_op(b, OP_(SSTEP), bx, C(0.016f * Hs), C(0.004f * Hs), bx);
-                cgi2(b, OP_(MUL), bx, e);
-                cgi2(b, OP_(MUL), bx, C(0.25f));
-                cg_op(b, OP_(MIX), alb.x, alb.x, C(1.0f), bx);
-                cg_op(b, OP_(MIX), alb.y, alb.y, C(0.55f), bx);
-                cg_op(b, OP_(MIX), alb.z, alb.z, C(0.55f), bx);
-                b1u_pb_place(b, skf);
-                SCOPE_END
+                int bl = cg1(b, OP_(ABS), hx);
+                cgi2(b, OP_(SUB), bl, C(0.5f));
+                int bly = cg2(b, OP_(ADD), hy, C(0.35f));
+                cg_op(b, OP_(LEN2), bl, bl, bly, 0);
+                cg_op(b, OP_(SSTEP), bl, C(0.2f), C(0.05f), bl);
+                cgi2(b, OP_(MUL), bl, C(0.22f));
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, C(1.0f), bl);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, C(0.5f), bl);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, C(0.5f), bl);
             }
-            /* light: the world's sun through the canopy, cel bands, cool fill, warm rim */
-            const palette *pl = &P->pal;
-            int ndl = cg2(b, OP_(MUL), nn.x, C(P->L[0]));
-            cg_op(b, OP_(MAD), ndl, nn.y, C(P->L[1]), ndl);
-            cg_op(b, OP_(MAD), ndl, nn.z, C(P->L[2]), ndl);
-            int lit = cg3(b, OP_(SSTEP), C(-0.02f), C(0.1f), ndl);
-            int dl = dapple(P, S.p);
-            cgi2(b, OP_(MUL), lit, dl);
-            int nv = cg2(b, OP_(MUL), nn.x, rd.x);
-            cg_op(b, OP_(MAD), nv, nn.y, rd.y, nv);
-            cg_op(b, OP_(MAD), nv, nn.z, rd.z, nv);
-            cg_op(b, OP_(ABS), nv, nv, 0, 0);
-            int rim = cg2(b, OP_(SUB), C(1.0f), nv);
-            cg_op(b, OP_(POW), rim, rim, C(3.0f), 0);
-            cgi2(b, OP_(MUL), rim, C(0.45f));
-            cgi2(b, OP_(MUL), rim, cg3(b, OP_(MAD), dl, C(0.7f), C(0.3f)));
-            V3 lc = v3mix(b, K3(b, pl->shadow), K3(b, pl->sun), lit);
-            cg_op(b, OP_(MAD), lc.x, C(pl->amb[0] * 0.35f), C(1.0f), lc.x);
-            cg_op(b, OP_(MAD), lc.y, C(pl->amb[1] * 0.35f), C(1.0f), lc.y);
-            cg_op(b, OP_(MAD), lc.z, C(pl->amb[2] * 0.35f), C(1.0f), lc.z);
-            V3 col = v3mul(b, alb, lc);
-            cg_op(b, OP_(MAD), col.x, rim, C(pl->hi_tint[0]), col.x);
-            cg_op(b, OP_(MAD), col.y, rim, C(pl->hi_tint[1]), col.y);
-            cg_op(b, OP_(MAD), col.z, rim, C(pl->hi_tint[2]), col.z);
-            /* inked contours at grazing angles inside the silhouette */
-            int cont = cg3(b, OP_(SSTEP), C(0.22f), C(0.1f), nv);
-            cgi2(b, OP_(MUL), cont, C(0.85f));
-            cg_op(b, OP_(MAX), cont, cont, ol, 0);
-            V3 ink = v3c(b, 0.08f, 0.06f, 0.09f);
-            cg_op(b, OP_(MIX), col.x, col.x, ink.x, cont);
-            cg_op(b, OP_(MIX), col.y, col.y, ink.y, cont);
-            cg_op(b, OP_(MIX), col.z, col.z, ink.z, cont);
-            /* a little of the world's haze at distance */
-            int hz = cg2(b, OP_(MUL), zc, C(-0.012f));
-            cg_op(b, OP_(EXP), hz, hz, 0, 0);
-            cg_op(b, OP_(SUB), hz, C(1.0f), hz, 0);
-            cg_op(b, OP_(MIX), col.x, col.x, C(pl->haze[0]), hz);
-            cg_op(b, OP_(MIX), col.y, col.y, C(pl->haze[1]), hz);
-            cg_op(b, OP_(MIX), col.z, col.z, C(pl->haze[2]), hz);
-            /* outline-only pixels are pure ink */
-            int oo = cg2(b, OP_(GT), ol, vis);
-            cg_op(b, OP_(SEL), col.x, oo, ink.x, col.x);
-            cg_op(b, OP_(SEL), col.y, oo, ink.y, col.y);
-            cg_op(b, OP_(SEL), col.z, oo, ink.z, col.z);
-            acc_over(b, any, col);
-            cg_op(b, OP_(SEL), zs, vis, zc, zs);
-            cg_op(b, OP_(STP), 7, zs, 0, 0);
             SCOPE_END
         }
-        b1u_pb_place(b, skips);
+        /* ---- hair: a cap with the face window cut out, fringe locks, style locks, highlight ---- */
+        if (gh >= 0) {
+            SCOPE_BEGIN
+            int qx, qy, fx, fy;
+            int d = ddisc(&D, DP(B1U_FP_HAIR), R * 1.32f, 0, 0, &qx, &qy);
+            int dd = dseg(&D, DJ(3), DJ(2), R * 1.05f, R * 0.9f, NULL, NULL);
+            cgi2(b, OP_(MIN), d, dd);
+            int fw = ddisc(&D, DJ(3), R * 0.82f, 0, -0.18f * R, &fx, &fy);
+            cg_op(b, OP_(NEG), fw, fw, 0, 0);
+            cgi2(b, OP_(MAX), d, fw);
+            dlay(&D, d, hood, qx, qy, R * 1.3f, 1.0f);
+            SCOPE_END
+        } else if (L->hair_style != B1U_HAIR_BALD) {
+            {
+                SCOPE_BEGIN
+                int qx, qy, fx, fy;
+                float capr = L->hair_style == B1U_HAIR_SHORT ? 1.05f : L->hair_style == B1U_HAIR_BOB ? 1.16f : 1.1f;
+                int d = ddisc(&D, DP(B1U_FP_HAIR), R * capr, 0, 0, &qx, &qy);
+                /* face window: below the hairline and inside the face oval */
+                int fw = ddisc(&D, DJ(3), R * 0.9f, 0, -0.32f * R, &fx, &fy);
+                cg_op(b, OP_(NEG), fw, fw, 0, 0);
+                cgi2(b, OP_(MAX), d, fw);
+                if (L->hair_style == B1U_HAIR_BOB) {
+                    int sd2 = dseg(&D, DJ(3), DP(B1U_FP_CHIN), R * 1.12f, R * 0.95f, NULL, NULL);
+                    int fw2 = ddisc(&D, DJ(3), R * 0.78f, 0, -0.35f * R, NULL, NULL);
+                    cg_op(b, OP_(NEG), fw2, fw2, 0, 0);
+                    cgi2(b, OP_(MAX), sd2, fw2);
+                    cgi2(b, OP_(MIN), d, sd2);
+                }
+                dlay(&D, d, hair, qx, qy, R, 0.9f);
+                /* highlight ring (the anime "angel ring") on the upper cap */
+                int hr = cg2(b, OP_(LEN2), qx, qy);
+                cgi2(b, OP_(DIV), hr, cg2(b, OP_(MUL), D.k, C(R)));
+                cgi2(b, OP_(SUB), hr, C(0.72f));
+                cg_op(b, OP_(ABS), hr, hr, 0, 0);
+                int hl = cg3(b, OP_(SSTEP), C(0.07f), C(0.02f), hr);
+                cgi2(b, OP_(MUL), hl, cg2(b, OP_(GT), qy, C(0.0f)));
+                cgi2(b, OP_(MUL), hl, cg3(b, OP_(SSTEP), C(0.0f), C(-0.3f), d)); /* inside the hair */
+                cgi2(b, OP_(MUL), hl, C(0.55f));
+                cg_op(b, OP_(MIX), D.out.x, D.out.x, C(0.35f + 0.65f * hair[0]), hl);
+                cg_op(b, OP_(MIX), D.out.y, D.out.y, C(0.35f + 0.65f * hair[1]), hl);
+                cg_op(b, OP_(MIX), D.out.z, D.out.z, C(0.35f + 0.65f * hair[2]), hl);
+                SCOPE_END
+            }
+            /* fringe: locks falling over the forehead to sharp tips */
+            static const float fr[6][4] = {{-0.75f, 0.85f, -0.75f, 0.05f}, {-0.35f, 0.95f, -0.42f, -0.1f}, {0.05f, 1.0f, -0.05f, 0.0f},
+                                           {0.4f, 0.95f, 0.38f, -0.12f}, {0.75f, 0.85f, 0.8f, 0.0f}, {-0.1f, 0.9f, 0.2f, -0.05f}};
+            for (int i = 0; i < 6; i++) dlock(&D, DJ(3), R, fr[i][0], fr[i][1], fr[i][2], fr[i][3], 0.22f, hair);
+            if (L->hair_style == B1U_HAIR_SPIKY) {
+                static const float sp[7][2] = {{-1.15f, 0.9f}, {-0.85f, 1.45f}, {-0.35f, 1.75f}, {0.15f, 1.8f},
+                                               {0.6f, 1.6f}, {1.05f, 1.15f}, {1.25f, 0.55f}};
+                for (int i = 0; i < 7; i++) dlock(&D, DJ(3), R, sp[i][0] * 0.45f, 0.55f, sp[i][0], sp[i][1], 0.3f, hair);
+            } else if (L->hair_style == B1U_HAIR_LONG || L->hair_style == B1U_HAIR_BOB) {
+                float lo = L->hair_style == B1U_HAIR_LONG ? -1.9f : -0.95f;
+                dlock(&D, DJ(3), R, -0.85f, 0.4f, -1.05f, lo, 0.32f, hair);
+                dlock(&D, DJ(3), R, 0.85f, 0.4f, 1.05f, lo, 0.32f, hair);
+            } else if (L->hair_style == B1U_HAIR_BUN) {
+                SCOPE_BEGIN
+                int qx, qy;
+                int d = ddisc(&D, DP(B1U_FP_HAIR), R * 0.5f, 0, 1.05f * R, &qx, &qy);
+                dlay(&D, d, hair, qx, qy, R * 0.5f, 0.9f);
+                SCOPE_END
+            } else if (L->hair_style == B1U_HAIR_PONY) {
+                dlock(&D, DJ(3), R, 0.7f, 0.7f, 1.0f, 1.0f, 0.35f, hair);
+            }
+        }
+        /* ---- ears and horns on top ---- */
+        if (L->ears == B1U_EARS_CAT) {
+            dstroke(&D, DP(B1U_FP_EARBL), DP(B1U_FP_EARTL), 0.034f * Hd, 0.002f, hair, 0.7f);
+            dstroke(&D, DP(B1U_FP_EARBR), DP(B1U_FP_EARTR), 0.034f * Hd, 0.002f, hair, 0.7f);
+        } else if (L->ears == B1U_EARS_BEAR) {
+            for (int e = 0; e < 2; e++) {
+                SCOPE_BEGIN
+                int qx, qy;
+                int d = ddisc(&D, DP(e ? B1U_FP_EARBR : B1U_FP_EARBL), 0.038f * Hd * hs, 0, 0, &qx, &qy);
+                dlay(&D, d, hair, qx, qy, 0.038f * Hd * hs, 0.7f);
+                SCOPE_END
+            }
+        }
+        if (L->horns) {
+            static const float bone[3] = {0.88f, 0.82f, 0.70f};
+            dstroke(&D, DP(B1U_FP_HORNBL), DP(B1U_FP_HORNTL), 0.026f * Hd, 0.003f, bone, 0.8f);
+            dstroke(&D, DP(B1U_FP_HORNBR), DP(B1U_FP_HORNTR), 0.026f * Hd, 0.003f, bone, 0.8f);
+        }
+        /* ---- into the world: depth-tested against what is already there ---- */
+        int zc = cg_u(base + 1), zs = cg1(b, OP_(LDP), 7);
+        int vis = cg2(b, OP_(LT), zc, zs);
+        cgi2(b, OP_(MUL), vis, D.cov);
+        acc_over(b, vis, D.out);
+        int vz = cg2(b, OP_(GT), vis, C(0.5f));
+        cg_op(b, OP_(SEL), zs, vz, zc, zs);
+        cg_op(b, OP_(STP), 7, zs, 0, 0);
         b1u_pb_place(b, skipf);
         SCOPE_END
     }
@@ -1992,8 +1798,8 @@ static void gen_forest(pctx *P) {
     FREE(tb, id, hit, dist);
 
     DBG("geom-end");
-    /* ---- generated characters, depth-composited into the world ---- */
-    gen_figures_paint(P);
+    /* ---- generated characters, drawn into the world ---- */
+    gen_figures_drawn(P);
     /* ---- far forest wall ---- */
     /* far wall: a tall forest edge, or a low distant treeline when the world opens up */
     const int open_world = P->s->biome == B1U_BIOME_MEADOW || P->s->biome == B1U_BIOME_SHORE || (P->s->wfeat & B1U_WF_MOUNTAINS);
@@ -3444,6 +3250,36 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
                 }
             }
             b1u_fig_build(s, U, t);
+            /* project every joint and attachment point with this camera for the drawn pass */
+            float cx = U[B1U_U_CAMX], cy = U[B1U_U_CAMY], cz = U[B1U_U_CAMZ], fo = U[PU_FOCAL], hz = U[PU_HZ];
+            for (int f = 0; f < s->nfigures && f < 2; f++) {
+                float *O = &U[B1U_R3_FIG2D + f * B1U_FIG2D_SZ];
+                float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+                for (int i = 0; i < B1U_FIG2D_NPT; i++) {
+                    const float *w = i < 16 ? &U[B1U_R3_FIG + (f * B1U_FIG_JOINTS + i) * 3]
+                                            : &U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + (i - 16) * 3];
+                    float z = w[2] - cz;
+                    if (z < 0.2f) z = 0.2f;
+                    O[i * 2] = fo * (w[0] - cx) / z;
+                    O[i * 2 + 1] = fo * (w[1] - cy) / z + hz;
+                    for (int a = 0; a < 2; a++) {
+                        lo[a] = fminf(lo[a], O[i * 2 + a]);
+                        hi[a] = fmaxf(hi[a], O[i * 2 + a]);
+                    }
+                }
+                float zp = U[B1U_R3_FIG + (f * B1U_FIG_JOINTS) * 3 + 2] - cz;
+                if (zp < 0.2f) zp = 0.2f;
+                float k = fo / zp, m = 0.4f * k;
+                float *X = &O[B1U_FIG2D_NPT * 2];
+                X[0] = k;
+                X[1] = zp;
+                X[2] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3]; /* head turn */
+                X[3] = 0;
+                X[4] = lo[0] - m;
+                X[5] = hi[0] + m;
+                X[6] = lo[1] - m;
+                X[7] = hi[1] + m;
+            }
         }
     }
     U[PU_WIND] = t * 0.9f;

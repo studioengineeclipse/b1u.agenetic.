@@ -226,6 +226,11 @@ enum { B1U_FP_FISTL, B1U_FP_FISTR, B1U_FP_TOEL, B1U_FP_TOER, B1U_FP_SLVL, B1U_FP
 enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_BOUND /* centre */,
        B1U_FF_BRAD /* x: whole-figure radius */, B1U_FF_END };
 #define B1U_R3_FIGPTS_SZ (B1U_FF_END * 3)
+/* drawn characters: every joint and attachment point projected to the screen (sx, sy), then
+ * scale (screen units per metre), depth, head turn (-1..1) and a screen bounding box */
+#define B1U_FIG2D_NPT (16 + B1U_FP_COUNT)
+#define B1U_FIG2D_SZ (B1U_FIG2D_NPT * 2 + 8)
+#define B1U_R3_FIG2D (B1U_R3_FIGPTS + 2 * B1U_R3_FIGPTS_SZ)
 #define B1U_FIG_NMAT 5 /* skin, jacket, trousers, hair, belt */
 #define B1U_R3_NFX 3
 #define B1U_R3_NTRAIL 8

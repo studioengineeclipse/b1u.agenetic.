@@ -96,10 +96,17 @@ the prompt and seed:
 Words bind traits. Colours and patterns attach to the next garment ("red robe", "koi pants"),
 and archetypes imply outfits (samurai, ninja, monk, wizard, witch, karate). The seed samples
 everything else, so every seed is a different person. The painter compiles the genome into
-one distance field (tapered limbs, garment shells, hair, ears, horns, tail) and ray-marches it
-inside the world. It is depth-composited with the foliage, lit by the world's sun and canopy
-dapple, cel-shaded with a rim light, and inked at the silhouette and contours. A face is
-drawn on the head. The figure stands or walks along the path.
+a drawing (body, layered garments, hair, ears, horns, tail) and paints it
+inside the world, but it is drawn rather than modelled. The host projects the pose onto the
+screen with the world's camera. Every atom then paints the illustration in screen space, back
+to front, the way an animator lays a cel:
+- each part is a tapered stroke shape with a flat colour fill, a cel shadow band on the side away from the sun, hatching in the shadow, and an inked outline whose weight varies with pressure;
+- hair is tapered locks (fringe, spikes, falling strands) with the anime highlight ring;
+- the face uses anime conventions: lash line, iris gradient, pupil, two highlights, brows, nose, mouth, and blush;
+- clothes are silhouettes with crease, collar, and pleat lines.
+
+The figure is depth-tested into the world, so trunks and foreground grass can overlap it. It
+stands three-quarter to the camera or walks toward a tracking camera.
 
 ```sh
 ./bin/b1u render "a catgirl with koi pants by a lake" -o cat.png
