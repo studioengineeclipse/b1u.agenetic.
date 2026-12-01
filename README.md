@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 419 unit/property checks + 50 end-to-end checks
+make test            # 442 unit/property checks + 50 end-to-end checks
 ```
 
 ## Use it
@@ -70,9 +70,23 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 
 - **Painted scenery (PAINT mode):** "a forest path with stone ruins", "anime forest glade at sunset", or "an anime school hallway at sunset" switches to the dense 2.5D painter described below.
 
-Words B1U has no model for are reported as *unbound*, still perturb the seed, and become
-a seeded sculptural form when they are the only subject. B1U does not claim to understand
-words it doesn't.
+Words B1U has no model for are reported as *unbound*. They still perturb the seed and
+compose a world, never a sculpture. B1U does not claim to understand words it doesn't.
+
+### Worlds, not shapes
+
+Unless a prompt asks for specific objects ("golden torus"), fighters, outer space, or
+motion design, B1U generates a whole painted world with the dense painter. The empty
+prompt and unknown words do the same. A world grammar composes it.
+
+- **Biome:** glade, forest, meadow, or lakeshore.
+- **Season:** summer; spring, with cherry canopies and falling petals; autumn, with fire-coloured foliage and blowing leaves; or winter, with frost, snow, snowfall, and blue skylight.
+- **Features:** a winding stone path, mossy ruins, flowers, a lake with sky reflections, ripples, glints, and a sand shoreline, and layered mountain ranges with lit and shadowed faces, gullies, snowcaps, and haze.
+- **Density and light:** vegetation density, plus time of day and sky.
+
+Prompt words fix what they name, such as "snowy mountains at dawn", "cherry blossoms by a
+lake", or "autumn meadow at sunset". The seed composes everything else, so each seed is a
+different world. The world can be painted, drawn, or printed with the STROKE finishes.
 
 ## PAINT: dense painted frames
 

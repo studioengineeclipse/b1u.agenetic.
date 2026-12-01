@@ -871,6 +871,55 @@ static void test_trace(void) {
     b1u_engine_free(e);
 }
 
+static void test_worlds(void) {
+    section("world grammar: prompts compose painted worlds; objects, fights and motion keep their paths");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "snowy mountains at dawn", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->season == B1U_SEASON_WINTER && (s->wfeat & B1U_WF_MOUNTAINS), "snowy mountains -> winter world with ranges");
+    b1u_scene_from_prompt(s, "cherry blossoms by a lake", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->season == B1U_SEASON_SPRING && s->biome == B1U_BIOME_SHORE && (s->wfeat & B1U_WF_WATER),
+          "cherry blossoms by a lake -> spring shore");
+    b1u_scene_from_prompt(s, "autumn meadow at sunset", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->season == B1U_SEASON_AUTUMN && s->biome == B1U_BIOME_MEADOW && s->sky == B1U_SKY_SUNSET,
+          "autumn meadow at sunset");
+    b1u_scene_from_prompt(s, "", 1);
+    CHECK(s->mode == B1U_MODE_PAINT, "an empty prompt paints a world, not primitives");
+    b1u_scene_from_prompt(s, "a xylophagous quokka", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->nobjs == 0, "unbound words seed a world instead of a sculpture");
+    b1u_scene_from_prompt(s, "golden torus spinning in a studio", 1);
+    CHECK(s->mode == B1U_MODE_3D, "explicit objects keep the 3D path");
+    b1u_scene_from_prompt(s, "abstract geometric motion graphics", 1);
+    CHECK(s->mode == B1U_MODE_MOTION, "motion design only on request");
+    /* different seeds compose different worlds; every world renders thread-invariantly */
+    int distinct = 0, prev = -1;
+    for (int seed = 1; seed <= 12; seed++) {
+        b1u_scene_from_prompt(s, "", (uint64_t)seed);
+        int sig = s->biome * 1000 + s->season * 100 + s->wfeat;
+        if (sig != prev) distinct++;
+        prev = sig;
+    }
+    CHECK(distinct >= 6, "seeds should compose varied worlds (%d changes in 12)", distinct);
+    const char *prompts[3] = {"cherry blossoms by a lake", "snowy mountains at dawn", "autumn meadow at sunset"};
+    const int W = 80, H = 48;
+    uint8_t *rgb = malloc(W * H * 3);
+    char err[256];
+    for (int k = 0; k < 3; k++) {
+        uint8_t ref[32];
+        for (int ti = 0; ti < 2; ti++) {
+            b1u_engine *e = b1u_engine_new(W, H, ti ? 5 : 1);
+            CHECK(b1u_engine_set_prompt(e, prompts[k], 9, err, sizeof err) == 0, "prompt: %s", err);
+            CHECK(b1u_engine_render(e, 2.0f, 48, rgb, err, sizeof err) == 0, "render: %s", err);
+            uint8_t d[32];
+            b1u_sha256_oneshot(rgb, W * H * 3, d);
+            if (ti == 0) memcpy(ref, d, 32);
+            else CHECK(!memcmp(ref, d, 32), "'%s' differs across thread counts", prompts[k]);
+            b1u_engine_free(e);
+        }
+    }
+    free(rgb);
+    free(s);
+}
+
 static void test_smears(void) {
     section("strike smears: fast limbs leave projected trails, idle limbs do not");
     b1u_scene *s = malloc(sizeof *s);
@@ -1000,6 +1049,7 @@ int main(void) {
     test_trace();
     test_finish();
     test_smears();
+    test_worlds();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

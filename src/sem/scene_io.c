@@ -26,6 +26,8 @@ static const char *const cam_names[] = {"static", "orbit", "dolly", "pan", "cran
 static const char *const wx_names[] = {"none", "rain", "snow", "embers", "petals"};
 static const char *const mode_names[] = {"3d", "motion", "paint"};
 static const char *const finish_names[] = {"none", "oil", "sketch", "graphite", "film"};
+static const char *const biome_names[] = {"glade", "forest", "meadow", "shore"};
+static const char *const season_names[] = {"summer", "spring", "autumn", "winter"};
 
 #define NN(a) a, (int)(sizeof a / sizeof a[0])
 #define SF(field, type, n) {#field, type, offsetof(b1u_scene, field), n, NULL, 0}
@@ -44,7 +46,8 @@ static const fdesc scene_fields[] = {
     SF(pixel_size, F_INT, 1), SF(ink_color, F_FLOAT, 3), SF(paper_color, F_FLOAT, 3), SE(cam_motion, cam_names),
     SF(cam_pos, F_FLOAT, 3), SF(cam_target, F_FLOAT, 3), SF(fov, F_FLOAT, 1), SF(cam_speed, F_FLOAT, 1),
     SF(cam_dist, F_FLOAT, 1), SF(cam_height, F_FLOAT, 1), SF(shake, F_FLOAT, 1), SF(nfigures, F_INT, 1), SF(fig_mode, F_INT, 1),
-    SF(arena_center, F_FLOAT, 3), SF(duration, F_FLOAT, 1), SF(fps, F_FLOAT, 1), SF(quality, F_INT, 1), SF(paint_tmpl, F_INT, 1), SE(finish, finish_names),
+    SF(arena_center, F_FLOAT, 3), SF(duration, F_FLOAT, 1), SF(fps, F_FLOAT, 1), SF(quality, F_INT, 1), SF(paint_tmpl, F_INT, 1), SE(finish, finish_names), SE(biome, biome_names), SE(season, season_names),
+    SF(wfeat, F_INT, 1), SF(density, F_FLOAT, 1),
     SF(tempo, F_FLOAT, 1), SF(music_mode, F_INT, 1), SF(music_energy, F_INT, 1), SF(voice, F_INT, 1),
     SF(voice_text, F_STR, 128), SF(bound, F_STR, 1024), SF(unbound, F_STR, 512),
     {"motion.bg", F_FLOAT, offsetof(b1u_scene, motion.bg), 3, NULL, 0},
@@ -74,7 +77,11 @@ static const fdesc obj_fields[] = {
 
 #define GF(field, type, n) {#field, type, offsetof(b1u_figure_look, field), n, NULL, 0}
 static const fdesc fig_fields[] = {GF(skin, F_FLOAT, 3), GF(cloth, F_FLOAT, 3), GF(cloth2, F_FLOAT, 3), GF(hair, F_FLOAT, 3),
-                                   GF(height, F_FLOAT, 1)};
+                                   GF(height, F_FLOAT, 1), GF(body, F_INT, 1), GF(head, F_FLOAT, 1), GF(limb, F_FLOAT, 1),
+                                   GF(girth, F_FLOAT, 1), GF(hair_style, F_INT, 1), GF(hair_len, F_FLOAT, 1), GF(ears, F_INT, 1),
+                                   GF(horns, F_INT, 1), GF(horn_len, F_FLOAT, 1), GF(tail, F_FLOAT, 1), GF(eye_size, F_FLOAT, 1),
+                                   GF(brow, F_FLOAT, 1), GF(eye_color, F_FLOAT, 3), GF(ngarm, F_INT, 1),
+                                   GF(garm, F_FLOAT, B1U_MAX_GARM * B1U_GARM_FLOATS)};
 
 #define NF(a) ((int)(sizeof a / sizeof a[0]))
 

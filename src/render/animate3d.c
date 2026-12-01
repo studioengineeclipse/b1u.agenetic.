@@ -35,6 +35,115 @@ float b1u_terrain_height(const b1u_scene *s, const uint8_t *perm, float x, float
     }
 }
 
+static void norm3(float *v);
+
+/* Character build: from the 16 joints already in the uniforms, derive each figure's body
+ * frames and the points its clothes and features hang from (fists, toes, heels, sleeve and
+ * trouser hems, jacket hem, belt, knot and tails, hair mass, chin), then bounding spheres
+ * per limb group that enclose all of it. Shared by fights and solo figures. */
+static void fig_build(const b1u_scene *s, float *U, float t) {
+    static const int groups[5][6] = {{0, 1, 2, 3, 4, 7}, {4, 5, 6, -1, -1, -1}, {7, 8, 9, -1, -1, -1},
+                                     {10, 11, 12, -1, -1, -1}, {13, 14, 15, -1, -1, -1}};
+    static const int gpts[5][8] = {{B1U_FP_HEM, B1U_FP_BELT, B1U_FP_TAILL, B1U_FP_TAILR, B1U_FP_KNOT, B1U_FP_HAIR, B1U_FP_CHIN, -1},
+                                   {B1U_FP_FISTL, B1U_FP_SLVL, -1}, {B1U_FP_FISTR, B1U_FP_SLVR, -1},
+                                   {B1U_FP_TOEL, B1U_FP_PHEML, B1U_FP_HEELL, -1}, {B1U_FP_TOER, B1U_FP_PHEMR, B1U_FP_HEELR, -1}};
+    static const float thick[5] = {0.27f, 0.12f, 0.12f, 0.14f, 0.14f};
+    for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
+        float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
+        float J[16][3];
+        for (int j = 0; j < 16; j++)
+            for (int a = 0; a < 3; a++) J[j][a] = U[B1U_R3_FIG + (fg * B1U_FIG_JOINTS + j) * 3 + a];
+        float *O = &U[B1U_R3_FIGPTS + fg * B1U_R3_FIGPTS_SZ];
+#define SETP(k, x, y, z) (O[(k) * 3] = (x), O[(k) * 3 + 1] = (y), O[(k) * 3 + 2] = (z))
+        /* facing: perpendicular to the shoulders, toward the opponent / where the knees bend */
+        float sv[3] = {J[7][0] - J[4][0], 0, J[7][2] - J[4][2]};
+        float f[3] = {sv[2], 0, -sv[0]};
+        if (f[0] * f[0] + f[2] * f[2] < 1e-8f) { f[0] = 0; f[2] = 1; }
+        norm3(f);
+        float cue = 0;
+        for (int l = 0; l < 2; l++) {
+            int hp = l ? 13 : 10, kn = l ? 14 : 11, ft = l ? 15 : 12;
+            cue += (J[kn][0] - 0.5f * (J[hp][0] + J[ft][0])) * f[0] + (J[kn][2] - 0.5f * (J[hp][2] + J[ft][2])) * f[2];
+        }
+        if (s->nfigures == 2) {
+            int op = 1 - fg;
+            float dx = U[B1U_R3_FIG + (op * B1U_FIG_JOINTS) * 3] - J[0][0], dz = U[B1U_R3_FIG + (op * B1U_FIG_JOINTS) * 3 + 2] - J[0][2];
+            cue = dx * f[0] + dz * f[2];
+        }
+        if (cue < 0) { f[0] = -f[0]; f[2] = -f[2]; }
+        float side[3] = {f[2], 0, -f[0]};
+        float hu[3] = {J[3][0] - J[2][0], J[3][1] - J[2][1], J[3][2] - J[2][2]};
+        norm3(hu);
+        float bu[3] = {J[1][0] - J[0][0], J[1][1] - J[0][1], J[1][2] - J[0][2]};
+        norm3(bu);
+        /* fists: knuckles beyond the wrist along the forearm */
+        for (int l = 0; l < 2; l++) {
+            int el = l ? 8 : 5, ha = l ? 9 : 6;
+            float d[3] = {J[ha][0] - J[el][0], J[ha][1] - J[el][1], J[ha][2] - J[el][2]};
+            norm3(d);
+            SETP(l ? B1U_FP_FISTR : B1U_FP_FISTL, J[ha][0] + d[0] * 0.07f * hs, J[ha][1] + d[1] * 0.07f * hs, J[ha][2] + d[2] * 0.07f * hs);
+            SETP(l ? B1U_FP_SLVR : B1U_FP_SLVL, J[el][0] + (J[ha][0] - J[el][0]) * 0.6f, J[el][1] + (J[ha][1] - J[el][1]) * 0.6f,
+                 J[el][2] + (J[ha][2] - J[el][2]) * 0.6f);
+        }
+        /* feet: heel and toe around the ground joint; trouser hems above the ankle */
+        for (int l = 0; l < 2; l++) {
+            int kn = l ? 14 : 11, ft = l ? 15 : 12;
+            SETP(l ? B1U_FP_TOER : B1U_FP_TOEL, J[ft][0] + f[0] * 0.13f * hs, J[ft][1] + 0.035f * hs, J[ft][2] + f[2] * 0.13f * hs);
+            SETP(l ? B1U_FP_HEELR : B1U_FP_HEELL, J[ft][0] - f[0] * 0.035f * hs, J[ft][1] + 0.05f * hs, J[ft][2] - f[2] * 0.035f * hs);
+            SETP(l ? B1U_FP_PHEMR : B1U_FP_PHEML, J[kn][0] + (J[ft][0] - J[kn][0]) * 0.8f, J[kn][1] + (J[ft][1] - J[kn][1]) * 0.8f,
+                 J[kn][2] + (J[ft][2] - J[kn][2]) * 0.8f);
+        }
+        /* jacket hem below the hips, belt, knot in front, two tails swinging a little */
+        SETP(B1U_FP_HEM, J[0][0] - bu[0] * 0.2f * hs, J[0][1] - bu[1] * 0.2f * hs, J[0][2] - bu[2] * 0.2f * hs);
+        float bc[3] = {J[0][0] + bu[0] * 0.03f * hs, J[0][1] + bu[1] * 0.03f * hs, J[0][2] + bu[2] * 0.03f * hs};
+        SETP(B1U_FP_BELT, bc[0], bc[1], bc[2]);
+        float kn3[3] = {bc[0] + f[0] * 0.14f * hs, bc[1], bc[2] + f[2] * 0.14f * hs};
+        SETP(B1U_FP_KNOT, kn3[0], kn3[1], kn3[2]);
+        float sw = 0.03f * sinf(t * 7.0f + fg * 2.0f);
+        for (int l = 0; l < 2; l++) {
+            float sd = (l ? 1.0f : -1.0f) * 0.04f * hs;
+            SETP(l ? B1U_FP_TAILR : B1U_FP_TAILL, kn3[0] + side[0] * sd + f[0] * (0.05f + sw) * hs, kn3[1] - 0.2f * hs,
+                 kn3[2] + side[2] * sd + f[2] * (0.05f + sw) * hs);
+        }
+        /* hair mass sits up and back on the skull; chin forward and down */
+        SETP(B1U_FP_HAIR, J[3][0] + hu[0] * 0.022f * hs - f[0] * 0.022f * hs, J[3][1] + hu[1] * 0.022f * hs,
+             J[3][2] + hu[2] * 0.022f * hs - f[2] * 0.022f * hs);
+        SETP(B1U_FP_CHIN, J[3][0] - hu[0] * 0.075f * hs + f[0] * 0.04f * hs, J[3][1] - hu[1] * 0.075f * hs,
+             J[3][2] - hu[2] * 0.075f * hs + f[2] * 0.04f * hs);
+        SETP(B1U_FF_FACE, f[0], f[1], f[2]);
+        SETP(B1U_FF_SIDE, side[0], side[1], side[2]);
+        SETP(B1U_FF_HEADUP, hu[0], hu[1], hu[2]);
+        SETP(B1U_FF_BODYUP, bu[0], bu[1], bu[2]);
+#undef SETP
+        /* limb-group bounding spheres enclosing joints, derived points and thickness */
+        for (int g = 0; g < 5; g++) {
+            float pts[16][3];
+            int np = 0;
+            for (int k = 0; k < 6 && groups[g][k] >= 0; k++, np++)
+                for (int a = 0; a < 3; a++) pts[np][a] = J[groups[g][k]][a];
+            for (int k = 0; k < 8 && gpts[g][k] >= 0; k++, np++)
+                for (int a = 0; a < 3; a++) pts[np][a] = O[gpts[g][k] * 3 + a];
+            float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, c[3], rad = 0;
+            for (int k = 0; k < np; k++)
+                for (int a = 0; a < 3; a++) {
+                    lo[a] = fminf(lo[a], pts[k][a]);
+                    hi[a] = fmaxf(hi[a], pts[k][a]);
+                }
+            for (int a = 0; a < 3; a++) c[a] = 0.5f * (lo[a] + hi[a]);
+            for (int k = 0; k < np; k++) {
+                float d2 = 0;
+                for (int a = 0; a < 3; a++) d2 += (pts[k][a] - c[a]) * (pts[k][a] - c[a]);
+                rad = fmaxf(rad, sqrtf(d2));
+            }
+            int base = B1U_R3_FIGEXTRA + (fg * 5 + g) * 4;
+            U[base] = c[0];
+            U[base + 1] = c[1];
+            U[base + 2] = c[2];
+            U[base + 3] = rad + thick[g] * hs + 0.02f;
+        }
+    }
+}
+
 static void norm3(float *v) {
     float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (l < 1e-9f) return;
@@ -86,30 +195,7 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             U[base + 1] = J[j][1] * hs + s->arena_center[1];
             U[base + 2] = root[2] + (J[j][2] - root[2]) * hs;
         }
-        static const int sgroups[5][6] = {{0, 1, 2, 3, 4, 7}, {4, 5, 6, -1, -1, -1}, {7, 8, 9, -1, -1, -1},
-                                          {10, 11, 12, -1, -1, -1}, {13, 14, 15, -1, -1, -1}};
-        static const float sthick[5] = {0.24f, 0.11f, 0.11f, 0.12f, 0.12f};
-        for (int g = 0; g < 5; g++) {
-            float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, c[3], rad = 0;
-            for (int k = 0; k < 6 && sgroups[g][k] >= 0; k++)
-                for (int a = 0; a < 3; a++) {
-                    float v = U[B1U_R3_FIG + sgroups[g][k] * 3 + a];
-                    lo[a] = fminf(lo[a], v);
-                    hi[a] = fmaxf(hi[a], v);
-                }
-            for (int a = 0; a < 3; a++) c[a] = 0.5f * (lo[a] + hi[a]);
-            for (int k = 0; k < 6 && sgroups[g][k] >= 0; k++) {
-                float d2 = 0;
-                for (int a = 0; a < 3; a++) {
-                    float v = U[B1U_R3_FIG + sgroups[g][k] * 3 + a] - c[a];
-                    d2 += v * v;
-                }
-                rad = fmaxf(rad, sqrtf(d2));
-            }
-            int base = B1U_R3_FIGEXTRA + g * 4;
-            U[base] = c[0]; U[base + 1] = c[1]; U[base + 2] = c[2];
-            U[base + 3] = rad + sthick[g] * hs + 0.02f;
-        }
+        fig_build(s, U, t);
         /* camera: a slow arc that keeps the moving figure framed, slightly lagging */
         float lag = s->fig_mode == B1U_SOLO_RUN ? 0.25f : 0.5f;
         float J2[16][3], root2[3], hd2;
@@ -138,37 +224,7 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
                 U[base + 2] = gz + (J[fg][j][2] - gz) * hs;
             }
         }
-        /* limb-group bounding spheres (must enclose every capsule of the group) */
-        static const int groups[5][6] = {{0, 1, 2, 3, 4, 7}, {4, 5, 6, -1, -1, -1}, {7, 8, 9, -1, -1, -1},
-                                         {10, 11, 12, -1, -1, -1}, {13, 14, 15, -1, -1, -1}};
-        static const float thick[5] = {0.24f, 0.11f, 0.11f, 0.12f, 0.12f};
-        for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
-            float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
-            for (int g = 0; g < 5; g++) {
-                float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
-                for (int k = 0; k < 6 && groups[g][k] >= 0; k++)
-                    for (int a = 0; a < 3; a++) {
-                        float v = U[B1U_R3_FIG + (fg * B1U_FIG_JOINTS + groups[g][k]) * 3 + a];
-                        lo[a] = fminf(lo[a], v);
-                        hi[a] = fmaxf(hi[a], v);
-                    }
-                float c[3], rad = 0;
-                for (int a = 0; a < 3; a++) c[a] = 0.5f * (lo[a] + hi[a]);
-                for (int k = 0; k < 6 && groups[g][k] >= 0; k++) {
-                    float d2 = 0;
-                    for (int a = 0; a < 3; a++) {
-                        float v = U[B1U_R3_FIG + (fg * B1U_FIG_JOINTS + groups[g][k]) * 3 + a] - c[a];
-                        d2 += v * v;
-                    }
-                    rad = fmaxf(rad, sqrtf(d2));
-                }
-                int base = B1U_R3_FIGEXTRA + (fg * 5 + g) * 4;
-                U[base] = c[0];
-                U[base + 1] = c[1];
-                U[base + 2] = c[2];
-                U[base + 3] = rad + thick[g] * hs + 0.02f;
-            }
-        }
+        fig_build(s, U, t);
         /* fight camera: follows the pair perpendicular to their axis, lagging slightly */
         float th_l;
         {

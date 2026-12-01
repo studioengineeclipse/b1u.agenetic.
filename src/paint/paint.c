@@ -115,6 +115,37 @@ static void make_palette(palette *p, const b1u_scene *s, uint64_t seed) {
         s3(p->sun, 0.80f, 0.84f, 0.86f); s3(p->amb, 0.55f, 0.62f, 0.64f); s3(p->sky_top, 0.55f, 0.60f, 0.64f);
         s3(p->sky_hor, 0.78f, 0.80f, 0.80f);
     }
+    /* seasons recolour the vegetation and the ground (dimmed and cooled at night) */
+    float sk[3] = {1.0f, 1.0f, 1.0f};
+    if (p->night) s3(sk, 0.32f, 0.40f, 0.58f);
+#define SEAS(f, r, g, bb) s3(p->f, (r) * sk[0], (g) * sk[1], (bb) * sk[2])
+    switch (s->season) {
+    case B1U_SEASON_SPRING: /* cherry blossom */
+        SEAS(leaf_dark, 0.50f, 0.25f, 0.40f); SEAS(leaf_mid, 0.93f, 0.57f, 0.72f); SEAS(leaf_hi, 1.0f, 0.86f, 0.92f);
+        SEAS(leaf_far, 0.86f, 0.66f, 0.80f); SEAS(grass_hi, 0.86f, 0.95f, 0.52f);
+        SEAS(flowers[0], 1.0f, 0.70f, 0.82f); SEAS(flowers[1], 1.0f, 0.92f, 0.96f);
+        break;
+    case B1U_SEASON_AUTUMN:
+        SEAS(leaf_dark, 0.36f, 0.11f, 0.06f); SEAS(leaf_mid, 0.86f, 0.36f, 0.10f); SEAS(leaf_hi, 1.0f, 0.74f, 0.24f);
+        SEAS(leaf_far, 0.80f, 0.48f, 0.32f); SEAS(grass_dark, 0.30f, 0.21f, 0.10f); SEAS(grass_mid, 0.62f, 0.50f, 0.22f);
+        SEAS(grass_hi, 0.90f, 0.74f, 0.36f); SEAS(moss, 0.56f, 0.46f, 0.18f);
+        SEAS(flowers[0], 0.95f, 0.30f, 0.12f); SEAS(flowers[1], 1.0f, 0.62f, 0.15f);
+        break;
+    case B1U_SEASON_WINTER: /* frost on the canopy, snow on the ground */
+        SEAS(leaf_dark, 0.40f, 0.48f, 0.62f); SEAS(leaf_mid, 0.80f, 0.86f, 0.95f); SEAS(leaf_hi, 1.0f, 1.0f, 1.0f);
+        SEAS(leaf_far, 0.76f, 0.82f, 0.92f); SEAS(grass_dark, 0.60f, 0.66f, 0.80f); SEAS(grass_mid, 0.86f, 0.90f, 0.97f);
+        SEAS(grass_hi, 1.0f, 1.0f, 1.0f); SEAS(soil, 0.76f, 0.80f, 0.90f); SEAS(moss, 0.82f, 0.86f, 0.94f);
+        SEAS(bark, 0.40f, 0.36f, 0.36f);
+        /* snow light: whiter sun, blue skylight in every shadow */
+        for (int k = 0; k < 3; k++) {
+            p->sun[k] = p->sun[k] * 0.5f + 0.5f * (p->night ? 0.6f : 1.0f);
+            p->amb[k] = p->amb[k] * 0.4f + 0.6f * (k == 2 ? 0.95f : (k == 1 ? 0.72f : 0.6f)) * (p->night ? 0.35f : 1.0f);
+            p->shadow[k] = p->shadow[k] * 0.5f + 0.5f * (k == 2 ? 0.7f : 0.42f) * (p->night ? 0.35f : 1.0f);
+        }
+        break;
+    default: break;
+    }
+#undef SEAS
     (void)seed;
 }
 
@@ -168,18 +199,30 @@ static void build_forest(pctx *P) {
     b1u_rng_seed(&r, P->seed ^ 0xF0E57ULL);
     P->path_phase = b1u_rng_range(&r, 0, 6.28f);
     P->ntr = 0;
-    /* two big framing trunks */
-    float zl = b1u_rng_range(&r, 4.2f, 5.6f), zr = b1u_rng_range(&r, 5.0f, 7.0f);
-    P->tr[P->ntr++] = (ptrunk){path_center(P, zl) - b1u_rng_range(&r, 2.6f, 3.2f), zl, b1u_rng_range(&r, 0.42f, 0.55f), 30, 1};
-    P->tr[P->ntr++] = (ptrunk){path_center(P, zr) + b1u_rng_range(&r, 3.0f, 3.8f), zr, b1u_rng_range(&r, 0.48f, 0.62f), 30, b1u_rng_int(&r, 0, 1)};
-    for (int i = 0; i < 7; i++) {
-        float z = b1u_rng_range(&r, 9.0f, 34.0f);
+    const b1u_scene *sc = P->s;
+    float dens = sc->density > 0 ? sc->density : 0.5f;
+    int biome = sc->biome;
+    float zmax = (sc->wfeat & B1U_WF_WATER) ? 6.5f : 34.0f; /* trees stay on the near shore */
+    /* framing trunks: forests and glades are framed, meadows open, shores half framed */
+    if (biome != B1U_BIOME_MEADOW) {
+        float zl = b1u_rng_range(&r, 4.2f, 5.6f);
+        P->tr[P->ntr++] = (ptrunk){path_center(P, zl) - b1u_rng_range(&r, 2.6f, 3.2f), zl, b1u_rng_range(&r, 0.42f, 0.55f), 30, 1};
+    }
+    if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) {
+        float zr = b1u_rng_range(&r, 5.0f, 7.0f);
+        P->tr[P->ntr++] = (ptrunk){path_center(P, zr) + b1u_rng_range(&r, 3.0f, 3.8f), zr, b1u_rng_range(&r, 0.48f, 0.62f), 30, b1u_rng_int(&r, 0, 1)};
+    }
+    int nmid = biome == B1U_BIOME_MEADOW ? 0 : (int)(3.0f + dens * 8.0f); /* meadows: no bare poles */
+    if (nmid > 10) nmid = 10;
+    for (int i = 0; i < nmid; i++) {
+        float z = b1u_rng_range(&r, 9.0f, zmax);
         float side = (i & 1) ? 1.0f : -1.0f;
         float x = path_center(P, z) + side * b1u_rng_range(&r, 2.6f, 8.0f);
         P->tr[P->ntr++] = (ptrunk){x, z, b1u_rng_range(&r, 0.16f, 0.34f), 30, b1u_rng_int(&r, 0, 3) == 0};
     }
     /* ruins: low walls along the path, a shrine stone, scattered slabs */
     P->nbx = 0;
+    if (!(sc->wfeat & B1U_WF_RUINS)) goto light;
     float z0 = b1u_rng_range(&r, 6.5f, 8.0f);
     float pc = path_center(P, z0 + 2);
     P->bx[P->nbx++] = (pbox){pc - 3.7f, pc - 2.9f, 0, b1u_rng_range(&r, 0.65f, 0.85f), z0, z0 + 3.6f, 1};
@@ -198,6 +241,7 @@ static void build_forest(pctx *P) {
         float w = b1u_rng_range(&r, 0.25f, 0.5f);
         P->bx[P->nbx++] = (pbox){x - w, x + w, 0, b1u_rng_range(&r, 0.15f, 0.35f), z - w * 0.8f, z + w * 0.8f, 1};
     }
+light:;
     float L[3] = {0.35f, 0.82f, 0.45f};
     if (P->s->sky == B1U_SKY_SUNSET || P->s->sky == B1U_SKY_DAWN) { L[0] = -0.55f; L[1] = 0.35f; L[2] = 0.76f; }
     float l = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
@@ -209,6 +253,7 @@ static void build_forest(pctx *P) {
 /* dappled light through the canopy: project along the sun to canopy height */
 static int dapple(pctx *P, V3 p) {
     b1u_pb *b = P->b;
+    if (P->s->biome == B1U_BIOME_MEADOW) return cg1(b, OP_(MOV), C(1.0f)); /* open sky: full sun */
     float hc = 9.0f;
     int k = cg2(b, OP_(SUB), C(hc), p.y);
     cgi2(b, OP_(MUL), k, C(1.0f / P->L[1]));
@@ -300,7 +345,7 @@ static V3 ground_tex(pctx *P, V3 p, int dist) {
     FREE(bx, bz, blade, bright, bl, dk, mx, mz, macro);
     free_voro(b, v);
     /* --- flower clusters (hydrangea-like: a cluster cell full of small petals) --- */
-    {
+    if (P->s->wfeat & B1U_WF_FLOWERS) {
         SCOPE_BEGIN
         int fv = b1u_pb_regs(b, 5);
         int fx = cg2(b, OP_(MUL), p.x, C(1.6f)), fz = cg2(b, OP_(MUL), p.z, C(1.6f));
@@ -352,6 +397,7 @@ static V3 ground_tex(pctx *P, V3 p, int dist) {
     int edge = cg3(b, OP_(FBM2), ex, ez, C(3.0f));
     cg_op(b, OP_(MAD), off, edge, C(0.55f), off);
     int inpath = cg3(b, OP_(SSTEP), C(1.35f), C(1.05f), off);
+    if (!(P->s->wfeat & B1U_WF_PATH)) cg_op(b, OP_(MOV), inpath, C(0.0f), 0, 0);
     FREE(pc, pc2, off, ex, ez, edge);
     int skip = b1u_pb_label(b);
     b1u_pb_jmp(b, OP_(JNONE), inpath, skip);
@@ -809,6 +855,110 @@ static void fg_grass(pctx *P) {
 
 /* ------------------------------------------------------------------ forest program */
 
+/* sky along direction rd: gradient, painted clouds and, with the mountains feature, two
+ * ranges of ridged peaks (lit and shadowed faces, snowcaps, aerial haze, brush striation) */
+static V3 sky_color(pctx *P, V3 rd) {
+    b1u_pb *b = P->b;
+    const palette *pl = &P->pal;
+    int y = cg2(b, OP_(MUL), rd.y, C(0.9f));
+    cg_op(b, OP_(SAT), y, y, 0, 0);
+    cg_op(b, OP_(SQRT), y, y, 0, 0);
+    V3 sky = v3mix(b, K3(b, pl->sky_hor), K3(b, pl->sky_top), y);
+    cg_f(b, y);
+    {
+        SCOPE_BEGIN
+        int dn = cg2(b, OP_(ADD), rd.y, C(0.35f));
+        int cu = cg2(b, OP_(DIV), rd.x, dn);
+        int cv = cg2(b, OP_(DIV), C(1.0f), dn);
+        cg_op(b, OP_(MAD), cu, cg_u(PU_WIND), C(0.02f), cu);
+        int cl = cg3(b, OP_(FBM2), cu, cv, C(6.0f));
+        int cov = cg3(b, OP_(SSTEP), C(0.02f), C(0.25f), cl);
+        cgi2(b, OP_(MUL), cov, cg3(b, OP_(SSTEP), C(-0.05f), C(0.05f), rd.y));
+        int lit = cg3(b, OP_(SSTEP), C(-0.1f), C(0.45f), cl);
+        V3 cc = v3mix(b, K3(b, pl->sky_hor), K3(b, pl->hi_tint), lit);
+        cg_op(b, OP_(MIX), sky.x, sky.x, cc.x, cov);
+        cg_op(b, OP_(MIX), sky.y, sky.y, cc.y, cov);
+        cg_op(b, OP_(MIX), sky.z, sky.z, cc.z, cov);
+        SCOPE_END
+    }
+    if (P->s->wfeat & B1U_WF_MOUNTAINS) {
+        SCOPE_BEGIN
+        int hl = cg2(b, OP_(LEN2), rd.x, rd.z);
+        int az = cg2(b, OP_(DIV), rd.x, rd.z);
+        int el = cg2(b, OP_(DIV), rd.y, hl);
+        float sd = (float)(P->seed % 89);
+        for (int k = 0; k < 2; k++) {
+            SCOPE_BEGIN
+            float fq = k ? 2.2f : 1.1f, amp = k ? 0.12f : 0.21f, base = k ? -0.01f : 0.0f;
+            /* silhouette: ridged fbm (sharp crests); faces lit from a smooth 2-octave slope so
+             * whole flanks catch or lose the light instead of flickering per column */
+            int ax = cg3(b, OP_(MAD), az, C(fq), C(sd + 17.0f * k));
+            int r0 = cg3(b, OP_(FBM2), ax, C(3.7f * k + 0.5f), C(5.0f));
+            cg_op(b, OP_(ABS), r0, r0, 0, 0);
+            cg_op(b, OP_(MAD), r0, r0, C(-2.0f), C(1.0f));
+            cg_op(b, OP_(MAD), r0, r0, C(amp), C(base));
+            int inm = cg2(b, OP_(SUB), r0, el);
+            int m = cg3(b, OP_(SSTEP), C(0.0f), C(0.003f), inm);
+            int lit;
+            {
+                /* slant: going down from the crest the lookup drifts sideways, so the
+                 * light/shadow boundary runs diagonally like a ridgeline, not a column */
+                int axs = cg2(b, OP_(SUB), r0, el);
+                cg_op(b, OP_(MAD), axs, axs, C(fq * 3.2f), ax);
+                int sa = cg3(b, OP_(FBM2), axs, C(3.7f * k + 0.5f), C(2.0f));
+                int ax2 = cg2(b, OP_(ADD), axs, C(0.06f));
+                cg_f(b, axs);
+                int sb = cg3(b, OP_(FBM2), ax2, C(3.7f * k + 0.5f), C(2.0f));
+                cg_op(b, OP_(ABS), sa, sa, 0, 0);
+                cg_op(b, OP_(ABS), sb, sb, 0, 0);
+                lit = cg2(b, OP_(SUB), sa, sb); /* ridged: crest where |n| is smallest */
+                cg_op(b, OP_(SSTEP), lit, C(-0.012f), C(0.012f), lit);
+                FREE(sa, ax2, sb);
+            }
+            /* gullies: thin creases running down the flanks */
+            {
+                int gx = cg2(b, OP_(SUB), r0, el);
+                cg_op(b, OP_(MAD), gx, gx, C(fq * 9.0f), cg2(b, OP_(MUL), ax, C(6.0f)));
+                int gn = cg2(b, OP_(NOISE2), gx, C(1.7f + k));
+                cg_op(b, OP_(ABS), gn, gn, 0, 0);
+                cg_op(b, OP_(SSTEP), gn, C(0.05f), C(0.0f), gn);
+                cgi2(b, OP_(MUL), gn, C(0.35f));
+                cg_op(b, OP_(MAD), lit, gn, C(-1.0f), lit);
+                cg_op(b, OP_(SAT), lit, lit, 0, 0);
+                FREE(gx, gn);
+            }
+            /* toward the base the slopes fade into the valley haze */
+            int depth = cg2(b, OP_(SUB), r0, el);
+            cg_op(b, OP_(SSTEP), depth, C(0.0f), C(amp * 0.9f), depth);
+            V3 mc = v3mix(b, K3(b, pl->stone), K3(b, pl->shadow), cg2(b, OP_(SUB), C(1.0f), lit));
+            /* snow above the tree line of the tall peaks */
+            int snow = cg2(b, OP_(SUB), el, C(base + amp * 0.62f));
+            cg_op(b, OP_(SSTEP), snow, C(0.0f), C(0.004f), snow);
+            int lsnow = cg3(b, OP_(MIX), C(0.55f), C(1.0f), lit);
+            cg_op(b, OP_(MIX), mc.x, mc.x, cg2(b, OP_(MUL), lsnow, C(pl->hi_tint[0])), snow);
+            cg_op(b, OP_(MIX), mc.y, mc.y, cg2(b, OP_(MUL), lsnow, C(pl->hi_tint[1])), snow);
+            cg_op(b, OP_(MIX), mc.z, mc.z, cg2(b, OP_(MUL), lsnow, C(pl->hi_tint[2])), snow);
+            /* brush striation down the slopes */
+            int st = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), az, C(38.0f)), cg2(b, OP_(MUL), el, C(14.0f)));
+            cg_op(b, OP_(MAD), st, st, C(0.07f), C(1.0f));
+            cgi2(b, OP_(MUL), mc.x, st);
+            cgi2(b, OP_(MUL), mc.y, st);
+            cgi2(b, OP_(MUL), mc.z, st);
+            /* aerial perspective: the far range dissolves into the horizon, and so do the bases */
+            int hz = cg3(b, OP_(MAD), depth, C(0.25f), C(k ? 0.40f : 0.58f));
+            cg_op(b, OP_(MIX), mc.x, mc.x, C(pl->sky_hor[0]), hz);
+            cg_op(b, OP_(MIX), mc.y, mc.y, C(pl->sky_hor[1]), hz);
+            cg_op(b, OP_(MIX), mc.z, mc.z, C(pl->sky_hor[2]), hz);
+            cg_op(b, OP_(MIX), sky.x, sky.x, mc.x, m);
+            cg_op(b, OP_(MIX), sky.y, sky.y, mc.y, m);
+            cg_op(b, OP_(MIX), sky.z, sky.z, mc.z, m);
+            SCOPE_END
+        }
+        SCOPE_END
+    }
+    return sky;
+}
+
 static void gen_forest(pctx *P) {
     b1u_pb *b = P->b;
     const palette *pl = &P->pal;
@@ -820,23 +970,12 @@ static void gen_forest(pctx *P) {
     P->rd.z = cg1(b, OP_(MOV), cg_u(PU_FOCAL));
     P->ro = v3u(B1U_U_CAMX);
     cg_op(b, OP_(STP), 13, C(0.0f), 0, 0);
-    /* ---- sky with painted clouds ---- */
+    /* ---- sky: gradient, painted clouds, mountain ranges ---- */
     {
-        int y = cg2(b, OP_(MUL), P->rd.y, C(0.9f));
-        cg_op(b, OP_(SAT), y, y, 0, 0);
-        cg_op(b, OP_(SQRT), y, y, 0, 0);
-        V3 sky = v3mix(b, K3(b, pl->sky_hor), K3(b, pl->sky_top), y);
-        int cu = cg2(b, OP_(DIV), P->rd.x, cg2(b, OP_(ADD), P->rd.y, C(0.35f)));
-        int cv = cg2(b, OP_(DIV), C(1.0f), cg2(b, OP_(ADD), P->rd.y, C(0.35f)));
-        cg_op(b, OP_(MAD), cu, cg_u(PU_WIND), C(0.02f), cu);
-        int cl = cg3(b, OP_(FBM2), cu, cv, C(6.0f));
-        int cov = cg3(b, OP_(SSTEP), C(0.02f), C(0.25f), cl);
-        int lit = cg3(b, OP_(SSTEP), C(-0.1f), C(0.45f), cl);
-        V3 cc = v3mix(b, K3(b, pl->sky_hor), K3(b, pl->hi_tint), lit);
-        V3 s2 = v3mix(b, sky, cc, cov);
-        acc_over(b, C(1.0f), s2);
-        v3free(b, sky); v3free(b, cc); v3free(b, s2);
-        FREE(y, cu, cv, cl, cov, lit);
+        SCOPE_BEGIN
+        V3 sky = sky_color(P, P->rd);
+        acc_over(b, C(1.0f), sky);
+        SCOPE_END
     }
     DBG("sky");
     /* ---- opaque analytic geometry: ground, trunks, ruins ---- */
@@ -954,9 +1093,63 @@ static void gen_forest(pctx *P) {
             }
             V3 n = v3c(b, 0, 1, 0);
             V3 c = shade(P, alb, n, light, ao);
+            v3free(b, alb);
+            if (P->s->wfeat & B1U_WF_WATER) {
+                /* lake beyond a wavering shoreline: the sky (and its mountains) mirrored with
+                 * ripples and Fresnel, a wet sand band at the edge */
+                SCOPE_BEGIN
+                int wm = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), p.x, C(0.11f)), C(4.2f));
+                cg_op(b, OP_(MAD), wm, wm, C(-3.0f), C(-8.5f));
+                cgi2(b, OP_(ADD), wm, p.z); /* signed distance past the shoreline */
+                {
+                    SCOPE_BEGIN
+                    int sand = cg3(b, OP_(SSTEP), C(-1.6f), C(-0.2f), wm);
+                    int wet = cg3(b, OP_(SSTEP), C(-0.6f), C(0.0f), wm);
+                    cg_op(b, OP_(MAD), wet, wet, C(-0.35f), C(1.0f));
+                    V3 sc3 = {cg2(b, OP_(MUL), wet, C(0.80f)), cg2(b, OP_(MUL), wet, C(0.72f)), cg2(b, OP_(MUL), wet, C(0.56f))};
+                    cg_f(b, wet);
+                    V3 sl = shade(P, sc3, n, light, ao);
+                    cg_op(b, OP_(MIX), c.x, c.x, sl.x, sand);
+                    cg_op(b, OP_(MIX), c.y, c.y, sl.y, sand);
+                    cg_op(b, OP_(MIX), c.z, c.z, sl.z, sand);
+                    SCOPE_END
+                }
+                int water = cg3(b, OP_(SSTEP), C(0.0f), C(0.12f), wm);
+                int skw = b1u_pb_label(b);
+                b1u_pb_jmp(b, OP_(JNONE), water, skw);
+                {
+                    SCOPE_BEGIN
+                    int rx = cg2(b, OP_(MUL), p.x, C(2.2f)), rz = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), C(0.4f), cg2(b, OP_(MUL), p.z, C(0.7f)));
+                    int rip = cg2(b, OP_(NOISE2), rx, rz);
+                    V3 rr = {cg3(b, OP_(MAD), rip, C(0.05f), P->rd.x), cg1(b, OP_(NEG), P->rd.y), cg1(b, OP_(MOV), P->rd.z)};
+                    cg_op(b, OP_(MAD), rr.y, rip, C(0.012f), rr.y);
+                    V3 refl = sky_color(P, rr);
+                    int fr = cg3(b, OP_(LEN3), P->rd.x, P->rd.y, P->rd.z);
+                    cg_op(b, OP_(DIV), fr, cg1(b, OP_(NEG), P->rd.y), fr, 0);
+                    cg_op(b, OP_(SUB), fr, C(1.0f), fr, 0);
+                    cg_op(b, OP_(POW), fr, fr, C(3.0f), 0);
+                    cg_op(b, OP_(MAD), fr, fr, C(0.6f), C(0.35f));
+                    V3 deep = v3mov(b, v3c(b, pl->shadow[0] * 0.6f, pl->shadow[1] * 0.75f, pl->shadow[2] * 0.8f));
+                    cg_op(b, OP_(MIX), deep.x, deep.x, refl.x, fr);
+                    cg_op(b, OP_(MIX), deep.y, deep.y, refl.y, fr);
+                    cg_op(b, OP_(MIX), deep.z, deep.z, refl.z, fr);
+                    /* glints on ripple crests in the light */
+                    int gl = cg3(b, OP_(SSTEP), C(0.42f), C(0.55f), rip);
+                    cgi2(b, OP_(MUL), gl, C(0.35f));
+                    cg_op(b, OP_(MAD), deep.x, gl, C(pl->hi_tint[0]), deep.x);
+                    cg_op(b, OP_(MAD), deep.y, gl, C(pl->hi_tint[1]), deep.y);
+                    cg_op(b, OP_(MAD), deep.z, gl, C(pl->hi_tint[2]), deep.z);
+                    cg_op(b, OP_(MIX), c.x, c.x, deep.x, water);
+                    cg_op(b, OP_(MIX), c.y, c.y, deep.y, water);
+                    cg_op(b, OP_(MIX), c.z, c.z, deep.z, water);
+                    SCOPE_END
+                }
+                b1u_pb_place(b, skw);
+                SCOPE_END
+            }
             V3 sel = v3sel(b, isg, c, G);
             v3into(b, G, sel);
-            v3free(b, alb); v3free(b, c);
+            v3free(b, c);
             FREE(light, ao);
             b1u_pb_place(b, sk);
             cg_f(b, isg);
@@ -1064,11 +1257,13 @@ static void gen_forest(pctx *P) {
 
     DBG("geom-end");
     /* ---- far forest wall ---- */
-    leafspec far = {46.0f, 1.3f, 0.5f, 1, 10.0f, 0.0f};
+    /* far wall: a tall forest edge, or a low distant treeline when the world opens up */
+    const int open_world = P->s->biome == B1U_BIOME_MEADOW || P->s->biome == B1U_BIOME_SHORE || (P->s->wfeat & B1U_WF_MOUNTAINS);
+    leafspec far = {46.0f, 1.3f, 0.5f, 1, open_world ? 1.8f : 10.0f, 0.0f};
     leaf_layer(P, &far);
     DBG("far");
-    /* distant thin trunks inside the wall */
-    {
+    /* distant thin trunks inside the wall (a tall forest edge only) */
+    if (!open_world) {
         int t = cg2(b, OP_(SUB), C(42.0f), P->ro.z);
         cgi2(b, OP_(DIV), t, P->rd.z);
         int X = cg3(b, OP_(MAD), P->rd.x, t, P->ro.x), Y = cg3(b, OP_(MAD), P->rd.y, t, P->ro.y);
@@ -1080,7 +1275,7 @@ static void gen_forest(pctx *P) {
         int d = cg2(b, OP_(SUB), f, ctr);
         cg_op(b, OP_(ABS), d, d, 0, 0);
         int tr = cg3(b, OP_(SSTEP), C(0.05f), C(0.03f), d);
-        int below = cg3(b, OP_(SSTEP), C(10.0f), C(6.0f), Y);
+        int below = cg3(b, OP_(SSTEP), C(far.bias), C(far.bias * 0.6f), Y);
         cgi2(b, OP_(MUL), tr, below);
         int gd7 = cg1(b, OP_(LDP), 7);
         int fr7 = cg2(b, OP_(GT), gd7, C(40.0f));
@@ -1093,17 +1288,19 @@ static void gen_forest(pctx *P) {
         FREE(t, X, Y, cx, id, f, h, ctr, d, tr, below);
     }
     /* ---- mid canopy masses (behind the near geometry) ---- */
-    leafspec mid = {28.0f, 2.0f, 0.28f, 3, -3.4f, 0.0f};
-    leaf_layer(P, &mid);
+    const int biome = P->s->biome;
+    const float db = biome == B1U_BIOME_FOREST ? 0.9f : 0.0f; /* denser forest walls */
+    leafspec mid = {28.0f, 2.0f, 0.28f, 3, -3.4f + db, 0.0f};
+    if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) leaf_layer(P, &mid);
 
     DBG("midcanopy");
     /* ---- side masses and overhead canopy framing the clearing ---- */
-    leafspec side2 = {16.0f, 2.6f, 0.16f, 3, -2.1f, 0.05f};
-    leaf_layer(P, &side2);
-    leafspec side = {9.5f, 3.0f, 0.04f, 3, -1.7f, 0.08f};
-    leaf_layer(P, &side);
+    leafspec side2 = {16.0f, 2.6f, 0.16f, 3, -2.1f + db, 0.05f};
+    if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) leaf_layer(P, &side2);
+    leafspec side = {9.5f, 3.0f, 0.04f, 3, -1.7f + db * 0.6f - (biome == B1U_BIOME_SHORE ? 0.6f : 0.0f), 0.08f};
+    if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &side);
     leafspec canopy = {6.5f, 3.4f, 0.0f, 0, 4.9f, 0.0f};
-    leaf_layer(P, &canopy);
+    if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &canopy);
     /* ---- god rays through the canopy gap ---- */
     {
         int dx = cg2(b, OP_(SUB), P->sx, cg_u(PU_SUNSX)), dy = cg2(b, OP_(SUB), P->sy, cg_u(PU_SUNSY));
@@ -1161,6 +1358,63 @@ static void gen_forest(pctx *P) {
         V3 mc = pl->night ? v3c(b, 0.75f, 1.0f, 0.45f) : K3(b, pl->hi_tint);
         acc_add(b, mc, dot);
         FREE(px, py, cxr, cyr, h, h2, fx, fy, dd, dot, keep, tw, shaft);
+    }
+    /* ---- falling seasonal particles: cherry petals, turning leaves, snow (two depths) ---- */
+    if (P->s->season != B1U_SEASON_SUMMER) {
+        const int season = P->s->season;
+        for (int L2 = 0; L2 < 2; L2++) {
+            SCOPE_BEGIN
+            float scale = L2 ? 21.0f : 9.0f, fall = season == B1U_SEASON_WINTER ? 0.10f : 0.16f;
+            float drift = season == B1U_SEASON_WINTER ? 0.03f : 0.09f;
+            int px = cg3(b, OP_(MAD), P->sx, C(scale), cg2(b, OP_(MUL), cg_u(B1U_U_TIME), C(drift * scale)));
+            int py = cg3(b, OP_(MAD), P->sy, C(scale), cg2(b, OP_(MUL), cg_u(B1U_U_TIME), C(fall * scale)));
+            /* each column of cells sways sideways as it falls */
+            int cxr = cg1(b, OP_(FLOOR), px);
+            int sw = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), C(1.3f), cg2(b, OP_(MUL), cxr, C(2.1f)));
+            cg_op(b, OP_(SIN), sw, sw, 0, 0);
+            cg_op(b, OP_(MAD), px, sw, C(0.25f), px);
+            cg_op(b, OP_(FLOOR), cxr, px, 0, 0);
+            int cyr = cg1(b, OP_(FLOOR), py);
+            int h = cg3(b, OP_(HASH3), cxr, cyr, C(41.0f + L2));
+            int keep = cg2(b, OP_(GT), h, C(season == B1U_SEASON_WINTER ? 0.55f : 0.78f));
+            int fx = cg2(b, OP_(SUB), px, cxr), fy = cg2(b, OP_(SUB), py, cyr);
+            cg_op(b, OP_(SUB), fx, fx, C(0.5f), 0);
+            cg_op(b, OP_(SUB), fy, fy, C(0.5f), 0);
+            /* tumbling: rotate, and squash one axis with the spin (a petal turning edge-on) */
+            int ang = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), C(2.4f), cg2(b, OP_(MUL), h, C(40.0f)));
+            int ca = cg1(b, OP_(COS), ang), sa = cg1(b, OP_(SIN), ang);
+            int lx = cg2(b, OP_(MUL), fx, ca);
+            cg_op(b, OP_(MAD), lx, fy, sa, lx);
+            int ly = cg2(b, OP_(MUL), fy, ca);
+            cg_op(b, OP_(MAD), ly, fx, cg1(b, OP_(NEG), sa), ly);
+            float rx = season == B1U_SEASON_WINTER ? 0.12f : 0.2f, ry = season == B1U_SEASON_WINTER ? 0.12f : 0.11f;
+            int sq = cg3(b, OP_(MAD), cg1(b, OP_(SIN), cg2(b, OP_(MUL), ang, C(0.7f))), C(0.45f), C(0.6f));
+            cg_op(b, OP_(ABS), sq, sq, 0, 0);
+            cg_op(b, OP_(MAX), sq, sq, C(0.15f), 0);
+            cgi2(b, OP_(DIV), lx, C(rx));
+            cg_op(b, OP_(DIV), ly, ly, cg2(b, OP_(MUL), sq, C(ry)), 0);
+            int d = cg2(b, OP_(MUL), lx, lx);
+            cg_op(b, OP_(MAD), d, ly, ly, d);
+            int a = cg3(b, OP_(SSTEP), C(1.0f), C(0.6f), d);
+            cgi2(b, OP_(MUL), a, keep);
+            cgi2(b, OP_(MUL), a, C(L2 ? 0.75f : 0.95f));
+            V3 pc;
+            if (season == B1U_SEASON_SPRING) pc = v3mix(b, v3c(b, 1.0f, 0.70f, 0.82f), v3c(b, 1.0f, 0.93f, 0.96f), h);
+            else if (season == B1U_SEASON_AUTUMN) pc = v3mix(b, v3c(b, 0.88f, 0.26f, 0.08f), v3c(b, 1.0f, 0.70f, 0.18f), h);
+            else pc = v3mix(b, v3c(b, 0.86f, 0.90f, 1.0f), v3c(b, 1.0f, 1.0f, 1.0f), h);
+            /* the lit side of each flake */
+            int sh = cg3(b, OP_(MAD), ly, C(0.12f), C(0.94f));
+            cgi2(b, OP_(MUL), pc.x, sh);
+            cgi2(b, OP_(MUL), pc.y, sh);
+            cgi2(b, OP_(MUL), pc.z, sh);
+            if (P->pal.night) {
+                cgi2(b, OP_(MUL), pc.x, C(0.45f));
+                cgi2(b, OP_(MUL), pc.y, C(0.5f));
+                cgi2(b, OP_(MUL), pc.z, C(0.7f));
+            }
+            acc_over(b, a, pc);
+            SCOPE_END
+        }
     }
     /* luminance for bloom */
     {

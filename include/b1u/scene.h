@@ -12,6 +12,10 @@ enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1, B1U_MODE_PAINT = 2 };
 
 /* PAINT templates (dense 2.5D analytic painter) */
 enum { B1U_PT_FOREST = 0, B1U_PT_CORRIDOR = 1, B1U_PT_COUNT };
+/* world grammar (PAINT): biome, season and feature flags composed by the generator */
+enum { B1U_BIOME_GLADE = 0, B1U_BIOME_FOREST, B1U_BIOME_MEADOW, B1U_BIOME_SHORE, B1U_BIOME_COUNT };
+enum { B1U_SEASON_SUMMER = 0, B1U_SEASON_SPRING, B1U_SEASON_AUTUMN, B1U_SEASON_WINTER, B1U_SEASON_COUNT };
+enum { B1U_WF_PATH = 1, B1U_WF_RUINS = 2, B1U_WF_MOUNTAINS = 4, B1U_WF_WATER = 8, B1U_WF_FLOWERS = 16, B1U_WF_FALL = 32 };
 /* finish stage appended after any compiler: paints or draws the frame (src/paint/stroke.c) */
 enum { B1U_FINISH_NONE = 0, B1U_FINISH_OIL = 1, B1U_FINISH_SKETCH = 2, B1U_FINISH_GRAPHITE = 3, B1U_FINISH_FILM = 4 };
 
@@ -72,9 +76,41 @@ typedef struct {
     int dyn;           /* >0: position offset read from uniforms p[dyn], p[dyn+1], p[dyn+2] (games / hosts) */
 } b1u_object;
 
+/* character genome vocabulary */
+enum { B1U_BODY_ADULT = 0, B1U_BODY_CHIBI, B1U_BODY_PLUSH, B1U_BODY_HEAVY, B1U_BODY_COUNT };
+enum { B1U_HAIR_SPIKY = 0, B1U_HAIR_SHORT, B1U_HAIR_BOB, B1U_HAIR_LONG, B1U_HAIR_PONY, B1U_HAIR_BUN, B1U_HAIR_BALD,
+       B1U_HAIR_COUNT };
+enum { B1U_EARS_NONE = 0, B1U_EARS_ELF, B1U_EARS_CAT, B1U_EARS_BEAR, B1U_EARS_COUNT };
+enum { B1U_GARM_NONE = 0, B1U_GARM_JACKET, B1U_GARM_ROBE, B1U_GARM_PANTS, B1U_GARM_SKIRT, B1U_GARM_BELT, B1U_GARM_CAPE,
+       B1U_GARM_HOOD, B1U_GARM_COUNT };
+enum { B1U_CPAT_SOLID = 0, B1U_CPAT_STRIPES, B1U_CPAT_KOI, B1U_CPAT_CHECK, B1U_CPAT_DOTS, B1U_CPAT_WAVES, B1U_CPAT_COUNT };
+#define B1U_MAX_GARM 6
+/* one garment; all floats so a whole outfit serialises as one numeric field */
+typedef struct {
+    float type, pattern;      /* B1U_GARM_*, B1U_CPAT_* */
+    float color[3], color2[3];
+    float length;             /* hem: metres below the waist (tops) or fraction of the leg (pants) */
+    float flare;              /* extra hem radius, metres */
+    float sleeve;             /* 0 sleeveless .. 0.5 elbow .. 1 wrist */
+} b1u_garment;
+#define B1U_GARM_FLOATS ((int)(sizeof(b1u_garment) / sizeof(float)))
+
 typedef struct {
     float skin[3], cloth[3], cloth2[3], hair[3];
     float height;
+    /* ---- generative character genome (src/sem/character.c samples it; compile3d builds it) */
+    int body;            /* B1U_BODY_* */
+    float head, limb, girth; /* head scale, limb thickness, torso width (x adult) */
+    int hair_style;      /* B1U_HAIR_* */
+    float hair_len;      /* metres of hair below the skull (long / pony styles) */
+    int ears;            /* B1U_EARS_* */
+    int horns;           /* 0, 2 */
+    float horn_len;
+    float tail;          /* tail length in metres, 0 = none */
+    float eye_size, brow; /* eye scale; brow -1 gentle .. 1 fierce */
+    float eye_color[3];
+    int ngarm;
+    b1u_garment garm[B1U_MAX_GARM]; /* inner to outer */
 } b1u_figure_look;
 
 typedef struct {
@@ -140,6 +176,8 @@ typedef struct b1u_scene {
     int quality;      /* march steps scale: 0 draft, 1 normal, 2 high */
     int paint_tmpl;   /* B1U_PT_* when mode == B1U_MODE_PAINT */
     int finish;       /* B1U_FINISH_*: stroke stage over the rendered frame */
+    int biome, season, wfeat; /* world grammar (B1U_BIOME_*, B1U_SEASON_*, B1U_WF_* bits) */
+    float density;    /* vegetation density 0..1 */
     float tempo;      /* bpm */
     int music_mode;   /* 0 major,1 minor,2 dorian,3 pentatonic,4 phrygian */
     int music_energy; /* 0 calm .. 3 intense */
@@ -174,8 +212,18 @@ enum {
     B1U_R3_FIGEXTRA = B1U_U_P0 + 16 + B1U_MAX_FIGS * B1U_FIG_JOINTS * 3,
     B1U_R3_IMPACT = B1U_R3_FIGEXTRA + B1U_MAX_FIGS * 5 * 4, /* 3 impact effects x (sx, sy, age, kind) */
     /* strike smears: 2 figures x 4 effectors x (6 screen points, strength, width) */
-    B1U_R3_TRAIL = B1U_R3_IMPACT + 3 * 4
+    B1U_R3_TRAIL = B1U_R3_IMPACT + 3 * 4,
+    /* character build: per figure, derived points (B1U_FP_*) and body frames (B1U_FF_*) */
+    B1U_R3_FIGPTS = B1U_R3_TRAIL + 8 * 14
 };
+/* derived character points (host-computed from the joints each frame) */
+enum { B1U_FP_FISTL, B1U_FP_FISTR, B1U_FP_TOEL, B1U_FP_TOER, B1U_FP_SLVL, B1U_FP_SLVR, B1U_FP_HEM, B1U_FP_BELT,
+       B1U_FP_TAILL, B1U_FP_TAILR, B1U_FP_KNOT, B1U_FP_PHEML, B1U_FP_PHEMR, B1U_FP_HEELL, B1U_FP_HEELR, B1U_FP_HAIR,
+       B1U_FP_CHIN, B1U_FP_COUNT };
+/* body frames: facing, side, head up, body up (unit vectors) */
+enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_END };
+#define B1U_R3_FIGPTS_SZ (B1U_FF_END * 3)
+#define B1U_FIG_NMAT 5 /* skin, jacket, trousers, hair, belt */
 #define B1U_R3_NFX 3
 #define B1U_R3_NTRAIL 8
 #define B1U_R3_TRAILPTS 6
