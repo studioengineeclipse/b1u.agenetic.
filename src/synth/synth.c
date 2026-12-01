@@ -28,7 +28,7 @@
 #define C(v) cg_c(b, (float)(v))
 #define FREE(...) do { int _r[] = {__VA_ARGS__}; for (size_t _i = 0; _i < sizeof _r / sizeof _r[0]; _i++) cg_f(b, _r[_i]); } while (0)
 
-enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, SYN_PLANES = 17 };
+enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, PL_ENE = 17, SYN_PLANES = 18 };
 #define MAXK 16
 #define U_SUBJ_SLOT B1U_U_P0 /* first stacked slot holding an aligned subject (1e6: none) */
 /* guide term: the layout, compared on low-passed features at 5 sparse taps */
@@ -74,7 +74,7 @@ static void clamp_cand(b1u_pb *b, const sgeo *g, int ck, int cx, int cy) {
 /* distance between the output atom's patch and corpus patch (k, cx, cy):
  *   guide term   |guide low-pass - corpus low-pass|^2 at GTAPS (features are pre-weighted)
  *   texture term |current output - corpus pixels|^2 at TTAPS (tp == NULL: not yet) */
-typedef struct { int px, py, gs; float ly, lx, subj, anchor, hh; } place_t;
+typedef struct { int px, py, gs, ge; float ly, lx, subj, anchor, hh; } place_t;
 static int patch_dist(b1u_pb *b, const sgeo *g, const int *gp, const int *tp, const place_t *pl, int k, int cx, int cy) {
     const float band = (float)g->Hp * (float)g->W;
     int base = cg3(b, OP_(MAD), cy, C(g->W), cx);
@@ -87,6 +87,14 @@ static int patch_dist(b1u_pb *b, const sgeo *g, const int *gp, const int *tp, co
     cg_op(b, OP_(SUB), e, cx, pl->px, 0);
     cg_op(b, OP_(MUL), e, e, e, 0);
     cg_op(b, OP_(MAD), acc, e, C(pl->lx), acc);
+    /* texture energy at the centre: busy foliage and drawn detail match busy, flat stone and
+     * sky match flat, whatever the palette (both sides are normalised and pre-weighted) */
+    if (pl->ge >= 0) {
+        cg_op(b, OP_(ADD), idx, base, C(band), 0);
+        cg_op(b, OP_(GATHER), e, PL_ENE, idx, 0);
+        cg_op(b, OP_(SUB), e, e, pl->ge, 0);
+        cg_op(b, OP_(MAD), acc, e, e, acc);
+    }
     /* anchor: in the aligned subject slots the character already stands where the guide's
      * does, so moving away from that costs, in proportion to how much this atom is subject */
     if (pl->anchor > 0) {
@@ -179,14 +187,18 @@ static void pass_init(b1u_pb *b, const sgeo *g) {
 }
 
 /* one PatchMatch pass: jump-flood propagation at distance s, then random search */
-static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi, float coh, int tex, float place, float rar) {
+static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi, float coh, int tex, float place, float rar, float energy) {
     int end = region(b, g);
     int px, py;
     atom_xy(b, &px, &py);
     const float hh = 0.5f * (float)g->H;
-    int gs = cg_r(b);
+    int gs = cg_r(b), ge = -1;
     cg_op(b, OP_(LDP), gs, PL_SUBJ, 0, 0);
-    place_t PL = {px, py, gs, place / (hh * hh), 0.25f * place / (hh * hh), rar, 1.5f, hh};
+    if (energy > 0) {
+        ge = cg_r(b);
+        cg_op(b, OP_(LDP), ge, PL_ENE, 0, 0);
+    }
+    place_t PL = {px, py, gs, ge, place / (hh * hh), 0.25f * place / (hh * hh), rar, 1.5f, hh};
     int gp[NGT * 3], tp[NTT * 3];
     for (int j = 0; j < NGT; j++)
         for (int c = 0; c < 3; c++) {
@@ -324,11 +336,11 @@ static void pass_vote(b1u_pb *b, const sgeo *g, int src, float guide_mix, float 
 }
 
 /* PatchMatch passes from field A back to field A (n even) with a jump-flood schedule */
-static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, int tex, float place, float rar) {
+static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, int tex, float place, float rar, float energy) {
     int s = s0;
     for (int i = 0; i < n; i++) {
         int src = (i & 1) ? PL_NB : PL_NA, dst = (i & 1) ? PL_NA : PL_NB;
-        pass_iter(b, g, src, dst, s, (*pi)++, coh, tex, place, rar);
+        pass_iter(b, g, src, dst, s, (*pi)++, coh, tex, place, rar, energy);
         barrier(b);
         s = s > 1 ? s / 2 : 1;
     }
@@ -339,7 +351,7 @@ static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, 
  * converges to a real corpus patch. The continue program skips straight to EM rounds from
  * the previous frame's field and pixels. */
 static int build_program(const sgeo *g, int init, int rounds, int passes, float coh, float guide_mix, float sharp,
-                         float place, float rar, uint64_t seed, b1u_program *p, char *err, size_t errn) {
+                         float place, float rar, float energy, uint64_t seed, b1u_program *p, char *err, size_t errn) {
     b1u_program_init(p);
     p->seed = seed;
     p->nplanes = SYN_PLANES;
@@ -352,12 +364,12 @@ static int build_program(const sgeo *g, int init, int rounds, int passes, float 
     if (init) {
         pass_init(b, g);
         barrier(b);
-        search(b, g, 8, maxs, &pi, coh, 0, place, rar);
+        search(b, g, 8, maxs, &pi, coh, 0, place, rar, energy);
         pass_vote(b, g, PL_NA, 0.0f, 2.0f);
         barrier(b);
     }
     for (int r = 0; r < rounds; r++) {
-        search(b, g, passes, r == 0 && !init ? 8 : 16, &pi, coh, 1, place, rar);
+        search(b, g, passes, r == 0 && !init ? 8 : 16, &pi, coh, 1, place, rar, energy);
         pass_vote(b, g, PL_NA, r == rounds - 1 ? guide_mix : 0.0f, r == rounds - 1 ? sharp : 2.0f);
         if (r < rounds - 1) barrier(b);
     }
@@ -516,6 +528,7 @@ typedef struct {
     b1u_program p_cont;   /* finest only: continue from the previous frame */
     int blur;
     float em[3], es[3];   /* feature statistics of the stacked corpus at this level */
+    float eem, ees;       /* texture-energy statistics of the stacked corpus */
 } slevel;
 
 struct b1u_synth {
@@ -549,12 +562,13 @@ void b1u_synth_defaults(b1u_synth_opts *o) {
     o->structure = 2.0f;
     o->blur = 0;
     o->coherence = 0.25f;
-    o->chroma = CHROMA_DEFAULT;
+    o->chroma = 0.35f;
     o->guide_mix = 0.0f;
     o->sharp = 4.0f;
     o->levels = 3;
     o->place = 0.04f;
-    o->subject = 0.15f;
+    o->subject = 0.4f;
+    o->energy = 0.0f;
     o->grade = 0.5f;
     o->threads = 0;
     o->seed = 1;
@@ -672,9 +686,9 @@ static int build(b1u_synth *s, int w, int h, char *err, size_t errn) {
         if (L->blur < 1) L->blur = 1;
         int rc = build_program(&L->g, l == 0, l == 0 ? s->o.rounds : 2, s->o.passes, s->o.coherence,
                                l == nlv - 1 ? s->o.guide_mix : 0.0f, l == nlv - 1 ? s->o.sharp : 2.0f, s->o.place, s->o.subject,
-                               s->o.seed, &L->p_main, err, errn);
+                               s->o.energy, s->o.seed, &L->p_main, err, errn);
         if (!rc && l == nlv - 1)
-            rc = build_program(&L->g, 0, s->o.rounds_cont, s->o.passes, s->o.coherence, s->o.guide_mix, s->o.sharp, s->o.place, s->o.subject, s->o.seed,
+            rc = build_program(&L->g, 0, s->o.rounds_cont, s->o.passes, s->o.coherence, s->o.guide_mix, s->o.sharp, s->o.place, s->o.subject, s->o.energy, s->o.seed,
                                &L->p_cont, err, errn);
         L->f = b1u_fabric_new(L->g.W, L->g.Hp * (L->g.K + 1), SYN_PLANES, s->o.threads);
         b1u_fabric_set_seed(L->f, s->o.seed + (uint64_t)l * 0x9E3779B97F4A7C15ull);
@@ -910,6 +924,25 @@ static void subject_map(const uint8_t *rgb, int w, int h, float *out, int fill) 
     free(buf);
 }
 
+/* texture energy: luminance gradient magnitude, low-passed like the guide features */
+static void energy(const uint8_t *img, int w, int h, int r, float *out) {
+    const size_t n = (size_t)w * h;
+    float *buf = b1u_xmalloc(sizeof(float) * 3 * n);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int xl = x > 0 ? x - 1 : 0, xr = x < w - 1 ? x + 1 : w - 1, yu = y > 0 ? y - 1 : 0, yd = y < h - 1 ? y + 1 : h - 1;
+#define LUM(X, Y) (0.299f * img[((size_t)(Y) * w + (X)) * 3] + 0.587f * img[((size_t)(Y) * w + (X)) * 3 + 1] + 0.114f * img[((size_t)(Y) * w + (X)) * 3 + 2])
+            float gx = LUM(xr, y) - LUM(xl, y), gy = LUM(x, yd) - LUM(x, yu);
+#undef LUM
+            size_t i = (size_t)y * w + x;
+            buf[i * 3] = (fabsf(gx) + fabsf(gy)) * (1.0f / 255.0f);
+            buf[i * 3 + 1] = buf[i * 3 + 2] = 0;
+        }
+    lowpass(buf, w, h, r);
+    for (size_t i = 0; i < n; i++) out[i] = buf[i * 3];
+    free(buf);
+}
+
 /* box-downsample a float map by 2^sh */
 static void down_map(const float *src, int w, int h, int sh, float *dst, int dw, int dh) {
     int f = 1 << sh;
@@ -933,7 +966,7 @@ static void stack_corpus(b1u_synth *s) {
     uint8_t *img = b1u_xmalloc((size_t)s->W * s->H * 3);
     float *f3 = b1u_xmalloc(sizeof(float) * 3 * (size_t)s->W * s->H);
     float *sfull = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H), *smap = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H);
-    double sum[MAXLV][3] = {{0}}, sq[MAXLV][3] = {{0}}, cnt[MAXLV] = {0};
+    double sum[MAXLV][3] = {{0}}, sq[MAXLV][3] = {{0}}, cnt[MAXLV] = {0}, esum[MAXLV] = {0}, esq[MAXLV] = {0};
     for (int k = 0; k < s->o.k; k++) {
         const int fi = s->chosen[k];
         const uint8_t *src = s->frames + (size_t)fi * s->cw * s->ch * 3;
@@ -957,6 +990,14 @@ static void stack_corpus(b1u_synth *s) {
             down_map(sfull, s->W, s->H, s->nlv - 1 - l, smap, g->W, g->H);
             for (int y = 0; y < g->H; y++)
                 memcpy(L->f->planes[PL_SUBJ] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
+            energy(img, g->W, g->H, L->blur, smap);
+            for (int y = 0; y < g->H; y++) {
+                memcpy(L->f->planes[PL_ENE] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
+                for (int x = 0; x < g->W; x++) {
+                    esum[l] += smap[(size_t)y * g->W + x];
+                    esq[l] += (double)smap[(size_t)y * g->W + x] * smap[(size_t)y * g->W + x];
+                }
+            }
             features(img, g->W, g->H, s->o.chroma, f3);
             lowpass(f3, g->W, g->H, L->blur);
             for (int y = 0; y < g->H; y++) {
@@ -988,6 +1029,15 @@ static void stack_corpus(b1u_synth *s) {
                 float *P = L->f->planes[PL_FEA + c] + (size_t)(k + 1) * L->g.Hp * L->g.W;
                 for (size_t i = 0; i < (size_t)L->g.W * L->g.H; i++) P[i] *= sw;
             }
+        /* energy: standardised, then weighted */
+        double em = esum[l] / cnt[l];
+        L->eem = (float)em;
+        L->ees = (float)sqrt(fmax(1e-10, esq[l] / cnt[l] - em * em));
+        const float ew = sqrtf(s->o.energy) / L->ees;
+        for (int k = 0; k < s->o.k; k++) {
+            float *P = L->f->planes[PL_ENE] + (size_t)(k + 1) * L->g.Hp * L->g.W;
+            for (size_t i = 0; i < (size_t)L->g.W * L->g.H; i++) P[i] = (P[i] - L->eem) * ew;
+        }
     }
     free(full);
     free(img);
@@ -1037,6 +1087,21 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
         }
     }
     float *sm = b1u_xmalloc(sizeof(float) * n);
+    energy(img, g->W, g->H, L->blur, sm);
+    {
+        double a = 0, q = 0;
+        for (size_t i = 0; i < n; i++) {
+            a += sm[i];
+            q += (double)sm[i] * sm[i];
+        }
+        double m = a / n, sd = sqrt(fmax(1e-10, q / n - m * m));
+        const float ew = sqrtf(s->o.energy);
+        for (int y = 0; y < g->Hp; y++) {
+            int sy = y < g->H ? y : g->H - 1;
+            for (int x = 0; x < g->W; x++)
+                L->f->planes[PL_ENE][(size_t)y * g->W + x] = (float)((sm[(size_t)sy * g->W + x] - m) / sd) * ew;
+        }
+    }
     down_map(gsubj, s->W, s->H, s->nlv - 1 - l, sm, g->W, g->H);
     for (int y = 0; y < g->Hp; y++) {
         int sy = y < g->H ? y : g->H - 1;

@@ -43,14 +43,15 @@ typedef struct {
     float structure; /* weight of the guide's layout against the corpus texture (default 2) */
     int blur;        /* guide low-pass radius in pixels (0: height / 60) */
     float coherence; /* bias toward propagated (coherent) matches, 0..0.6 (default 0.25) */
-    float chroma;    /* weight of colour in the match, relative to luminance (default 0.6) */
+    float chroma;    /* weight of colour in the match, relative to luminance (default 0.35) */
     float guide_mix; /* how much of the guide's colour is kept in the output (default 0) */
     float sharp;     /* final vote: weight of the atom's own match against its 8 neighbours (default 4) */
     int levels;      /* pyramid levels, coarse to fine (default 3) */
     float place;     /* placement prior: cost of copying from far up/down the frame (default 0.04) */
     float subject;   /* weight of the subject channel: drawn subjects where the guide has them,
-                        scenery elsewhere (default 0.15) */
+                        scenery elsewhere (default 0.4) */
     float grade;     /* how far the output's colour moves toward the guide's light (default 0.5) */
+    float energy;    /* weight of texture energy (busy vs flat) in the match (default 0: off) */
     int threads;
     uint64_t seed;
 } b1u_synth_opts;

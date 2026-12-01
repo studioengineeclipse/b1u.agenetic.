@@ -137,8 +137,9 @@ steady from frame to frame.
 | `--blur px` | H/60 | guide low-pass radius |
 | `--coherence v` | 0.25 | bias toward continuing a neighbour's copy |
 | `--place v` | 0.04 | placement prior |
-| `--subject v` | 0.15 | subject channel weight |
-| `--chroma v` | 0.6 | colour weight relative to luminance in the match |
+| `--subject v` | 0.4 | subject channel weight |
+| `--chroma v` | 0.35 | colour weight relative to luminance in the match |
+| `--energy v` | 0 (off) | texture-energy channel (busy against flat), for guides whose surfaces are textured like the corpus's |
 | `--grade v` | 0.5 | how far the output's colour moves toward the guide's light |
 | `--sharp v` | 4 | final vote: weight of the atom's own match against its 8 neighbours |
 | `--synth-mix v` | 0 | blend of the guide's own colour |
@@ -149,8 +150,14 @@ thread invariance, the corpus seal, caption ranking, and continued fields.
 
 ## Performance
 
-At 640×360 with k = 6, three levels, and the default rounds, a new shot takes about
-0.8–1.0 s and 4.5 G atom operations on a 4-vCPU container. Continuing a shot costs less.
+On a 4-vCPU container with k = 6, three levels, and the default rounds:
+
+| size | new shot | continued video frame |
+|---|---|---|
+| 640×360 | about 0.8–1.0 s (4.5 G atom operations) | less |
+| 960×540 | about 2.2 s (11 G atom operations) | about 1.3 s |
+
+A 960×540 video changes by about 1.2/255 per frame on average, so the drawing holds steady.
 
 ## Limits, precisely
 
