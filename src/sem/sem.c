@@ -274,6 +274,7 @@ typedef struct {
     int action;
     int paint;   /* -1 none, else B1U_PT_* */
     int season, biome; /* world grammar hints, -1 unset */
+    int mtn, ter_kind;  /* mountains named; last non-mountain terrain word (0 none) */
 } parse_t;
 
 static int noun_material(const char *w) {
@@ -470,7 +471,11 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             break;
         case L_SPACE: P->space = 1; break;
         case L_CLOUD: s->cloud_cover = e->f0; break;
-        case L_TER: s->terrain = e->a; P->ter_set = 1; break;
+        case L_TER:
+            s->terrain = e->a;
+            P->ter_set = 1;
+            if (e->a == B1U_TER_MOUNTAINS) P->mtn = 1; else P->ter_kind = e->a;
+            break;
         case L_WATER: P->water = e->a; break;
         case L_SNOW: P->snow = 1; break;
         case L_STYLE: {
@@ -1269,9 +1274,10 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
             else if (k == C_PILLARS || k == C_TORII || k == C_ROCKS || k == B1U_SH_ROCK) has_ruins = 1;
             else if (k == C_ROAD) has_path = 1;
             else if (k == C_FLOWER || k == C_MUSHROOM) has_flowers = 1;
-            else world_ok = 0; /* a specific object was asked for */
-            /* explicit colours, materials or counts ask for those objects themselves */
-            if (g->has_color || (g->mat >= 0 && g->mat != M_STONE) || g->count > 1) world_ok = 0;
+            else { world_ok = 0; continue; } /* a specific object was asked for */
+            /* scenery elements shape the world even when plural or coloured; an exotic
+             * material ("golden trees", "crystal flowers") asks for the objects themselves */
+            if (g->mat >= 0 && g->mat != M_STONE && g->mat != M_WOOD) world_ok = 0;
         }
         if (P.leftover_mat) world_ok = 0;
         int want = P.paint;
@@ -1293,7 +1299,11 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                     if (P.water) biome = B1U_BIOME_SHORE;
                     else if (P.paint == B1U_PT_FOREST && !has_forest) biome = B1U_BIOME_GLADE;
                     else if (has_forest) biome = b1u_rng_unit(&w) < 0.6 ? B1U_BIOME_GLADE : B1U_BIOME_FOREST;
-                    else if (open_words) biome = b1u_rng_unit(&w) < 0.8 ? B1U_BIOME_MEADOW : B1U_BIOME_SHORE;
+                    else if (open_words) {
+                        if (P.ter_kind == B1U_TER_ISLANDS) biome = B1U_BIOME_SHORE;
+                        else if (P.ter_kind) biome = B1U_BIOME_MEADOW;
+                        else biome = b1u_rng_unit(&w) < 0.75 ? B1U_BIOME_MEADOW : B1U_BIOME_SHORE; /* mountains alone */
+                    }
                     else {
                         double u = b1u_rng_unit(&w);
                         biome = u < 0.3 ? B1U_BIOME_GLADE : u < 0.5 ? B1U_BIOME_FOREST : u < 0.8 ? B1U_BIOME_MEADOW : B1U_BIOME_SHORE;
@@ -1315,7 +1325,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                 int f = 0;
                 if (has_path || b1u_rng_unit(&w) < 0.65) f |= B1U_WF_PATH;
                 if (has_ruins || (!open && b1u_rng_unit(&w) < 0.35)) f |= B1U_WF_RUINS;
-                if (s->terrain == B1U_TER_MOUNTAINS || (open && b1u_rng_unit(&w) < 0.65)) f |= B1U_WF_MOUNTAINS;
+                if (P.mtn || (open && b1u_rng_unit(&w) < 0.65)) f |= B1U_WF_MOUNTAINS;
                 if (biome == B1U_BIOME_SHORE) f |= B1U_WF_WATER;
                 if (has_flowers || (season != B1U_SEASON_WINTER && b1u_rng_unit(&w) < 0.6)) f |= B1U_WF_FLOWERS;
                 s->wfeat = f;
