@@ -247,6 +247,14 @@ typedef struct {
     char word[32];
 } group_t;
 
+/* character traits named in a prompt; -1 = leave to the generator */
+typedef struct {
+    int body, hair, ears, horns, tail, fem, archetype, brow_set, pend_pattern;
+    float brow;
+    int ngarm;
+    struct { int type, pattern, has_color; float color[3]; } garm[B1U_MAX_GARM];
+} char_hints;
+
 typedef struct {
     group_t g[24];
     int ng;
@@ -275,6 +283,8 @@ typedef struct {
     int paint;   /* -1 none, else B1U_PT_* */
     int season, biome; /* world grammar hints, -1 unset */
     int mtn, ter_kind;  /* mountains named; last non-mountain terrain word (0 none) */
+    char_hints ch;      /* character traits named in the prompt */
+    int last_person_tok;
 } parse_t;
 
 static int noun_material(const char *w) {
@@ -508,8 +518,56 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_MOOD: if (P->nmoods < 8) P->moods[P->nmoods++] = e->a; break;
         case L_MOTION: s->mode = B1U_MODE_MOTION; break;
         case L_FAMILY: P->families |= e->a; break;
-        case L_FIGHT: P->fight = 1; if (e->a == 1) P->dojo = 1; break;
-        case L_PERSON: P->persons += pend_count ? pend_count : 1; pend_count = 0; break;
+        case L_FIGHT:
+            P->fight = 1;
+            if (e->a == 1) P->dojo = 1;
+            if (!strcmp(norm, "karate") || !strcmp(norm, "judo")) P->ch.archetype = 6;
+            break;
+        case L_PERSON:
+            /* adjacent person nouns name one person ("samurai girl", "ninja woman") */
+            if (i - P->last_person_tok > 1) P->persons += pend_count ? pend_count : 1;
+            P->last_person_tok = i;
+            pend_count = 0;
+            if (!strcmp(norm, "girl") || !strcmp(norm, "woman") || !strcmp(norm, "lady") || !strcmp(norm, "princess") ||
+                !strcmp(norm, "witch"))
+                P->ch.fem = 1;
+            else if (!strcmp(norm, "boy") || !strcmp(norm, "man")) P->ch.fem = 0;
+            if (!strcmp(norm, "samurai")) P->ch.archetype = 1;
+            else if (!strcmp(norm, "ninja")) P->ch.archetype = 2;
+            else if (!strcmp(norm, "monk")) P->ch.archetype = 3;
+            else if (!strcmp(norm, "wizard") || !strcmp(norm, "mage") || !strcmp(norm, "witch")) P->ch.archetype = 4;
+            else if (!strcmp(norm, "knight") || !strcmp(norm, "warrior")) P->ch.archetype = 5;
+            break;
+        case L_TRAIT: {
+            char_hints *h = &P->ch;
+            switch (e->a) {
+            case 0: h->body = (int)e->f0; if (!strcmp(norm, "teddy")) h->ears = B1U_EARS_BEAR; break;
+            case 1: h->hair = (int)e->f0; break;
+            case 2: h->ears = (int)e->f0; if (e->f1 > 0) h->tail = 1; break;
+            case 3: h->horns = 1; if (e->f1 > 0) h->tail = 1; break;
+            case 4: h->tail = 1; break;
+            case 5:
+                if (h->ngarm < B1U_MAX_GARM) {
+                    int gi = h->ngarm++;
+                    h->garm[gi].type = (int)e->f0;
+                    h->garm[gi].pattern = h->pend_pattern;
+                    if (!h->garm[gi].pattern && pend_mat == M_STRIPED) h->garm[gi].pattern = B1U_CPAT_STRIPES;
+                    if (!h->garm[gi].pattern && pend_mat == M_CHECKER) h->garm[gi].pattern = B1U_CPAT_CHECK;
+                    if (pend_mat == M_STRIPED || pend_mat == M_CHECKER) pend_mat = -1;
+                    h->pend_pattern = 0;
+                    if (pend_color) {
+                        h->garm[gi].has_color = 1;
+                        set3(h->garm[gi].color, pc[0], pc[1], pc[2]);
+                        pend_color = 0;
+                        pend_color2 = 0;
+                    }
+                }
+                break;
+            case 6: h->pend_pattern = (int)e->f0; break;
+            case 8: h->brow = e->f0; h->brow_set = 1; break;
+            }
+            break;
+        }
         case L_SPEED: P->speed = P->speed > 0 ? P->speed * e->f0 : e->f0; break;
         case L_QUALITY: s->quality = e->a; break;
         case L_VOICE: s->voice = 1; break;
@@ -535,6 +593,11 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             P->ng = k;
         }
     }
+    if (P->ch.pend_pattern && P->ch.ngarm) P->ch.garm[P->ch.ngarm - 1].pattern = P->ch.pend_pattern; /* "pants with koi" */
+    /* clothes, species features or a body type imply someone wearing them */
+    if (!P->fight && P->persons == 0 &&
+        (P->ch.ngarm || P->ch.ears > 0 || P->ch.horns > 0 || P->ch.tail > 0 || P->ch.body >= 0 || P->ch.hair >= 0 || P->ch.archetype))
+        P->persons = 1;
     if (pend_mat >= 0) P->leftover_mat = pend_mat + 1;
     if (pend_color) {
         cp3(P->leftover, pc);
@@ -558,6 +621,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
 typedef struct {
     float x, z, ground, scale;
 } anchor_t;
+
 
 static int group_material(b1u_scene *s, b1u_rng *r, const group_t *g, const float *fallback) {
     float alb[3], alb2[3], rough, metal, emit, psc;
@@ -1230,6 +1294,150 @@ static void layout(b1u_scene *s, parse_t *P) {
 
 /* ------------------------------------------------------------------ entry points */
 
+/* ------------------------------------------------------------------ character generator
+ * Fills a figure's genome from the traits the prompt named; everything left open is sampled
+ * from the seed (proportions, hair, palette, garment cuts), so every seed is a new person. */
+static void add_garm(b1u_figure_look *L, int type, const float *col, int pattern, float len, float flare, float sleeve) {
+    if (L->ngarm >= B1U_MAX_GARM) return;
+    b1u_garment *g = &L->garm[L->ngarm++];
+    memset(g, 0, sizeof *g);
+    g->type = (float)type;
+    g->pattern = (float)pattern;
+    cp3(g->color, col);
+    for (int k = 0; k < 3; k++) g->color2[k] = col[k] * 0.55f;
+    g->length = len;
+    g->flare = flare;
+    g->sleeve = sleeve;
+}
+
+static b1u_garment *find_garm(b1u_figure_look *L, int type) {
+    for (int i = 0; i < L->ngarm; i++)
+        if ((int)L->garm[i].type == type) return &L->garm[i];
+    return NULL;
+}
+
+static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, int idx, int fight) {
+    static const float hair_pal[9][3] = {{0.07f, 0.06f, 0.08f}, {0.22f, 0.13f, 0.08f}, {0.45f, 0.22f, 0.10f},
+                                         {0.92f, 0.78f, 0.42f}, {0.88f, 0.88f, 0.92f}, {0.70f, 0.10f, 0.12f},
+                                         {0.12f, 0.18f, 0.45f}, {0.95f, 0.62f, 0.75f}, {0.20f, 0.45f, 0.30f}};
+    static const float skin_pal[5][3] = {{0.99f, 0.86f, 0.76f}, {0.96f, 0.78f, 0.64f}, {0.86f, 0.64f, 0.48f},
+                                         {0.66f, 0.46f, 0.32f}, {0.46f, 0.30f, 0.21f}};
+    float keep_h = L->height;
+    memset(L, 0, sizeof *L);
+    int fem = h->fem >= 0 ? h->fem : (int)(b1u_rng_next(r) & 1);
+    int body = h->body >= 0 ? h->body : (fight ? (b1u_rng_unit(r) < 0.25 ? B1U_BODY_HEAVY : B1U_BODY_ADULT)
+                                                : (b1u_rng_unit(r) < 0.12 ? B1U_BODY_CHIBI : B1U_BODY_ADULT));
+    L->body = body;
+    /* anime proportions: a slightly large head */
+    L->head = body == B1U_BODY_CHIBI ? 1.55f : body == B1U_BODY_PLUSH ? 1.7f : body == B1U_BODY_HEAVY ? 1.05f : b1u_rng_range(r, 1.15f, 1.28f);
+    L->limb = body == B1U_BODY_PLUSH ? 1.7f : body == B1U_BODY_CHIBI ? 1.15f : body == B1U_BODY_HEAVY ? 1.3f : (fem ? 0.9f : 1.0f);
+    L->girth = body == B1U_BODY_PLUSH ? 1.5f : body == B1U_BODY_HEAVY ? 1.3f : body == B1U_BODY_CHIBI ? 1.1f : (fem ? 0.9f : 1.0f);
+    L->height = body == B1U_BODY_CHIBI ? 1.15f : body == B1U_BODY_PLUSH ? 0.95f : (keep_h > 0 ? keep_h : b1u_rng_range(r, 1.6f, 1.85f));
+    /* hair */
+    static const int fem_h[4] = {B1U_HAIR_LONG, B1U_HAIR_PONY, B1U_HAIR_BOB, B1U_HAIR_BUN};
+    static const int masc_h[3] = {B1U_HAIR_SPIKY, B1U_HAIR_SHORT, B1U_HAIR_SPIKY};
+    L->hair_style = h->hair >= 0 ? h->hair : fem ? fem_h[b1u_rng_next(r) % 4] : masc_h[b1u_rng_next(r) % 3];
+    if (body == B1U_BODY_PLUSH && h->hair < 0) L->hair_style = B1U_HAIR_BALD;
+    L->hair_len = L->hair_style == B1U_HAIR_LONG ? b1u_rng_range(r, 0.4f, 0.7f) : 0.32f;
+    cp3(L->hair, hair_pal[b1u_rng_next(r) % 9]);
+    cp3(L->skin, skin_pal[b1u_rng_next(r) % 5]);
+    /* species */
+    L->ears = h->ears >= 0 ? h->ears : (body == B1U_BODY_PLUSH ? B1U_EARS_BEAR : B1U_EARS_NONE);
+    L->horns = h->horns > 0 ? 2 : 0;
+    L->horn_len = b1u_rng_range(r, 0.1f, 0.2f);
+    L->tail = h->tail > 0 ? b1u_rng_range(r, 0.55f, 0.9f) : 0.0f;
+    if (body == B1U_BODY_PLUSH) {
+        /* a toy: one soft fabric colour, darker inner ears */
+        float hh = b1u_rng_range(r, 0, 1);
+        hsv2rgb(hh, 0.35f, 0.85f, L->skin);
+        if (b1u_rng_unit(r) < 0.5) set3(L->skin, 0.62f, 0.44f, 0.30f);
+        cp3(L->hair, L->skin);
+    }
+    /* face */
+    L->eye_size = body == B1U_BODY_CHIBI || body == B1U_BODY_PLUSH ? 1.6f : (h->brow_set && h->brow < 0 ? 1.45f : b1u_rng_range(r, 1.2f, 1.4f));
+    L->brow = h->brow_set ? h->brow : (fight ? 0.7f : b1u_rng_range(r, -0.3f, 0.4f));
+    hsv2rgb(b1u_rng_range(r, 0, 1), 0.7f, 0.75f, L->eye_color);
+    /* outfit palette: a base hue, its complement, a dark accent */
+    float bh = b1u_rng_range(r, 0, 1) + idx * 0.5f;
+    float top[3], bot[3], acc[3], cape[3], white[3] = {0.94f, 0.93f, 0.90f}, dark[3] = {0.10f, 0.10f, 0.13f};
+    hsv2rgb(bh, b1u_rng_range(r, 0.45f, 0.8f), b1u_rng_range(r, 0.5f, 0.85f), top);
+    hsv2rgb(bh + 0.5f, b1u_rng_range(r, 0.25f, 0.6f), b1u_rng_range(r, 0.2f, 0.45f), bot);
+    hsv2rgb(bh + 0.1f, 0.6f, 0.3f, acc);
+    hsv2rgb(bh + 0.05f, 0.6f, 0.4f, cape);
+    /* archetypes imply whole outfits */
+    switch (h->archetype) {
+    case 1: /* samurai: kimono top, hakama, sash */
+        add_garm(L, B1U_GARM_SKIRT, bot, B1U_CPAT_STRIPES, 0.85f, 0.14f, 0);
+        add_garm(L, B1U_GARM_ROBE, top, B1U_CPAT_SOLID, 0.3f, 0.02f, 0.95f);
+        add_garm(L, B1U_GARM_BELT, dark, 0, 0, 0, 0);
+        if (h->hair < 0) L->hair_style = B1U_HAIR_BUN;
+        break;
+    case 2: add_garm(L, B1U_GARM_PANTS, dark, 0, 0.85f, 0.01f, 0); add_garm(L, B1U_GARM_JACKET, dark, 0, 0.22f, 0.0f, 1.0f);
+            add_garm(L, B1U_GARM_BELT, acc, 0, 0, 0, 0); add_garm(L, B1U_GARM_HOOD, dark, 0, 0, 0, 0); break;
+    case 3: add_garm(L, B1U_GARM_ROBE, top, 0, 1.0f, 0.08f, 0.95f); add_garm(L, B1U_GARM_BELT, acc, 0, 0, 0, 0);
+            if (h->hair < 0) L->hair_style = B1U_HAIR_BALD;
+            break;
+    case 4: add_garm(L, B1U_GARM_ROBE, top, B1U_CPAT_DOTS, 1.05f, 0.12f, 1.0f); add_garm(L, B1U_GARM_CAPE, cape, 0, 0.95f, 0, 0);
+            add_garm(L, B1U_GARM_HOOD, cape, 0, 0, 0, 0); break;
+    case 5: add_garm(L, B1U_GARM_PANTS, bot, 0, 0.82f, 0.01f, 0); add_garm(L, B1U_GARM_JACKET, top, 0, 0.32f, 0.02f, 0.75f);
+            add_garm(L, B1U_GARM_BELT, dark, 0, 0, 0, 0); add_garm(L, B1U_GARM_CAPE, cape, 0, 0.8f, 0, 0); break;
+    case 6: add_garm(L, B1U_GARM_PANTS, white, 0, 0.85f, 0.02f, 0); add_garm(L, B1U_GARM_JACKET, white, 0, 0.24f, 0.02f, 0.85f);
+            add_garm(L, B1U_GARM_BELT, idx ? dark : acc, 0, 0, 0, 0); break;
+    default: break;
+    }
+    /* garments the prompt named (colours and patterns bound to them) */
+    for (int i = 0; i < h->ngarm; i++) {
+        int ty = h->garm[i].type;
+        b1u_garment *g = find_garm(L, ty);
+        const float *col = h->garm[i].has_color ? h->garm[i].color
+                         : (ty == B1U_GARM_PANTS || ty == B1U_GARM_SKIRT) ? bot : ty == B1U_GARM_BELT ? dark : ty == B1U_GARM_CAPE || ty == B1U_GARM_HOOD ? cape : top;
+        if (!g) {
+            float len = ty == B1U_GARM_ROBE ? b1u_rng_range(r, 0.75f, 1.05f) : ty == B1U_GARM_PANTS ? 0.85f
+                      : ty == B1U_GARM_SKIRT ? b1u_rng_range(r, 0.35f, 0.8f) : ty == B1U_GARM_CAPE ? 0.85f : 0.24f;
+            float flare = ty == B1U_GARM_ROBE ? 0.07f : ty == B1U_GARM_SKIRT ? b1u_rng_range(r, 0.05f, 0.12f) : ty == B1U_GARM_PANTS ? b1u_rng_range(r, 0.0f, 0.04f) : 0.02f;
+            float sleeve = ty == B1U_GARM_ROBE ? 0.95f : b1u_rng_range(r, 0.55f, 1.0f);
+            add_garm(L, ty, col, h->garm[i].pattern, len, flare, sleeve);
+        } else {
+            if (h->garm[i].has_color) cp3(g->color, col);
+            if (h->garm[i].pattern) g->pattern = (float)h->garm[i].pattern;
+        }
+    }
+    /* complete the outfit: a top and something on the legs */
+    int has_top = find_garm(L, B1U_GARM_JACKET) || find_garm(L, B1U_GARM_ROBE);
+    b1u_garment *rb = find_garm(L, B1U_GARM_ROBE);
+    int has_bottom = find_garm(L, B1U_GARM_PANTS) || find_garm(L, B1U_GARM_SKIRT) || (rb && rb->length > 0.7f);
+    if (body != B1U_BODY_PLUSH || L->ngarm) {
+        if (!has_bottom) {
+            if (fem && b1u_rng_unit(r) < 0.5) add_garm(L, B1U_GARM_SKIRT, bot, 0, b1u_rng_range(r, 0.35f, 0.6f), b1u_rng_range(r, 0.05f, 0.1f), 0);
+            else add_garm(L, B1U_GARM_PANTS, bot, 0, 0.85f, b1u_rng_range(r, 0.0f, 0.03f), 0);
+        }
+        if (!has_top) {
+            if (b1u_rng_unit(r) < 0.3) add_garm(L, B1U_GARM_ROBE, top, b1u_rng_unit(r) < 0.25 ? B1U_CPAT_WAVES : 0, b1u_rng_range(r, 0.3f, 1.0f), 0.05f, 0.95f);
+            else add_garm(L, B1U_GARM_JACKET, top, 0, b1u_rng_range(r, 0.18f, 0.3f), 0.02f, b1u_rng_range(r, 0.45f, 1.0f));
+        }
+        if (!find_garm(L, B1U_GARM_BELT) && b1u_rng_unit(r) < 0.45) add_garm(L, B1U_GARM_BELT, acc, 0, 0, 0, 0);
+    }
+    /* inner to outer: legs, tops, belt, cape, hood */
+    static const int order[B1U_GARM_COUNT] = {9, 2, 2, 0, 1, 3, 4, 5};
+    for (int i = 1; i < L->ngarm; i++)
+        for (int j = i; j > 0 && order[(int)L->garm[j - 1].type] > order[(int)L->garm[j].type]; j--) {
+            b1u_garment tmp = L->garm[j];
+            L->garm[j] = L->garm[j - 1];
+            L->garm[j - 1] = tmp;
+        }
+    /* pattern secondaries: koi carries orange fish; stripes and waves a lighter band */
+    for (int i = 0; i < L->ngarm; i++) {
+        b1u_garment *g = &L->garm[i];
+        if ((int)g->pattern == B1U_CPAT_KOI) set3(g->color2, 1.0f, 0.46f, 0.12f);
+        else if (g->pattern > 0) for (int k = 0; k < 3; k++) g->color2[k] = 0.35f + g->color[k] * 0.65f;
+    }
+    /* legacy look fields (ink style spot colours etc.) */
+    const b1u_garment *tg = find_garm(L, B1U_GARM_JACKET) ? find_garm(L, B1U_GARM_JACKET) : find_garm(L, B1U_GARM_ROBE);
+    const b1u_garment *bg = find_garm(L, B1U_GARM_PANTS) ? find_garm(L, B1U_GARM_PANTS) : find_garm(L, B1U_GARM_SKIRT);
+    cp3(L->cloth, tg ? tg->color : L->skin);
+    cp3(L->cloth2, bg ? bg->color : L->cloth);
+}
+
 int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     b1u_scene_default(s, seed);
     snprintf(s->prompt, sizeof s->prompt, "%s", prompt);
@@ -1238,6 +1446,8 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     memset(&P, 0, sizeof P);
     P.paint = -1;
     P.season = P.biome = -1;
+    P.ch.body = P.ch.hair = P.ch.ears = P.ch.horns = P.ch.tail = P.ch.fem = -1;
+    P.last_person_tok = -10;
     parse_prompt(s, &P, prompt);
     b1u_rng r;
     b1u_rng_seed(&r, s->seed);
@@ -1264,7 +1474,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
      * light come from its words; everything it leaves open is composed from the seed. Words
      * B1U has no model for no longer become sculptures: they perturb the seed of a world. */
     {
-        int world_ok = !P.fight && !P.persons && !P.space && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT;
+        int world_ok = !P.fight && P.persons <= 1 && !P.space && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT;
         int has_forest = 0, has_ruins = 0, has_path = 0, has_flowers = 0;
         for (int gi = 0; gi < P.ng; gi++) {
             const group_t *g = &P.g[gi];
@@ -1282,9 +1492,10 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         if (P.leftover_mat) world_ok = 0;
         int want = P.paint;
         if (want == B1U_PT_CORRIDOR && (P.fight || P.persons)) want = -1;
+        if (want == B1U_PT_FOREST && (P.fight || P.persons > 1)) want = -1;
         if (want == B1U_PT_FOREST && !(world_ok || !P.ng)) want = -1;
         if (want < 0 && world_ok) want = B1U_PT_FOREST;
-        if (want >= 0 && !P.fight && !P.persons && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT) {
+        if (want >= 0 && !P.fight && P.persons <= 1 && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT) {
             s->mode = B1U_MODE_PAINT;
             s->paint_tmpl = want;
             if (want == B1U_PT_CORRIDOR) {
@@ -1336,6 +1547,20 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                 }
                 s->terrain = B1U_TER_NONE;
                 s->water = 0;
+                /* a person in the world: a generated character standing or moving on the path */
+                if (P.persons == 1) {
+                    s->nfigures = 1;
+                    s->fig_mode = P.action ? P.action : B1U_SOLO_IDLE;
+                    gen_character(&s->figs[0], &P.ch, &w, 0, 0);
+                    if (P.leftover_color == 99 && !P.ch.ngarm && s->figs[0].ngarm) {
+                        /* "a girl in red": the colour dresses her outermost top */
+                        for (int gi = s->figs[0].ngarm - 1; gi >= 0; gi--)
+                            if ((int)s->figs[0].garm[gi].type == B1U_GARM_JACKET || (int)s->figs[0].garm[gi].type == B1U_GARM_ROBE) {
+                                cp3(s->figs[0].garm[gi].color, P.leftover);
+                                break;
+                            }
+                    }
+                }
             }
             s->duration = 8.0f;
             s->fps = 24.0f;
@@ -1399,6 +1624,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         s->fps = 30.0f;
         for (int f = 0; f < 2; f++) {
             b1u_figure_look *L = &s->figs[f];
+            gen_character(L, &P.ch, &r, f, 1);
             float skin_tones[4][3] = {{0.98f, 0.82f, 0.7f}, {0.88f, 0.68f, 0.52f}, {0.7f, 0.5f, 0.36f}, {0.95f, 0.76f, 0.62f}};
             cp3(L->skin, skin_tones[b1u_rng_next(&r) % 4]);
             float h1 = b1u_rng_range(&r, 0, 1) + f * 0.5f;

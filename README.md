@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 442 unit/property checks + 50 end-to-end checks
+make test            # 455 unit/property checks + 50 end-to-end checks
 ```
 
 ## Use it
@@ -83,6 +83,28 @@ prompt and unknown words do the same. A world grammar composes it.
 - **Season:** summer; spring, with cherry canopies and falling petals; autumn, with fire-coloured foliage and blowing leaves; or winter, with frost, snow, snowfall, and blue skylight.
 - **Features:** a winding stone path, mossy ruins, flowers, a lake with sky reflections, ripples, glints, and a sand shoreline, and layered mountain ranges with lit and shadowed faces, gullies, snowcaps, and haze.
 - **Density and light:** vegetation density, plus time of day and sky.
+
+**Characters are generated too.** Each person in a world comes from a genome sampled from
+the prompt and seed:
+- body plan (adult, chibi, plush, muscular) and anime proportions;
+- hair style (spiky, short, bob, long, ponytail, bun, bald) and colour;
+- species features: elf, cat or fox ears, bear ears, horns, tail;
+- face: eye size and colour, brow angle;
+- a layered outfit: jacket, kimono robe with wide sleeves, trousers, skirt or hakama, belt with knot and tails, cape, hood;
+- garment patterns: koi, stripes, checks, dots, seigaiha.
+
+Words bind traits. Colours and patterns attach to the next garment ("red robe", "koi pants"),
+and archetypes imply outfits (samurai, ninja, monk, wizard, witch, karate). The seed samples
+everything else, so every seed is a different person. The painter compiles the genome into
+one distance field (tapered limbs, garment shells, hair, ears, horns, tail) and ray-marches it
+inside the world. It is depth-composited with the foliage, lit by the world's sun and canopy
+dapple, cel-shaded with a rim light, and inked at the silhouette and contours. A face is
+drawn on the head. The figure stands or walks along the path.
+
+```sh
+./bin/b1u render "a catgirl with koi pants by a lake" -o cat.png
+./bin/b1u video  "a samurai girl walking in a cherry blossom forest" -d 8 -o samurai.avi
+```
 
 Prompt words fix what they name, such as "snowy mountains at dawn", "cherry blossoms by a
 lake", or "autumn meadow at sunset". The seed composes everything else, so each seed is a

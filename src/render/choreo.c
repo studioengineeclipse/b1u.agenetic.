@@ -326,8 +326,22 @@ static void build_joints(const body_acc *Bp, f3 root, f3 Ff, f3 Rv, float out[16
 
 /* ------------------------------------------------------------------ solo motion */
 
+static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
+                           float *heading_out, int placed, float placed_heading);
+
 void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
                    float *heading_out) {
+    solo_pose_impl(mode, t, bpm, seed, arena, joints, root_out, heading_out, 0, 0);
+}
+
+/* the same body motion, but the host chooses where the figure stands and which way it faces;
+ * walking and running step in place (the host moves the root) */
+void b1u_pose_at(int mode, float t, float bpm, uint64_t seed, const float root[3], float heading, float joints[16][3]) {
+    solo_pose_impl(mode, t, bpm, seed, root, joints, NULL, NULL, 1, heading);
+}
+
+static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
+                           float *heading_out, int placed, float placed_heading) {
     body_acc B;
     memset(&B, 0, sizeof B);
     f3 gh[2] = {f3m(-0.2f, 0.98f, 0.02f), f3m(0.2f, 0.98f, 0.02f)};
@@ -345,8 +359,10 @@ void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float aren
         float T = run ? 0.68f : 1.08f, speed = run ? 3.4f : 1.35f, stride = run ? 1.25f : 0.62f;
         float R = run ? 9.0f : 5.0f; /* circular path keeps the subject near the arena */
         float s = speed * t, a = s / R + ph0 * 6.28f;
-        root = add3(root, f3m(cosf(a) * R, 0, sinf(a) * R));
-        heading = a + B1U_PI * 0.5f;
+        if (!placed) {
+            root = add3(root, f3m(cosf(a) * R, 0, sinf(a) * R));
+            heading = a + B1U_PI * 0.5f;
+        }
         float ph = t / T + ph0;
         for (int leg = 0; leg < 2; leg++) {
             float u = ph + (leg ? 0.5f : 0.0f);
@@ -398,6 +414,7 @@ void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float aren
         B.head_off.x = 0.02f * sinf(t * 0.3f + 1.0f);
         heading = 0.25f + 0.15f * sinf(t * 0.2f);
     }
+    if (placed) heading = placed_heading + (mode == B1U_SOLO_WALK || mode == B1U_SOLO_RUN ? 0.0f : heading - 0.25f);
     f3 Ff = f3m(cosf(heading), 0, sinf(heading));
     f3 Rv = f3m(-Ff.z, 0, Ff.x);
     build_joints(&B, root, Ff, Rv, joints);

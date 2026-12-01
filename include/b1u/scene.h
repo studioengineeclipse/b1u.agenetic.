@@ -219,9 +219,12 @@ enum {
 /* derived character points (host-computed from the joints each frame) */
 enum { B1U_FP_FISTL, B1U_FP_FISTR, B1U_FP_TOEL, B1U_FP_TOER, B1U_FP_SLVL, B1U_FP_SLVR, B1U_FP_HEM, B1U_FP_BELT,
        B1U_FP_TAILL, B1U_FP_TAILR, B1U_FP_KNOT, B1U_FP_PHEML, B1U_FP_PHEMR, B1U_FP_HEELL, B1U_FP_HEELR, B1U_FP_HAIR,
-       B1U_FP_CHIN, B1U_FP_COUNT };
+       B1U_FP_CHIN, B1U_FP_ROBEHEM, B1U_FP_SKIRTHEM, B1U_FP_CAPETOP, B1U_FP_CAPEBOT, B1U_FP_EARBL, B1U_FP_EARBR,
+       B1U_FP_EARTL, B1U_FP_EARTR, B1U_FP_HORNBL, B1U_FP_HORNBR, B1U_FP_HORNTL, B1U_FP_HORNTR, B1U_FP_TAIL0,
+       B1U_FP_TAIL1, B1U_FP_TAIL2, B1U_FP_TAIL3, B1U_FP_COUNT };
 /* body frames: facing, side, head up, body up (unit vectors) */
-enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_END };
+enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_BOUND /* centre */,
+       B1U_FF_BRAD /* x: whole-figure radius */, B1U_FF_END };
 #define B1U_R3_FIGPTS_SZ (B1U_FF_END * 3)
 #define B1U_FIG_NMAT 5 /* skin, jacket, trousers, hair, belt */
 #define B1U_R3_NFX 3
@@ -233,6 +236,9 @@ enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1
 
 /* compile a 3D scene to an atom program */
 int b1u_compile_3d(const b1u_scene *s, b1u_program *out, char *err, size_t errn);
+/* character build: from the joints already in the uniforms, derive every figure's body frames,
+ * the attachment points of its genome (hems, cape, ears, horns, tail ...) and group bounds */
+void b1u_fig_build(const b1u_scene *s, float *U, float t);
 /* per-frame host animation: camera basis, sun, music phase, figure joints */
 void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame);
 

@@ -58,6 +58,9 @@ const char *b1u_action_name(int a);
 
 /* single-figure motion: walk / run follow a circular path, dance locks to the beat */
 enum { B1U_SOLO_IDLE = 1, B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE };
+/* body motion for a figure the host places: root on the ground, heading in radians (facing
+ * (cos h, 0, sin h)); walk / run step in place */
+void b1u_pose_at(int mode, float t, float bpm, uint64_t seed, const float root[3], float heading, float joints[16][3]);
 void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root[3],
                    float *heading);
 

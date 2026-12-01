@@ -920,6 +920,82 @@ static void test_worlds(void) {
     free(s);
 }
 
+static void test_characters(void) {
+    section("generated characters: genome from words + seed, rendered inside painted worlds");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "a catgirl with koi pants by a lake", 3);
+    CHECK(s->mode == B1U_MODE_PAINT && s->nfigures == 1, "a described character lives in a painted world");
+    const b1u_figure_look *L = &s->figs[0];
+    int koi = 0, pants = 0;
+    for (int g = 0; g < L->ngarm; g++)
+        if ((int)L->garm[g].type == B1U_GARM_PANTS) { pants = 1; koi = (int)L->garm[g].pattern == B1U_CPAT_KOI; }
+    CHECK(pants && koi && L->ears == B1U_EARS_CAT && L->tail > 0, "koi pants, cat ears and a tail bound from the words");
+    b1u_scene_from_prompt(s, "a samurai girl in a cherry blossom forest", 3);
+    int robe = 0, skirt = 0;
+    for (int g = 0; g < s->figs[0].ngarm; g++) {
+        robe |= (int)s->figs[0].garm[g].type == B1U_GARM_ROBE;
+        skirt |= (int)s->figs[0].garm[g].type == B1U_GARM_SKIRT;
+    }
+    CHECK(s->nfigures == 1 && robe && skirt && s->season == B1U_SEASON_SPRING, "samurai girl: one person, kimono + hakama, spring");
+    b1u_scene_from_prompt(s, "a red robe", 3);
+    CHECK(s->nfigures == 1 && s->figs[0].garm[0].color[0] > 0.6f, "a garment implies a wearer; its colour binds to it");
+    /* seeds sample different people */
+    int distinct = 0;
+    float prev = -1;
+    for (int seed = 1; seed <= 8; seed++) {
+        b1u_scene_from_prompt(s, "a girl in a meadow", (uint64_t)seed);
+        float sig = s->figs[0].hair[0] + s->figs[0].cloth[1] * 3 + s->figs[0].hair_style * 7;
+        if (sig != prev) distinct++;
+        prev = sig;
+    }
+    CHECK(distinct >= 6, "seeds should generate varied characters (%d)", distinct);
+    /* .b1s keeps the whole genome */
+    b1u_scene_from_prompt(s, "a catgirl with koi pants by a lake", 3);
+    b1u_buf o;
+    b1u_buf_init(&o);
+    b1u_scene_write(s, &o);
+    b1u_buf_u8(&o, 0);
+    b1u_scene *s2 = malloc(sizeof *s2);
+    char err[256];
+    CHECK(b1u_scene_read(s2, (char *)o.data, err, sizeof err) == 0 && s2->figs[0].ngarm == s->figs[0].ngarm &&
+              !memcmp(s2->figs[0].garm, s->figs[0].garm, sizeof s->figs[0].garm) && s2->figs[0].ears == s->figs[0].ears,
+          "genome round-trips through .b1s");
+    b1u_buf_free(&o);
+    /* renders: the character changes the frame; thread counts agree bit for bit */
+    const int W = 96, H = 64;
+    uint8_t *a = malloc(W * H * 3), *c = malloc(W * H * 3);
+    uint8_t ref[32];
+    for (int ti = 0; ti < 2; ti++) {
+        b1u_engine *e = b1u_engine_new(W, H, ti ? 4 : 1);
+        CHECK(b1u_engine_set_scene(e, s, err, sizeof err) == 0, "set scene: %s", err);
+        CHECK(b1u_engine_render(e, 2.0f, 48, a, err, sizeof err) == 0, "render: %s", err);
+        uint8_t d[32];
+        b1u_sha256_oneshot(a, W * H * 3, d);
+        if (ti == 0) memcpy(ref, d, 32);
+        else CHECK(!memcmp(ref, d, 32), "character world differs across thread counts");
+        b1u_engine_free(e);
+    }
+    s->nfigures = 0;
+    b1u_engine *e = b1u_engine_new(W, H, 2);
+    b1u_engine_set_scene(e, s, err, sizeof err);
+    b1u_engine_render(e, 2.0f, 48, c, err, sizeof err);
+    b1u_engine_free(e);
+    long diff = 0;
+    for (int i = 0; i < W * H * 3; i++) diff += abs((int)a[i] - (int)c[i]);
+    CHECK(diff > W * H * 3, "the character should appear in the frame (mean |d| %.2f)", (double)diff / (W * H * 3));
+    int nonfinite_rows = 0;
+    for (int y = 1; y < H - 1; y++) {
+        long r0 = 0, r1 = 0, r2 = 0;
+        for (int x = 0; x < W; x++) { r0 += a[((y - 1) * W + x) * 3]; r1 += a[(y * W + x) * 3]; r2 += a[((y + 1) * W + x) * 3]; }
+        if (r1 * 10 < (r0 < r2 ? r0 : r2) * 6) nonfinite_rows++;
+    }
+    CHECK(nonfinite_rows == 0, "no dark streak rows (NaN propagation)");
+    free(a);
+    free(c);
+    free(s);
+    free(s2);
+}
+
 static void test_smears(void) {
     section("strike smears: fast limbs leave projected trails, idle limbs do not");
     b1u_scene *s = malloc(sizeof *s);
@@ -1050,6 +1126,7 @@ int main(void) {
     test_finish();
     test_smears();
     test_worlds();
+    test_characters();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;
