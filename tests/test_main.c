@@ -302,6 +302,27 @@ static void test_memory_ops(void) {
         }
     CHECK(ok, "ldn/gather/loop/call semantics");
     b1u_program_free(&p);
+    /* voro: 5-register cellular result must match the host function bit-for-bit */
+    CHECK(b1u_assemble(".seed 9\n  attr r0, 0\n  attr r1, 1\n  mul r0, r0, #0.13\n  mul r1, r1, #0.11\n"
+                       "  voro r10, r0, r1, #0.9\n  stp 0, r10\n  stp 1, r11\n  stp 2, r12\n  stp 3, r14\n", &p, err, sizeof err) == 0,
+          "asm voro: %s", err);
+    b1u_fabric_set_seed(f, 9);
+    CHECK(b1u_fabric_run(f, &p, err, sizeof err) == 0, "run voro: %s", err);
+    ok = 1;
+    uint32_t hs = (uint32_t)(9ULL ^ (9ULL >> 32));
+    for (int y = 0; y < H && ok; y++)
+        for (int x = 0; x < W; x++) {
+            float o[5];
+            b1u_voro2(hs, ((float)x + 0.5f) * 0.13f, ((float)y + 0.5f) * 0.11f, 0.9f, o);
+            float *P0 = f->planes[0], *P1 = f->planes[1], *P2 = f->planes[2], *P3 = f->planes[3];
+            int k = y * W + x;
+            if (P0[k] != o[0] || P1[k] != o[1] || P2[k] != o[2] || P3[k] != o[4] || o[1] < 0 || o[2] < 0 || o[2] >= 1) { ok = 0; break; }
+        }
+    CHECK(ok, "voro fabric vs host mismatch");
+    b1u_program_free(&p);
+    CHECK(b1u_assemble("  voro r60, r0, r0, #1\n", &p, err, sizeof err) == 0, "asm voro r60");
+    CHECK(b1u_verify(&p, 4, err, sizeof err) != 0, "voro writing past r63 not rejected");
+    b1u_program_free(&p);
     /* runaway loop is stopped by the instruction budget */
     CHECK(b1u_assemble("l:\n  jmp l\n", &p, err, sizeof err) == 0, "asm loop");
     CHECK(b1u_fabric_run(f, &p, err, sizeof err) != 0 && strstr(err, "budget"), "runaway loop not stopped");
@@ -588,6 +609,59 @@ static void test_solo(void) {
 }
 
 /* ------------------------------------------------------------------ game */
+/* ------------------------------------------------------------------ dense painter */
+static void test_paint(void) {
+    section("PAINT: prompt routing, verified programs, thread-invariant dense frames");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "an anime school hallway at sunset", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->paint_tmpl == B1U_PT_CORRIDOR, "hallway -> paint/corridor (%d/%d)", s->mode, s->paint_tmpl);
+    b1u_scene_from_prompt(s, "a forest path with stone ruins", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->paint_tmpl == B1U_PT_FOREST, "forest ruins -> paint/forest");
+    b1u_scene_from_prompt(s, "three red marble pillars in a misty forest at sunset", 1);
+    CHECK(s->mode == B1U_MODE_3D, "explicit coloured objects stay on the 3D path");
+    b1u_scene_from_prompt(s, "two fighters duel in a forest", 1);
+    CHECK(s->mode == B1U_MODE_3D && s->nfigures == 2, "fights stay on the 3D path");
+    const char *prompts[2] = {"overgrown forest glade at sunset", "an anime school hallway at sunset"};
+    for (int k = 0; k < 2; k++) {
+        b1u_scene_from_prompt(s, prompts[k], 5);
+        b1u_program prog;
+        char err[256];
+        CHECK(b1u_compile_paint(s, &prog, err, sizeof err) == 0, "compile '%s': %s", prompts[k], err);
+        CHECK(b1u_verify(&prog, B1U_3D_PLANES, err, sizeof err) == 0, "verify '%s': %s", prompts[k], err);
+        CHECK(prog.ncode > 500, "'%s' program is substantial (%d instr)", prompts[k], prog.ncode);
+        b1u_program_free(&prog);
+        uint8_t ref[32];
+        const int W = 96, H = 64;
+        uint8_t *rgb = malloc(W * H * 3);
+        for (int ti = 0; ti < 3; ti++) {
+            int threads[3] = {1, 3, 5};
+            b1u_engine *e = b1u_engine_new(W, H, threads[ti]);
+            CHECK(b1u_engine_set_prompt(e, prompts[k], 5, err, sizeof err) == 0, "prompt: %s", err);
+            CHECK(b1u_engine_render(e, 2.0f, 48, rgb, err, sizeof err) == 0, "render: %s", err);
+            uint8_t d[32];
+            b1u_sha256_oneshot(rgb, W * H * 3, d);
+            if (ti == 0) {
+                memcpy(ref, d, 32);
+                /* the frame must carry real detail: many distinct values, no NaN-black hole */
+                int hist[64] = {0}, distinct = 0, dark = 0;
+                for (int i = 0; i < W * H; i++) {
+                    int l = (rgb[i * 3] * 3 + rgb[i * 3 + 1] * 6 + rgb[i * 3 + 2]) / 10;
+                    hist[l >> 2]++;
+                    if (l < 4) dark++;
+                }
+                for (int i = 0; i < 64; i++) distinct += hist[i] > 0;
+                CHECK(distinct >= 24, "'%s' tonal range too narrow (%d bins)", prompts[k], distinct);
+                CHECK(dark < W * H / 4, "'%s' too many black pixels (%d)", prompts[k], dark);
+            } else {
+                CHECK(!memcmp(ref, d, 32), "'%s' differs with %d threads", prompts[k], threads[ti]);
+            }
+            b1u_engine_free(e);
+        }
+        free(rgb);
+    }
+    free(s);
+}
+
 static void test_game(void) {
     section("game: deterministic replay");
     char err[256];
@@ -630,6 +704,7 @@ int main(void) {
     test_audio();
     test_choreo();
     test_solo();
+    test_paint();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

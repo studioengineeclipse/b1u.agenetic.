@@ -248,6 +248,11 @@ static const b1u_lex LEX[] = {
     {"hyper", L_SPEED, 0, 2.2f, 0, 0}, {"frantic", L_SPEED, 0, 2.2f, 0, 0},
     {"hd", L_QUALITY, 2, 0, 0, 0}, {"4k", L_QUALITY, 2, 0, 0, 0}, {"detailed", L_QUALITY, 2, 0, 0, 0},
     {"high-quality", L_QUALITY, 2, 0, 0, 0}, {"draft", L_QUALITY, 0, 0, 0, 0}, {"preview", L_QUALITY, 0, 0, 0, 0},
+    {"corridor", L_PAINT, 1, 0, 0, 0}, {"hallway", L_PAINT, 1, 0, 0, 0}, {"hall", L_PAINT, 1, 0, 0, 0},
+    {"school", L_PAINT, 1, 0, 0, 0}, {"classroom", L_PAINT, 1, 0, 0, 0}, {"interior", L_PAINT, 1, 0, 0, 0},
+    {"glade", L_PAINT, 0, 0, 0, 0}, {"clearing", L_PAINT, 0, 0, 0, 0}, {"scenery", L_PAINT, 0, 0, 0, 0},
+    {"anime-background", L_PAINT, 0, 0, 0, 0}, {"background-art", L_PAINT, 0, 0, 0, 0},
+    {"painted-background", L_PAINT, 0, 0, 0, 0}, {"overgrown", L_PAINT, 0, 0, 0, 0},
     {"voice", L_VOICE, 0, 0, 0, 0}, {"singing", L_VOICE, 0, 0, 0, 0}, {"vocals", L_VOICE, 0, 0, 0, 0},
     {"narration", L_VOICE, 0, 0, 0, 0},
 

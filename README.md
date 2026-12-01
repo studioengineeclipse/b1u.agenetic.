@@ -6,7 +6,7 @@ streams, and quantum-circuit results. Everything is computed by **B1U's own mach
 Atom Fabric**, from (input, seed). It uses no neural networks, no machine learning, no
 external image or audio services, and no third-party libraries. Every component lives in
 this repository: the virtual machine, the compilers, every codec, the synthesizer, and
-the HTTP server. They are about 13k lines of C11 that build with only a C compiler,
+the HTTP server. They are about 15k lines of C11 that build with only a C compiler,
 `libc`, `libm`, and pthreads.
 
 ```
@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 288 unit/property checks + 34 end-to-end checks
+make test            # 323 unit/property checks + 37 end-to-end checks
 ```
 
 ## Use it
@@ -64,9 +64,31 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 - **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, and shock ring) and foley synced to every contact.
 - **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
 
+- **Painted scenery (PAINT mode):** "a forest path with stone ruins", "anime forest glade at sunset", or "an anime school hallway at sunset" switches to the dense 2.5D painter described below.
+
 Words B1U has no model for are reported as *unbound*, still perturb the seed, and become
 a seeded sculptural form when they are the only subject. B1U does not claim to understand
 words it doesn't.
+
+## PAINT: dense painted frames
+
+PAINT mode (`mode paint` in a `.b1s`, chosen automatically for scenery prompts) spends the
+fabric's budget on pixel density instead of geometry. Every atom shoots one exact ray against
+analytic primitives (ground, cylinders, boxes, interior planes), so all texture sits in true
+perspective. It then layers procedural micro-detail on the hit, with anti-aliasing widths
+taken from the pixel's world footprint. A second pass reads neighbours to add bloom,
+chromatic fringe, split-tone grading, screen-tone halftone, film grain, and letterbox.
+
+- **Forest template:** framing trunks with bark fissures, moss, and ivy. Mossy masonry ruins and a shrine. A winding path of stones with mortar, cracks, and moss. Grass blades and flower clusters. Canopy dapple, cast trunk shadows, god rays, and drifting pollen. Rounded anime leaf clumps in depth-tested layers, built from the new `voro` cellular op.
+- **Corridor template:** a school hallway in low sun. Sunlight is traced from every point back through the window wall, so frames, meeting rails, and swaying pleated curtains print exact light patches, with penumbra that grows away from the glass. The same test, integrated along each view ray, gives volumetric light shafts and the dust motes floating in them. Other detail:
+  - Floor and ceiling: polished staggered floorboards reflect the whole hall through one Fresnel-weighted bounce. The ceiling has acoustic tiles, beams, and fluorescent fittings.
+  - Classroom wall: sliding doors with glazed panels, class plates, frosted windows, notice boards with pinned papers and text lines, and a hydrant box with its red lamp.
+  - Through the glass: sky, stratus clouds, distant blocks with lit windows, utility poles with sagging wires, and backlit tree clumps, each on its own parallax plane.
+
+```sh
+./bin/b1u render "an anime school hallway at sunset" -w 1920 -h 1080 -o hall.png
+./bin/b1u video  "a forest path with stone ruins" -d 8 -o forest.avi
+```
 
 ## The Atom Fabric
 
@@ -77,7 +99,7 @@ flow (`jany`, `jnone`, `loop`, `call`) is tile-uniform; `barrier` splits passes.
 read neighbours (`ldn`), gather (`gather`), and sample (`sample`) from the stack, and
 write their own cells (`stp`). This is the architecture of a pixel-processor array.
 
-- **ISA:** 66 opcodes, 8-byte instructions. See [docs/ISA.md](docs/ISA.md).
+- **ISA:** 67 opcodes, 8-byte instructions. See [docs/ISA.md](docs/ISA.md).
 - **Assembly:** `.b1a` text with labels, aliases, metadata, and a constant pool. Disassembly round-trips byte-identically.
 - **Binary:** `.b1x` carries a seed, a plane count, a SHA-256 of the executable content, and provenance metadata. Tampered binaries are rejected.
 - **Verifier:** checks operand ranges, labels, control flow crossing barriers, and plane read/write races.
@@ -132,6 +154,8 @@ These numbers come from a 4-vCPU cloud container at 640×360:
 | studio object (golden torus) | ~15 |
 | two-fighter cel-shaded combat | ~220 |
 | terrain + water + 5 objects, soft shadows, AO | ~370 |
+| PAINT corridor (shafts, motes, floor reflection) | ~110 |
+| PAINT forest (layered foliage, ruins, path) | ~310 |
 
 Live streaming adapts resolution to hold the requested frame rate.
 
@@ -150,6 +174,7 @@ src/codec/       deflate/inflate, PNG, JPEG, GIF, AVI, WAV, Y4M
 src/sem/         lexicon, prompt → scene compiler, .b1s format
 src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
+src/paint/       PAINT dense 2.5D painter (forest, corridor templates)
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio

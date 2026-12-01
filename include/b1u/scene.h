@@ -8,7 +8,10 @@
 #include "b1u/core.h"
 #include "b1u/fabric.h"
 
-enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1 };
+enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1, B1U_MODE_PAINT = 2 };
+
+/* PAINT templates (dense 2.5D analytic painter) */
+enum { B1U_PT_FOREST = 0, B1U_PT_CORRIDOR = 1, B1U_PT_COUNT };
 
 enum {
     B1U_STYLE_SOFT = 0, B1U_STYLE_CEL, B1U_STYLE_FLAT, B1U_STYLE_INK, B1U_STYLE_PIXEL, B1U_STYLE_PAINT,
@@ -125,6 +128,7 @@ typedef struct b1u_scene {
     /* time + sound */
     float duration, fps;
     int quality;      /* march steps scale: 0 draft, 1 normal, 2 high */
+    int paint_tmpl;   /* B1U_PT_* when mode == B1U_MODE_PAINT */
     float tempo;      /* bpm */
     int music_mode;   /* 0 major,1 minor,2 dorian,3 pentatonic,4 phrygian */
     int music_energy; /* 0 calm .. 3 intense */
@@ -154,11 +158,15 @@ enum {
 };
 #define B1U_R3_NFX 3
 
-#define B1U_3D_PLANES 12
+#define B1U_3D_PLANES 16
 
 /* compile a 3D scene to an atom program */
 int b1u_compile_3d(const b1u_scene *s, b1u_program *out, char *err, size_t errn);
 /* per-frame host animation: camera basis, sun, music phase, figure joints */
 void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame);
+
+/* dense painter: analytic 2.5D geometry + procedural micro-detail + painterly post */
+int  b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t errn);
+void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame);
 
 #endif

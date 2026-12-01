@@ -159,7 +159,7 @@ static void report_scene(const b1u_engine *e) {
     b1u_program_digest(p, d);
     b1u_hex(d, 32, hx);
     fprintf(stderr, "  seed %llu | %s | %d objects, %d materials, %d figures | program %d instr, sha256 %.16s…\n",
-            (unsigned long long)s->seed, s->mode == B1U_MODE_MOTION ? "motion-design" : "3d", s->nobjs, s->nmats,
+            (unsigned long long)s->seed, s->mode == B1U_MODE_MOTION ? "motion-design" : s->mode == B1U_MODE_PAINT ? (s->paint_tmpl == B1U_PT_CORRIDOR ? "paint/corridor" : "paint/forest") : "3d", s->nobjs, s->nmats,
             s->nfigures, p->ncode, hx);
     if (s->bound[0]) fprintf(stderr, "  bound concepts: %s\n", s->bound);
     if (s->unbound[0]) fprintf(stderr, "  unbound words (seeded, no dedicated model): %s\n", s->unbound);

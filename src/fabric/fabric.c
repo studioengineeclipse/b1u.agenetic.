@@ -262,7 +262,10 @@ int b1u_verify(const b1u_program *p, int fabric_planes, char *err, size_t errn) 
             int v = field_val(in, f);
             switch (kinds[f]) {
             case K_DREG:
-                if (v >= B1U_NREG) { snprintf(err, errn, "@%d %s: register r%d out of range", i, oi->name, v); rc = -1; }
+                if (v >= B1U_NREG || (in->op == B1U_OP_VORO && v + 4 >= B1U_NREG)) {
+                    snprintf(err, errn, "@%d %s: register r%d out of range", i, oi->name, v);
+                    rc = -1;
+                }
                 break;
             case K_SLOT:
                 if (v >= B1U_SLOT_CONST && v - B1U_SLOT_CONST >= p->nconst) {
@@ -417,6 +420,33 @@ float b1u_hash2f(uint32_t seed, float x, float y) {
 
 float b1u_hash3f(uint32_t seed, float x, float y, float z) {
     return (float)(hcell(seed, (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z)) >> 8) * (1.0f / 16777216.0f);
+}
+
+void b1u_voro2(uint32_t seed, float x, float y, float jitter, float out[5]) {
+    float fx = floorf(x), fy = floorf(y);
+    float b1 = 64.0f, b2 = 64.0f, bid = 0.0f, bdx = 0.0f, bdy = 0.0f;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            uint32_t h = hcell(seed, (int32_t)fx + i, (int32_t)fy + j, 11);
+            float ox = 0.5f + ((float)(h & 0xFFFF) / 65535.0f - 0.5f) * jitter;
+            float oy = 0.5f + ((float)(h >> 16) / 65535.0f - 0.5f) * jitter;
+            float dx = fx + (float)i + ox - x, dy = fy + (float)j + oy - y;
+            float d = dx * dx + dy * dy;
+            if (d < b1) {
+                b2 = b1;
+                b1 = d;
+                bid = (float)(b1u_hash_u32(h ^ 0x51ED27u) >> 8) * (1.0f / 16777216.0f);
+                bdx = dx;
+                bdy = dy;
+            } else if (d < b2) {
+                b2 = d;
+            }
+        }
+    out[0] = sqrtf(b1);
+    out[1] = sqrtf(b2) - out[0];
+    out[2] = bid;
+    out[3] = bdx;
+    out[4] = bdy;
 }
 
 float b1u_worley2(uint32_t seed, float x, float y) {
@@ -700,6 +730,27 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
             break;
         }
         case B1U_OP_FBM3: TRI(b1u_fbm3(perm, x, y, z, 5)); break;
+        case B1U_OP_VORO: {
+            /* writes 5 consecutive registers: F1, F2-F1, id, dx, dy */
+            const int d0 = in->dst;
+            if (ISU(in->a) && ISU(in->b) && ISU(in->c)) {
+                float o[5];
+                b1u_voro2(hseed, UV(in->a), UV(in->b), UV(in->c), o);
+                for (int k = 0; k < 5; k++) SETU(d0 + k, o[k]);
+            } else {
+                const float *X = vec_opnd(c, sc, in->a, 0);
+                const float *Y = vec_opnd(c, sc, in->b, 1);
+                const float *J = vec_opnd(c, sc, in->c, 2);
+                float *D0 = R[d0], *D1 = R[d0 + 1], *D2 = R[d0 + 2], *D3 = R[d0 + 3], *D4 = R[d0 + 4];
+                FOR_LANES {
+                    float o[5];
+                    b1u_voro2(hseed, X[i], Y[i], J[i], o);
+                    D0[i] = o[0]; D1[i] = o[1]; D2[i] = o[2]; D3[i] = o[3]; D4[i] = o[4];
+                }
+                for (int k = 0; k < 5; k++) SETV(d0 + k);
+            }
+            break;
+        }
         case B1U_OP_LDP: {
             const float *P = f->planes[in->a];
             float *D = R[in->dst];
@@ -1076,6 +1127,19 @@ static void pb_fail(b1u_pb *b, const char *msg) {
         b->error = 1;
         snprintf(b->errmsg, sizeof b->errmsg, "%s", msg);
     }
+}
+
+int b1u_pb_regs(b1u_pb *b, int n) {
+    for (int i = 0; i + n <= B1U_NREG; i++) {
+        uint64_t m = (n >= 64 ? ~0ULL : ((1ULL << n) - 1)) << i;
+        if (!(b->regs_used & m)) {
+            b->regs_used |= m;
+            if (i + n - 1 > b->hiwater) b->hiwater = i + n - 1;
+            return i;
+        }
+    }
+    pb_fail(b, "no block of consecutive registers available");
+    return 0;
 }
 
 int b1u_pb_reg(b1u_pb *b) {

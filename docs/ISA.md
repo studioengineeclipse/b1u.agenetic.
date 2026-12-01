@@ -53,6 +53,7 @@ constants. A `P` is a plane index and `I` is a 16-bit signed immediate.
 | unary | `abs neg floor ceil fract round sqrt rsq rcp sin cos tan exp log sign sat not` | `sat` clamps to [0,1]; `not` = a>0 ? 0 : 1 |
 | compare / logic | `lt le gt ge eq ne and or step sel` | results are 0/1; `step d,edge,x` = x<edge ? 0 : 1; `sel d,c,a,b` = c>0 ? a : b |
 | procedural | `noise2 d,x,y` · `noise3 d,x,y,z` · `fbm2 d,x,y,oct` · `fbm3 d,x,y,z` · `worley2 d,x,y` · `hash2 d,x,y` · `hash3 d,x,y,z` | seeded gradient noise; `fbm2` octave count may be per-atom and fractional (smooth LOD); hashes of the floor cell in [0,1) |
+| cellular | `voro d,x,y,jitter` | writes **five** consecutive registers d..d+4: F1, F2−F1 (cell-edge distance), cell id in [0,1), and the offset (dx, dy) from the atom to its nearest feature point. `d+4` must be < 64. Drives leaf clumps, stones, cobbles, cracks and scalloped silhouettes |
 | memory stack | `ldp d,P` · `stp P,a` · `ldn d,P,dx,dy` · `gather d,P,idx` · `sample d,P,u,v` | own cell · write own cell · neighbour (clamped) · linear index · bilinear |
 | control | `jmp L` · `jany a,L` · `jnone a,L` · `kset k,I` · `loop k,L` · `call L` · `ret` · `barrier` · `halt` · `nop` | `loop`: k−−, jump if k>0 |
 

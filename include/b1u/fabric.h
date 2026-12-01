@@ -137,7 +137,8 @@ enum { K_NONE = 0, K_DREG, K_SLOT, K_PLANE, K_INT, K_LABEL, K_KREG };
     X(LOOP, "loop", K_KREG, K_LABEL, K_NONE, K_NONE)     \
     X(CALL, "call", K_NONE, K_LABEL, K_NONE, K_NONE)     \
     X(RET, "ret", K_NONE, K_NONE, K_NONE, K_NONE)        \
-    X(BARRIER, "barrier", K_NONE, K_NONE, K_NONE, K_NONE)
+    X(BARRIER, "barrier", K_NONE, K_NONE, K_NONE, K_NONE) \
+    X(VORO, "voro", K_DREG, K_SLOT, K_SLOT, K_SLOT)
 
 typedef enum {
 #define B1U_OP_ENUM(sym, name, kd, ka, kb, kc) B1U_OP_##sym,
@@ -233,6 +234,8 @@ float b1u_fbm2(const uint8_t *perm, float x, float y, int oct);
 float b1u_fbm2f(const uint8_t *perm, float x, float y, float octaves); /* fractional octaves */
 float b1u_fbm3(const uint8_t *perm, float x, float y, float z, int oct);
 float b1u_worley2(uint32_t seed, float x, float y);
+/* cellular noise: out = {F1, F2-F1 (edge distance), cell id in [0,1), dx, dy (to nearest feature)} */
+void  b1u_voro2(uint32_t seed, float x, float y, float jitter, float out[5]);
 float b1u_hash2f(uint32_t seed, float x, float y);
 float b1u_hash3f(uint32_t seed, float x, float y, float z);
 void  b1u_perm_build(uint8_t perm[512], uint64_t seed);
@@ -258,6 +261,7 @@ void b1u_pb_init(b1u_pb *b, b1u_program *p);
 int  b1u_pb_finish(b1u_pb *b);   /* resolves labels; returns 0 on success */
 void b1u_pb_free(b1u_pb *b);
 int  b1u_pb_reg(b1u_pb *b);       /* allocate r */
+int  b1u_pb_regs(b1u_pb *b, int n); /* allocate n consecutive registers (multi-result ops) */
 void b1u_pb_free_reg(b1u_pb *b, int slot); /* no-op for non-registers */
 void b1u_pb_keep(b1u_pb *b, int slot);
 int  b1u_pb_k(b1u_pb *b);

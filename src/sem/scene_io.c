@@ -24,7 +24,7 @@ static const char *const shape_names[] = {"sphere", "box", "torus", "cylinder", 
 static const char *const pat_names[] = {"solid", "checker", "stripes", "marble", "wood", "grid", "noise", "windows"};
 static const char *const cam_names[] = {"static", "orbit", "dolly", "pan", "crane", "fly", "handheld"};
 static const char *const wx_names[] = {"none", "rain", "snow", "embers", "petals"};
-static const char *const mode_names[] = {"3d", "motion"};
+static const char *const mode_names[] = {"3d", "motion", "paint"};
 
 #define NN(a) a, (int)(sizeof a / sizeof a[0])
 #define SF(field, type, n) {#field, type, offsetof(b1u_scene, field), n, NULL, 0}
@@ -43,7 +43,7 @@ static const fdesc scene_fields[] = {
     SF(pixel_size, F_INT, 1), SF(ink_color, F_FLOAT, 3), SF(paper_color, F_FLOAT, 3), SE(cam_motion, cam_names),
     SF(cam_pos, F_FLOAT, 3), SF(cam_target, F_FLOAT, 3), SF(fov, F_FLOAT, 1), SF(cam_speed, F_FLOAT, 1),
     SF(cam_dist, F_FLOAT, 1), SF(cam_height, F_FLOAT, 1), SF(shake, F_FLOAT, 1), SF(nfigures, F_INT, 1), SF(fig_mode, F_INT, 1),
-    SF(arena_center, F_FLOAT, 3), SF(duration, F_FLOAT, 1), SF(fps, F_FLOAT, 1), SF(quality, F_INT, 1),
+    SF(arena_center, F_FLOAT, 3), SF(duration, F_FLOAT, 1), SF(fps, F_FLOAT, 1), SF(quality, F_INT, 1), SF(paint_tmpl, F_INT, 1),
     SF(tempo, F_FLOAT, 1), SF(music_mode, F_INT, 1), SF(music_energy, F_INT, 1), SF(voice, F_INT, 1),
     SF(voice_text, F_STR, 128), SF(bound, F_STR, 1024), SF(unbound, F_STR, 512),
     {"motion.bg", F_FLOAT, offsetof(b1u_scene, motion.bg), 3, NULL, 0},

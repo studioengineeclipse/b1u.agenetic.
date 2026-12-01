@@ -272,6 +272,7 @@ typedef struct {
     int families;
     int ncolors;
     int action;
+    int paint;   /* -1 none, else B1U_PT_* */
 } parse_t;
 
 static int noun_material(const char *w) {
@@ -488,6 +489,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_SPEED: P->speed = P->speed > 0 ? P->speed * e->f0 : e->f0; break;
         case L_QUALITY: s->quality = e->a; break;
         case L_VOICE: s->voice = 1; break;
+        case L_PAINT: P->paint = e->a; break;
         case L_ACTION:
             P->action = e->a;
             if (e->f0 > 0) P->persons += 1; /* "dancer", "runner" imply a person */
@@ -1206,6 +1208,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     s->seed = b1u_mix64(seed ^ b1u_hash_str(prompt));
     parse_t P;
     memset(&P, 0, sizeof P);
+    P.paint = -1;
     parse_prompt(s, &P, prompt);
     b1u_rng r;
     b1u_rng_seed(&r, s->seed);
@@ -1225,6 +1228,39 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         s->duration = 10.0f;
         s->fps = 30.0f;
         return 0;
+    }
+    /* dense painter: interiors, or forest scenery without other 3D subjects */
+    {
+        int forest_only = P.ng > 0;
+        int has_forest = 0;
+        for (int gi = 0; gi < P.ng; gi++) {
+            int k = P.g[gi].kind;
+            if (k == C_FOREST || k == C_TREE || k == C_PINE) has_forest = 1;
+            if (!(k == C_FOREST || k == C_TREE || k == C_PINE || k == C_ROCKS || k == C_ROAD || k == C_FLOWER ||
+                  k == C_MUSHROOM || k == C_PILLARS || k == C_TORII || k == B1U_SH_ROCK))
+                forest_only = 0;
+            /* explicit colours, materials or counts ask for those objects: keep the 3D path */
+            if (P.g[gi].has_color || (P.g[gi].mat >= 0 && P.g[gi].mat != M_STONE) || P.g[gi].count > 1 || P.g[gi].unknown)
+                forest_only = 0;
+        }
+        int want = P.paint;
+        if (want < 0 && forest_only && has_forest && !P.fight && !P.persons && !P.space && !P.snow && !P.water &&
+            !P.leftover_color && !P.leftover_mat)
+            want = B1U_PT_FOREST;
+        if (want >= 0 && !P.fight && !P.persons && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT) {
+            s->mode = B1U_MODE_PAINT;
+            s->paint_tmpl = want;
+            if (want == B1U_PT_CORRIDOR && !P.sky_set) sky_preset(s, B1U_SKY_SUNSET);
+            s->duration = 8.0f;
+            s->fps = 24.0f;
+            s->music_mode = want == B1U_PT_CORRIDOR ? 3 : 0;
+            s->music_energy = 0;
+            s->tempo = 84.0f;
+            for (int i = 0; i < P.nmoods; i++)
+                if (P.moods[i] == MOOD_ENERGETIC) s->music_energy = 2;
+            if (P.speed > 0) s->cam_speed = P.speed;
+            return 0;
+        }
     }
     /* space */
     if (P.space) {

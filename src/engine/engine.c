@@ -48,7 +48,9 @@ int b1u_engine_resize(b1u_engine *e, int w, int h) {
 
 int b1u_engine_set_scene(b1u_engine *e, const b1u_scene *s, char *err, size_t errn) {
     b1u_program np;
-    int rc = s->mode == B1U_MODE_MOTION ? b1u_compile_motion(s, &np, err, errn) : b1u_compile_3d(s, &np, err, errn);
+    int rc = s->mode == B1U_MODE_MOTION  ? b1u_compile_motion(s, &np, err, errn)
+             : s->mode == B1U_MODE_PAINT ? b1u_compile_paint(s, &np, err, errn)
+                                         : b1u_compile_3d(s, &np, err, errn);
     if (rc != 0) {
         b1u_program_free(&np);
         return rc;
@@ -127,6 +129,8 @@ int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err
         f->uniforms[B1U_U_ENERGY] = ms.energy;
     } else if (e->scene.mode == B1U_MODE_MOTION) {
         b1u_animate_motion(&e->scene, f, t, frame);
+    } else if (e->scene.mode == B1U_MODE_PAINT) {
+        b1u_animate_paint(&e->scene, f, t, frame);
     } else {
         b1u_animate_3d(&e->scene, f, t, frame);
         b1u_music_state ms;
