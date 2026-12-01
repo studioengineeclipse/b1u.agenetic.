@@ -1457,7 +1457,7 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         cgi2(b, OP_(MUL), tone, w);
         free_voro(b, v);
         FREE(w, el);
-        V3 tcol = v3mov(b, v3c(b, 0.12f, 0.16f, 0.19f));
+        V3 tcol = v3mov(b, v3c(b, 0.06f, 0.09f, 0.12f));
         c_mul(b, tcol, tone);
         c_mix(b, tcol, 0.95f, 0.52f, 0.30f, rim);
         c_mixv(b, o, tcol, crown);
@@ -2041,8 +2041,8 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             int rl = cg3(b, OP_(LEN3), rd.x, rd.y, rd.z);
             cgi2(b, OP_(MUL), acc, dt);
             cgi2(b, OP_(MUL), acc, rl);
-            cgi2(b, OP_(MUL), acc, C(0.055f));
-            c_addk(b, c, 1.0f, 0.60f, 0.34f, acc);
+            cgi2(b, OP_(MUL), acc, C(0.045f));
+            c_addk(b, c, 1.0f, 0.54f, 0.26f, acc);
             SCOPE_END
         }
         {
