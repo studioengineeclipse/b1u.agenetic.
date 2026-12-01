@@ -1530,20 +1530,105 @@ static void gen_post(cctx *cx) {
     float ink[3] = {s->ink_color[0], s->ink_color[1], s->ink_color[2]};
     switch (s->style) {
     case B1U_STYLE_INK: {
-        /* posterised ink wash on paper */
-        int tone = cg2(b, OP_(MUL), lum, cg_c(b, 3.0f));
+        /* Paper first, at pixel scale (normalised to 720p): tooth (2 px grain), fibres
+         * (thin ridges of stretched noise in two directions), slow mottling, rare flecks. */
+        int px = cg1(b, OP_(ATTR), B1U_ATTR_X), py = cg1(b, OP_(ATTR), B1U_ATTR_Y);
+        {
+            int scl = cg2(b, OP_(DIV), cg_c(b, 720.0f), cg_u(B1U_U_HEIGHT));
+            cgi2(b, OP_(MUL), px, scl);
+            cgi2(b, OP_(MUL), py, scl);
+            cg_f(b, scl);
+        }
+        int ta = cg2(b, OP_(MUL), px, cg_c(b, 0.55f)), tb = cg2(b, OP_(MUL), py, cg_c(b, 0.55f));
+        int tooth = cg3(b, OP_(FBM2), ta, tb, cg_c(b, 2.0f));
+        int pk = cg3(b, OP_(MAD), tooth, cg_c(b, 0.07f), cg_c(b, 1.0f));
+        {
+            /* fibres: thin ridges where stretched noise crosses zero, two directions */
+            cg_op(b, OP_(MUL), ta, px, cg_c(b, 0.9f), 0);
+            cg_op(b, OP_(MUL), tb, py, cg_c(b, 0.07f), 0);
+            int f1 = cg2(b, OP_(NOISE2), ta, tb);
+            cg_op(b, OP_(MAD), ta, px, cg_c(b, 0.06f), cg_c(b, 31.0f));
+            cg_op(b, OP_(MUL), tb, py, cg_c(b, 0.85f), 0);
+            int f2 = cg2(b, OP_(NOISE2), ta, tb);
+            cg_op(b, OP_(ABS), f1, f1, 0, 0);
+            cg_op(b, OP_(ABS), f2, f2, 0, 0);
+            cgi2(b, OP_(MIN), f1, f2);
+            cg_op(b, OP_(SSTEP), f1, cg_c(b, 0.05f), cg_c(b, 0.0f), f1);
+            cg_op(b, OP_(MAD), pk, f1, cg_c(b, -0.045f), pk);
+            /* slow mottling */
+            cg_op(b, OP_(MUL), ta, px, cg_c(b, 0.004f), 0);
+            cg_op(b, OP_(MUL), tb, py, cg_c(b, 0.004f), 0);
+            cg_op(b, OP_(FBM2), f2, ta, tb, cg_c(b, 3.0f));
+            cg_op(b, OP_(MAD), pk, f2, cg_c(b, 0.07f), pk);
+            /* rare flecks */
+            cg_op(b, OP_(MUL), ta, px, cg_c(b, 0.5f), 0);
+            cg_op(b, OP_(MUL), tb, py, cg_c(b, 0.5f), 0);
+            cg_op(b, OP_(HASH2), f2, ta, tb, 0);
+            cg_op(b, OP_(GT), f2, f2, cg_c(b, 0.9965f), 0);
+            cg_op(b, OP_(MAD), pk, f2, cg_c(b, -0.3f), pk);
+            cg_f(b, f1); cg_f(b, f2);
+        }
+        cg_f(b, ta); cg_f(b, tb);
+        V3 paper = {cg2(b, OP_(MUL), pk, cg_c(b, s->paper_color[0])), cg2(b, OP_(MUL), pk, cg_c(b, s->paper_color[1])),
+                    cg2(b, OP_(MUL), pk, cg_c(b, s->paper_color[2]))};
+        /* posterised grey wash for the world; dry brush breaks thin wash on the tooth */
+        int tone = cg2(b, OP_(MUL), tooth, cg_c(b, 0.7f)); /* posterise, dithered by the tooth */
+        cg_op(b, OP_(MAD), tone, lum, cg_c(b, 3.0f), tone);
         cg_op(b, OP_(FLOOR), tone, tone, 0, 0);
         cgi2(b, OP_(MUL), tone, cg_c(b, 1.0f / 3.0f));
         cg_op(b, OP_(MAD), tone, tone, cg_c(b, 0.8f), cg_c(b, 0.25f));
-        int pu = cg2(b, OP_(MUL), u, cg_c(b, 300.0f)), pv = cg2(b, OP_(MUL), v, cg_c(b, 170.0f));
-        int paper = cg3(b, OP_(FBM2), pu, pv, cg_c(b, 3.0f));
-        cg_op(b, OP_(MAD), tone, paper, cg_c(b, 0.06f), tone);
+        cg_op(b, OP_(MAD), tone, tooth, cg_c(b, 0.05f), tone);
         cg_op(b, OP_(SAT), tone, tone, 0, 0);
-        int it = cg2(b, OP_(MAX), cg2(b, OP_(SUB), cg_c(b, 1.0f), tone), edge);
-        cg_op(b, OP_(MIX), c.x, cg_c(b, s->paper_color[0]), cg_c(b, ink[0]), it);
-        cg_op(b, OP_(MIX), c.y, cg_c(b, s->paper_color[1]), cg_c(b, ink[1]), it);
-        cg_op(b, OP_(MIX), c.z, cg_c(b, s->paper_color[2]), cg_c(b, ink[2]), it);
-        cg_f(b, tone); cg_f(b, pu); cg_f(b, pv); cg_f(b, paper); cg_f(b, it);
+        int it = cg2(b, OP_(SUB), cg_c(b, 1.0f), tone);
+        int dry = cg3(b, OP_(MAD), it, cg_c(b, 1.6f), tooth);
+        cg_op(b, OP_(SSTEP), dry, cg_c(b, 0.1f), cg_c(b, 0.45f), dry);
+        cgi2(b, OP_(MUL), it, dry);
+        /* brush outline: pressure varies along the stroke, the tooth breaks its edge */
+        {
+            int qa = cg2(b, OP_(MUL), px, cg_c(b, 0.045f)), qb = cg2(b, OP_(MUL), py, cg_c(b, 0.045f));
+            int pr = cg2(b, OP_(NOISE2), qa, qb);
+            cg_f(b, qa); cg_f(b, qb);
+            cg_op(b, OP_(MAD), pr, pr, cg_c(b, 0.9f), cg_c(b, 0.85f));
+            cg_op(b, OP_(MAD), pr, tooth, cg_c(b, 0.6f), pr);
+            cg_op(b, OP_(SAT), pr, pr, 0, 0);
+            int e2 = cg2(b, OP_(MUL), edge, pr);
+            cgi2(b, OP_(MAX), it, e2);
+            cg_f(b, pr); cg_f(b, e2);
+        }
+        cg_op(b, OP_(MIX), c.x, paper.x, cg_c(b, ink[0]), it);
+        cg_op(b, OP_(MIX), c.y, paper.y, cg_c(b, ink[1]), it);
+        cg_op(b, OP_(MIX), c.z, paper.z, cg_c(b, ink[2]), it);
+        /* fighters: flat spot-colour silhouettes, a second pass of the same ink in shadow */
+        if (s->nfigures > 0) {
+            int fig = cg2(b, OP_(GE), mid, cg_c(b, (float)cx->fig_mat0));
+            int f1 = cg2(b, OP_(LT), mid, cg_c(b, (float)(cx->fig_mat0 + 4 * s->nfigures)));
+            cgi2(b, OP_(MUL), fig, f1);
+            cg_op(b, OP_(GE), f1, mid, cg_c(b, (float)(cx->fig_mat0 + 4)), 0);
+            V3 fc = {cg3(b, OP_(SEL), f1, cg_c(b, s->figs[1].cloth[0]), cg_c(b, s->figs[0].cloth[0])),
+                     cg3(b, OP_(SEL), f1, cg_c(b, s->figs[1].cloth[1]), cg_c(b, s->figs[0].cloth[1])),
+                     cg3(b, OP_(SEL), f1, cg_c(b, s->figs[1].cloth[2]), cg_c(b, s->figs[0].cloth[2]))};
+            int sh = cg3(b, OP_(SSTEP), cg_c(b, 0.55f), cg_c(b, 0.25f), lum);
+            int cov = cg3(b, OP_(MAD), sh, cg_c(b, 0.12f), cg_c(b, 0.86f));
+            cg_op(b, OP_(MAD), cov, tooth, cg_c(b, 0.08f), cov);
+            cg_op(b, OP_(SAT), cov, cov, 0, 0);
+            int sh2 = cg2(b, OP_(MUL), sh, cg_c(b, 0.35f));
+            cg_op(b, OP_(MIX), fc.x, fc.x, cg_c(b, ink[0]), sh2);
+            cg_op(b, OP_(MIX), fc.y, fc.y, cg_c(b, ink[1]), sh2);
+            cg_op(b, OP_(MIX), fc.z, fc.z, cg_c(b, ink[2]), sh2);
+            int pr = cg2(b, OP_(MUL), fig, cov);
+            V3 fpx = {cg3(b, OP_(MIX), paper.x, fc.x, cov), cg3(b, OP_(MIX), paper.y, fc.y, cov), cg3(b, OP_(MIX), paper.z, fc.z, cov)};
+            cg_op(b, OP_(MUL), sh2, edge, cg_c(b, 0.85f), 0);
+            cg_op(b, OP_(MIX), fpx.x, fpx.x, cg_c(b, ink[0]), sh2);
+            cg_op(b, OP_(MIX), fpx.y, fpx.y, cg_c(b, ink[1]), sh2);
+            cg_op(b, OP_(MIX), fpx.z, fpx.z, cg_c(b, ink[2]), sh2);
+            cg_op(b, OP_(SEL), c.x, fig, fpx.x, c.x);
+            cg_op(b, OP_(SEL), c.y, fig, fpx.y, c.y);
+            cg_op(b, OP_(SEL), c.z, fig, fpx.z, c.z);
+            v3free(b, fc); v3free(b, fpx);
+            cg_f(b, fig); cg_f(b, f1); cg_f(b, sh); cg_f(b, cov); cg_f(b, sh2); cg_f(b, pr);
+        }
+        v3free(b, paper);
+        cg_f(b, tone); cg_f(b, it); cg_f(b, dry); cg_f(b, tooth); cg_f(b, pk); cg_f(b, px); cg_f(b, py);
         break;
     }
     case B1U_STYLE_BLUEPRINT: {
@@ -1667,6 +1752,42 @@ static void gen_post(cctx *cx) {
             cg_op(b, OP_(SEL), cgc, ispar, cg_c(b, 0.62f), cgc);
             cg_op(b, OP_(SEL), cbc, ispar, cg_c(b, 0.2f), cbc);
             cg_op(b, OP_(SAT), amt, amt, 0, 0);
+            /* manga focus lines: ink wedges from the frame edge toward the contact, each
+             * with its own width and reach, leaving the centre clear */
+            if (s->style == B1U_STYLE_INK || s->style == B1U_STYLE_CEL || s->style == B1U_STYLE_FLAT) {
+                int la = cg2(b, OP_(ATAN2), dy, dx);
+                cg_op(b, OP_(MAD), la, la, cg_c(b, 90.0f / 6.2831853f), cg_c(b, (float)k * 7.31f + 0.5f));
+                int lid = cg1(b, OP_(FLOOR), la);
+                cg_op(b, OP_(FRACT), la, la, 0, 0);
+                cg_op(b, OP_(SUB), la, la, cg_c(b, 0.5f), 0);
+                cg_op(b, OP_(ABS), la, la, 0, 0);
+                int lh = cg2(b, OP_(HASH2), lid, cg_c(b, (float)k * 3.0f + 5.0f));
+                int r0 = cg2(b, OP_(HASH2), lid, cg_c(b, (float)k * 3.0f + 9.0f));
+                cg_op(b, OP_(MAD), r0, r0, cg_c(b, 0.4f), cg_c(b, 0.34f));
+                cg_op(b, OP_(MAD), r0, age, cg_c(b, -0.12f), r0);
+                int wdt = cg3(b, OP_(MAD), lh, cg_c(b, 0.2f), cg_c(b, 0.03f));
+                int grow = cg2(b, OP_(ADD), r0, cg_c(b, 0.7f));
+                cg_op(b, OP_(SSTEP), grow, r0, grow, d);
+                cgi2(b, OP_(MUL), wdt, grow);
+                cg_op(b, OP_(MAX), wdt, wdt, cg_c(b, 0.002f), 0); /* a zero-width sstep is a full step */
+                cg_op(b, OP_(MUL), grow, wdt, cg_c(b, 0.6f), 0);
+                int lin = cg3(b, OP_(SSTEP), wdt, grow, la);
+                cg_op(b, OP_(ADD), grow, r0, cg_c(b, 0.05f), 0);
+                cg_op(b, OP_(SSTEP), grow, r0, grow, d);
+                cgi2(b, OP_(MUL), lin, grow);
+                cg_op(b, OP_(GT), grow, lh, cg_c(b, 0.45f), 0);
+                cgi2(b, OP_(MUL), lin, grow);
+                cgi2(b, OP_(MUL), lin, fade);
+                cgi2(b, OP_(MUL), lin, fade);
+                cg_op(b, OP_(NE), grow, cg_u(ub + 3), cg_c(b, 2.0f), 0); /* not for blocks */
+                cgi2(b, OP_(MUL), lin, grow);
+                cgi2(b, OP_(MUL), lin, cg_c(b, s->style == B1U_STYLE_INK ? 0.95f : 0.8f));
+                float lc = s->style == B1U_STYLE_INK ? ink[0] : 0.04f;
+                cg_op(b, OP_(MIX), c.x, c.x, cg_c(b, lc), lin);
+                cg_op(b, OP_(MIX), c.y, c.y, cg_c(b, s->style == B1U_STYLE_INK ? ink[1] : 0.04f), lin);
+                cg_op(b, OP_(MIX), c.z, c.z, cg_c(b, s->style == B1U_STYLE_INK ? ink[2] : 0.06f), lin);
+                cg_f(b, la); cg_f(b, lid); cg_f(b, lh); cg_f(b, r0); cg_f(b, wdt); cg_f(b, grow); cg_f(b, lin);
+            }
             cg_op(b, OP_(MIX), c.x, c.x, cr, amt);
             cg_op(b, OP_(MIX), c.y, c.y, cgc, amt);
             cg_op(b, OP_(MIX), c.z, c.z, cbc, amt);

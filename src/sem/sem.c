@@ -1323,6 +1323,25 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
             L->height = b1u_rng_range(&r, 1.68f, 1.85f);
         }
         if (P.leftover_color == 99 && P.ng == 0) cp3(s->figs[0].cloth, P.leftover);
+        /* colours named in a fight prompt dress the fighters, in order ("red and blue
+         * fighters"); an ink duel without colours is printed in vermilion and indigo */
+        int ncol = P.ncolors < 2 ? P.ncolors : 2;
+        if (ncol == 0 && s->style == B1U_STYLE_INK) {
+            set3(s->figs[0].cloth, 0.80f, 0.16f, 0.12f);
+            set3(s->figs[1].cloth, 0.14f, 0.24f, 0.62f);
+            ncol = 2;
+        } else {
+            for (int f = 0; f < ncol; f++) cp3(s->figs[f].cloth, s->motion.accent[f]);
+        }
+        for (int f = 0; f < ncol; f++)
+            for (int k = 0; k < 3; k++) s->figs[f].cloth2[k] = s->figs[f].cloth[k] * 0.45f;
+        /* a brush duel happens on a near-flat ground: wash hills read as noise */
+        if (s->style == B1U_STYLE_INK) {
+            if (s->terrain_height > 0.3f) s->terrain_height = 0.3f;
+            /* the far ground dissolves into the paper well before the march horizon */
+            if (s->fog_density < 0.05f) s->fog_density = 0.05f;
+            cp3(s->fog_color, s->sky_horizon);
+        }
         if (P.dojo && P.ng == 0) {
             /* dojo: wooden floor + pillars */
             float wood[3] = {0.62f, 0.45f, 0.28f};
@@ -1360,7 +1379,8 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         default: set3(base, 0.38f, 0.56f, 0.24f); break;
         }
         if (P.snow) set3(base, 0.92f, 0.94f, 0.98f);
-        if (P.leftover_color == 99 && P.ng == 0) cp3(base, P.leftover);
+        /* a colour with no noun tints the world, unless figures already wear it */
+        if (P.leftover_color == 99 && P.ng == 0 && !s->nfigures) cp3(base, P.leftover);
         s->terrain_mat = add_mat(s, base, 0.9f, 0, 0, 0);
     }
     /* empty prompt / nothing bound: choose a composition from the seed */

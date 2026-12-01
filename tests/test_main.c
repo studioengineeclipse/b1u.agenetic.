@@ -379,6 +379,14 @@ static void test_scene(void) {
     CHECK(a->mode == B1U_MODE_MOTION, "motion mode binding");
     b1u_scene_from_prompt(a, "two ninjas fighting on a rooftop", 1);
     CHECK(a->nfigures == 2 && a->style == B1U_STYLE_CEL, "fight binding (figures %d, style %d)", a->nfigures, a->style);
+    b1u_scene_from_prompt(a, "red and blue fighters duel", 1);
+    CHECK(a->nfigures == 2 && a->figs[0].cloth[0] > 0.6f && a->figs[0].cloth[2] < 0.3f && a->figs[1].cloth[2] > 0.6f &&
+              a->figs[1].cloth[0] < 0.3f,
+          "named colours dress the fighters in order");
+    CHECK(a->mats[a->terrain_mat].albedo[0] < 0.8f && fabsf(a->mats[a->terrain_mat].albedo[0] - a->mats[a->terrain_mat].albedo[2]) < 0.2f,
+          "fight colours do not tint the ground");
+    b1u_scene_from_prompt(a, "two fighters duel ink", 1);
+    CHECK(a->style == B1U_STYLE_INK && a->figs[0].cloth[0] > 0.7f && a->figs[1].cloth[2] > 0.5f, "ink duel: vermilion vs indigo");
     b1u_scene_from_prompt(a, "a xylophagous quokka", 1);
     CHECK(strstr(a->unbound, "quokka") != NULL, "unknown word recorded as unbound: '%s'", a->unbound);
     CHECK(b1u_scene_read(c, "b1u-scene 1\nsky banana\n", err, sizeof err) != 0, "bad enum accepted");

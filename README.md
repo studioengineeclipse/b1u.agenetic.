@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 372 unit/property checks + 48 end-to-end checks
+make test            # 375 unit/property checks + 48 end-to-end checks
 ```
 
 ## Use it
@@ -61,7 +61,9 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 - **Camera and motion:** orbit, dolly, pan, crane, flyover, handheld, close-up, aerial, low-angle; spinning, floating, bouncing, pulsing, swaying.
 - **Counts, sizes, moods, and arrangements:** "three", "giant", "dramatic", "in a circle", and so on.
 - **People:** "a woman walking in the rain", "a runner on a road", "a dancer at sunset". A single figure walks or runs with a real gait cycle, dances locked to the music's beat, or idles, and the camera tracks it.
-- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, and shock ring) and foley synced to every contact.
+- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, shock ring, and manga focus lines) and foley synced to every contact.
+  - Named colours dress the fighters in order ("red and blue fighters").
+  - "ink" makes a brush duel: spot-colour silhouettes on fibrous paper, with pressure-varied outlines, dry-brush wash, and ink focus lines.
 - **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
 
 - **Painted scenery (PAINT mode):** "a forest path with stone ruins", "anime forest glade at sunset", or "an anime school hallway at sunset" switches to the dense 2.5D painter described below.
