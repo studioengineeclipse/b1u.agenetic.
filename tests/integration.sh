@@ -55,6 +55,8 @@ if ! "$B" tensor diff "$OUT/s0.b1w" "$OUT/s1.b1w" >/dev/null; then ok "parameter
 if "$B" tensor info "$OUT/s1.b1w" | grep -q "seal verified"; then ok "tensor info verifies the seal"; else bad "tensor info"; fi
 run "tensor convert f16" "$B" tensor convert "$OUT/s1.b1w" "$OUT/s1h.b1w" f16
 run "tensor png" "$B" tensor png "$OUT/s1.b1w" plane.07 "$OUT/depth.png"
+if "$B" trace "a forest path with stone ruins" -w 160 -h 90 --pixel 80,60 -o "$OUT/trace.b1w" | grep -q "first non-finite result: none"; then ok "atom trace (no NaN/inf on the path)"; else bad "atom trace"; fi
+if "$B" tensor info "$OUT/trace.b1w" | grep -q "trace.result"; then ok "trace exported as tensors"; else bad "trace tensors"; fi
 printf 'x' | dd of="$OUT/s1.b1w" bs=1 seek=4000 conv=notrunc 2>/dev/null
 if ! "$B" tensor info "$OUT/s1.b1w" >/dev/null 2>&1; then ok "tampered pack rejected"; else bad "tampered pack accepted"; fi
 

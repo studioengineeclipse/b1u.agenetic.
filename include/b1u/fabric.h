@@ -197,6 +197,22 @@ int b1u_verify(const b1u_program *p, int fabric_planes, char *err, size_t errn);
 
 typedef struct b1u_pool b1u_pool;
 
+/* Atom-level execution trace: every instruction one atom executes, the operand values as
+ * that atom saw them, and the value it produced. Point f->trace at one before a run. */
+typedef struct {
+    int32_t pc, next;      /* instruction, and the pc executed after it (branch outcome) */
+    uint8_t op, dst, pass, uniform; /* uniform: the result was computed once for the tile */
+    uint16_t a, b, c;      /* raw operand fields */
+    float va, vb, vc;      /* operand values for slot operands (0 otherwise) */
+    float vd;              /* register or plane cell written, after the instruction */
+} b1u_trace_rec;
+typedef struct {
+    int x, y;              /* the traced atom */
+    int cap, n;            /* capacity and records written */
+    long dropped;          /* records past capacity */
+    b1u_trace_rec *rec;
+} b1u_trace;
+
 typedef struct {
     int w, h, nplanes;
     int tiles_x, tiles_y;
@@ -212,6 +228,7 @@ typedef struct {
     uint64_t stat_tiles_skipped_branch;
     uint64_t stat_scalar_ops;   /* ops executed once thanks to uniformity tracking */
     double stat_ms;
+    b1u_trace *trace;   /* optional: record one atom's execution (debugging) */
 } b1u_fabric;
 
 b1u_fabric *b1u_fabric_new(int w, int h, int nplanes, int nthreads);

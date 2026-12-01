@@ -92,3 +92,38 @@ b1u render "an anime school hallway at sunset" --params hall.b1w --param corr.su
 Snapshots store parameters as `param.<name>`, so passing a snapshot to `--params`
 re-applies the exact look it was rendered with. Names a template does not use produce a
 warning rather than being silently ignored.
+
+## Atom-level trace
+
+`b1u trace` records every instruction a single atom (pixel) executes:
+
+```sh
+b1u trace "an anime school hallway at sunset" -w 320 -h 180 -t 2 --pixel 250,90 [--limit N] [-o trace.b1w]
+```
+
+Each line shows:
+
+- the pass and the pc;
+- the instruction, with uniforms by name and constants by value;
+- the operand values exactly as this atom read them;
+- the result, with its 32-bit pattern;
+- `*` when the tile computed the value once for all its atoms (scalarised);
+- each branch's outcome (`-> pc N` or `falls through`).
+
+The summary gives:
+
+- instructions executed per pass;
+- the fraction that was scalarised;
+- branches taken and the instructions they skipped;
+- the opcode profile;
+- the **first non-finite result**, which locates NaN and infinity bugs to one instruction;
+- every plane's final value at that atom.
+
+With `-o`, the trace is saved as tensors (`trace.pc`, `trace.next`, `trace.op`,
+`trace.pass`, `trace.uniform`, `trace.operands` [n,3], `trace.result`) next to the
+program's bytes.
+
+The hook lives in the executor (`b1u_fabric.trace`). When tracing is off it costs one
+predictable branch per instruction. Tests check that a traced render is bit-identical to an
+untraced one, that recorded values match hand-computed ones, and that the last write to a
+plane matches the plane.

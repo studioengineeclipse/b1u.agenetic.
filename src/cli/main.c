@@ -32,6 +32,7 @@ typedef struct {
     const char *param_kv[32];
     int nparam_kv;
     const char *dump_tensors;
+    int px, py, limit;
 } opts;
 
 static void usage(void) {
@@ -54,6 +55,7 @@ static void usage(void) {
             "  bench                                              fabric throughput\n"
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
+            "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
             "  tensor  info|stats f.b1w | diff a.b1w b.b1w | convert in.b1w out.b1w f32|f16|u8\n"
             "          | png f.b1w name out.png                  inspect / convert tensor packs\n"
             "  version\n\n"
@@ -87,6 +89,9 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--program")) o->program = NEXT();
         else if (!strcmp(a, "--params")) o->params_file = NEXT();
         else if (!strcmp(a, "--dump-tensors")) o->dump_tensors = NEXT();
+        else if (!strcmp(a, "--pixel")) {
+            if (sscanf(NEXT(), "%d,%d", &o->px, &o->py) != 2) { fprintf(stderr, "--pixel expects X,Y\n"); return -1; }
+        } else if (!strcmp(a, "--limit")) o->limit = atoi(NEXT());
         else if (!strcmp(a, "--param")) {
             const char *kv = NEXT();
             if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;
@@ -357,6 +362,168 @@ static int cmd_tensor(int argc, char **argv) {
     return rc;
 }
 
+/* ------------------------------------------------------------------ atom trace */
+
+static void fmt_operand(const b1u_program *p, int kind, int v, char *o, size_t n) {
+    o[0] = 0;
+    switch (kind) {
+    case K_DREG: snprintf(o, n, "r%d", v); break;
+    case K_SLOT:
+        if (v < B1U_SLOT_UNIFORM) snprintf(o, n, "r%d", v);
+        else if (v < B1U_SLOT_CONST) {
+            const char *nm = b1u_uniform_name(v - B1U_SLOT_UNIFORM);
+            if (nm) snprintf(o, n, "@%s", nm); else snprintf(o, n, "@u%d", v - B1U_SLOT_UNIFORM);
+        } else if (v - B1U_SLOT_CONST < p->nconst) snprintf(o, n, "#%.6g", (double)p->consts[v - B1U_SLOT_CONST]);
+        else snprintf(o, n, "#?%d", v);
+        break;
+    case K_PLANE: snprintf(o, n, "p%d", v); break;
+    case K_INT: snprintf(o, n, "%d", (int16_t)v); break;
+    case K_LABEL: snprintf(o, n, "@pc%d", v); break;
+    case K_KREG: snprintf(o, n, "k%d", v); break;
+    }
+}
+
+static void fmt_ins(const b1u_program *p, const b1u_trace_rec *r, char *o, size_t n) {
+    const b1u_opinfo *oi = &b1u_ops[r->op];
+    if (r->op == B1U_OP_ATTR) {
+        static const char *an[] = {"x", "y", "u", "v", "index", "sx", "sy", "lane"};
+        snprintf(o, n, "attr r%d, %s", r->dst, r->a < 8 ? an[r->a] : "?");
+        return;
+    }
+    int k = snprintf(o, n, "%s", oi->name);
+    const int kinds[4] = {oi->kd, oi->ka, oi->kb, oi->kc}, vals[4] = {r->dst, r->a, r->b, r->c};
+    int first = 1;
+    for (int i = 0; i < 4 && k < (int)n; i++) {
+        if (kinds[i] == K_NONE) continue;
+        char t[48];
+        fmt_operand(p, kinds[i], vals[i], t, sizeof t);
+        k += snprintf(o + k, n - (size_t)k, "%s%s", first ? " " : ", ", t);
+        first = 0;
+    }
+}
+
+static int cmd_trace(opts *o) {
+    char err[512];
+    b1u_engine *e = make_engine(o, err, sizeof err);
+    if (!e) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+    const b1u_program *p = b1u_engine_program(e);
+    b1u_fabric *f = b1u_engine_fabric(e);
+    int x = o->px >= 0 ? o->px : o->w / 2, y = o->py >= 0 ? o->py : o->h / 2;
+    if (x >= o->w || y >= o->h) { fprintf(stderr, "b1u: pixel %d,%d outside %dx%d\n", x, y, o->w, o->h); b1u_engine_free(e); return 1; }
+    b1u_trace tr = {x, y, 1 << 21, 0, 0, NULL};
+    tr.rec = malloc(sizeof(b1u_trace_rec) * (size_t)tr.cap);
+    f->trace = &tr;
+    const b1u_scene *sc = b1u_engine_scene(e);
+    int frame = (int)(o->t * (sc && sc->fps > 0 ? sc->fps : 30));
+    int rc = b1u_engine_render(e, o->t, frame, NULL, err, sizeof err);
+    f->trace = NULL;
+    if (rc) { fprintf(stderr, "b1u: %s\n", err); free(tr.rec); b1u_engine_free(e); return 1; }
+    int limit = o->limit > 0 ? o->limit : (o->limit == 0 ? 60 : tr.n);
+    printf("atom (%d, %d) of %dx%d at t=%g: %d instructions executed%s\n\n", x, y, o->w, o->h, (double)o->t, tr.n,
+           tr.dropped ? " (trace capacity reached)" : "");
+    printf("%6s %4s %6s  %-40s %13s %13s %13s   %-15s %s\n", "step", "pass", "pc", "instruction", "a", "b", "c", "result", "bits");
+    long first_bad = -1, taken = 0, skipped_pcs = 0, scal = 0;
+    long per_pass[16] = {0}, per_op[B1U_OP_COUNT] = {0};
+    for (int i = 0; i < tr.n; i++) {
+        const b1u_trace_rec *r = &tr.rec[i];
+        const b1u_opinfo *oi = &b1u_ops[r->op];
+        per_pass[r->pass < 16 ? r->pass : 15]++;
+        per_op[r->op]++;
+        if (r->uniform) scal++;
+        int is_branch = oi->ka == K_LABEL || oi->kb == K_LABEL || r->op == B1U_OP_RET;
+        if (is_branch && r->next != r->pc + 1) {
+            taken++;
+            if (r->next > r->pc) skipped_pcs += r->next - r->pc - 1;
+        }
+        int writes = oi->kd == K_DREG || oi->kd == K_PLANE;
+        if (first_bad < 0 && writes && !isfinite(r->vd)) first_bad = i;
+        if (i >= limit && !(first_bad == i)) continue;
+        char ins[96], va[24] = "", vb[24] = "", vc[24] = "", res[40] = "", bits[16] = "";
+        fmt_ins(p, r, ins, sizeof ins);
+        if (oi->ka == K_SLOT) snprintf(va, sizeof va, "%.7g", (double)r->va);
+        if (oi->kb == K_SLOT) snprintf(vb, sizeof vb, "%.7g", (double)r->vb);
+        if (oi->kc == K_SLOT) snprintf(vc, sizeof vc, "%.7g", (double)r->vc);
+        if (writes) {
+            snprintf(res, sizeof res, "%.9g%s", (double)r->vd, r->uniform ? " *" : "");
+            snprintf(bits, sizeof bits, "%08x", b1u_f32_bits(r->vd));
+        } else if (is_branch) {
+            snprintf(res, sizeof res, r->next != r->pc + 1 ? "-> pc %d" : "falls through", r->next);
+        }
+        printf("%6d %4d %6d  %-40.40s %13s %13s %13s   %-15s %s%s\n", i, r->pass, r->pc, ins, va, vb, vc, res, bits,
+               first_bad == i ? "   <- first non-finite value" : "");
+        if (i == limit - 1 && tr.n > limit) printf("   ... %d more (use --limit N, or --limit -1 for all)\n", tr.n - limit);
+    }
+    printf("\nsummary\n  executed per pass:");
+    for (int k = 0; k < 16; k++) if (per_pass[k]) printf(" [%d] %ld", k, per_pass[k]);
+    printf("\n  results computed once per tile (scalarised): %ld of %d (%.1f%%)\n", scal, tr.n, tr.n ? 100.0 * scal / tr.n : 0.0);
+    printf("  branches taken: %ld, instructions skipped by them: %ld\n", taken, skipped_pcs);
+    printf("  program: %d instructions; this atom executed %d (%.1f%% of the program length)\n", p->ncode, tr.n,
+           p->ncode ? 100.0 * tr.n / p->ncode : 0.0);
+    printf("  top opcodes:");
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int q = 0; q < B1U_OP_COUNT; q++) if (per_op[q] && (best < 0 || per_op[q] > per_op[best])) best = q;
+        if (best < 0) break;
+        printf(" %s %ld", b1u_ops[best].name, per_op[best]);
+        per_op[best] = 0;
+    }
+    printf("\n  first non-finite result: %s", first_bad < 0 ? "none" : "");
+    if (first_bad >= 0) printf("step %ld (pc %d)", first_bad, tr.rec[first_bad].pc);
+    printf("\n  planes at this atom:");
+    float *pl = malloc(sizeof(float) * (size_t)o->w * o->h);
+    for (int k = 0; k < f->nplanes; k++) {
+        b1u_fabric_read_plane(f, k, pl);
+        printf("%s p%d=%.6g", k % 8 == 0 && k ? "\n                       " : "", k, (double)pl[y * o->w + x]);
+    }
+    printf("\n");
+    free(pl);
+    if (o->out) {
+        b1u_tpack pk;
+        b1u_tpack_init(&pk);
+        uint32_t n1[1] = {(uint32_t)tr.n}, n3[2] = {(uint32_t)tr.n, 3};
+        b1u_tensor *tpc = b1u_tpack_add(&pk, "trace.pc", B1U_DT_I32, 1, n1);
+        b1u_tensor *tnx = b1u_tpack_add(&pk, "trace.next", B1U_DT_I32, 1, n1);
+        b1u_tensor *top = b1u_tpack_add(&pk, "trace.op", B1U_DT_I32, 1, n1);
+        b1u_tensor *tps = b1u_tpack_add(&pk, "trace.pass", B1U_DT_I32, 1, n1);
+        b1u_tensor *tun = b1u_tpack_add(&pk, "trace.uniform", B1U_DT_U8, 1, n1);
+        b1u_tensor *tvo = b1u_tpack_add(&pk, "trace.operands", B1U_DT_F32, 2, n3);
+        b1u_tensor *tvr = b1u_tpack_add(&pk, "trace.result", B1U_DT_F32, 1, n1);
+        for (int i = 0; i < tr.n; i++) {
+            const b1u_trace_rec *r = &tr.rec[i];
+            ((int32_t *)tpc->data)[i] = r->pc;
+            ((int32_t *)tnx->data)[i] = r->next;
+            ((int32_t *)top->data)[i] = r->op;
+            ((int32_t *)tps->data)[i] = r->pass;
+            ((uint8_t *)tun->data)[i] = r->uniform;
+            float *v = (float *)tvo->data + 3 * (size_t)i;
+            v[0] = r->va;
+            v[1] = r->vb;
+            v[2] = r->vc;
+            ((float *)tvr->data)[i] = r->vd;
+        }
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_program_save(p, &pb);
+        uint32_t np[1] = {(uint32_t)pb.len};
+        memcpy(b1u_tpack_add(&pk, "program.b1x", B1U_DT_U8, 1, np)->data, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        char tmp[64];
+        b1u_tpack_meta(&pk, "generator", "b1u " B1U_VERSION_STRING);
+        b1u_tpack_meta(&pk, "kind", "atom-trace");
+        if (sc) b1u_tpack_meta(&pk, "prompt", sc->prompt);
+        snprintf(tmp, sizeof tmp, "%d,%d", x, y);
+        b1u_tpack_meta(&pk, "atom", tmp);
+        snprintf(tmp, sizeof tmp, "%.9g", (double)o->t);
+        b1u_tpack_meta(&pk, "t", tmp);
+        if (b1u_tpack_save(&pk, o->out)) { fprintf(stderr, "b1u: cannot write %s\n", o->out); rc = 1; }
+        else fprintf(stderr, "  wrote %s: %d trace records as tensors\n", o->out, tr.n);
+        b1u_tpack_free(&pk);
+    }
+    free(tr.rec);
+    b1u_engine_free(e);
+    return rc;
+}
+
 static int cmd_inspect(const char *path) {
     size_t n;
     uint8_t *d = b1u_read_file(path, &n);
@@ -478,6 +645,7 @@ int main(int argc, char **argv) {
     o.host = "127.0.0.1";
     o.quality = -1;
     o.max_seconds = 120;
+    o.px = o.py = -1;
     if (!strcmp(cmd, "version") || !strcmp(cmd, "--version")) {
         printf("b1u %s\n", b1u_version());
         return 0;
@@ -671,6 +839,7 @@ int main(int argc, char **argv) {
         return cmd_inspect(o.prompt);
     }
     if (!strcmp(cmd, "bench")) return cmd_bench(&o);
+    if (!strcmp(cmd, "trace")) return cmd_trace(&o);
     if (!strcmp(cmd, "params")) {
         b1u_scene *s = malloc(sizeof *s);
         int rc = 0;

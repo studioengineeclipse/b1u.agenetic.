@@ -812,6 +812,57 @@ static void test_params_snapshot(void) {
     free(s2);
 }
 
+static void test_trace(void) {
+    section("atom trace: exact per-instruction record, no effect on output");
+    /* hand-written program: known values at a known atom */
+    const char *src = ".planes 4\nattr r0, 0\nattr r1, 1\nmul r2, r0, #0.5\nadd r3, r2, r1\njnone r3, skip\nsqrt r4, r3\n"
+                      "skip:\nstp 0, r4\nhalt\n";
+    b1u_program p;
+    char err[256];
+    CHECK(b1u_assemble(src, &p, err, sizeof err) == 0, "assemble: %s", err);
+    b1u_fabric *f = b1u_fabric_new(40, 20, 4, 3);
+    b1u_trace tr = {37, 18, 64, 0, 0, malloc(sizeof(b1u_trace_rec) * 64)};
+    f->trace = &tr;
+    CHECK(b1u_fabric_run(f, &p, err, sizeof err) == 0, "run: %s", err);
+    f->trace = NULL;
+    CHECK(tr.n == 7, "traced %d records (expected 7)", tr.n);
+    float x = 37.5f, y = 18.5f, a = x * 0.5f, s3 = a + y;
+    CHECK(tr.rec[0].vd == x && tr.rec[1].vd == y, "attr values");
+    CHECK(tr.rec[2].va == x && tr.rec[2].vb == 0.5f && tr.rec[2].vd == a, "mul operands and result");
+    CHECK(tr.rec[3].vd == s3 && tr.rec[4].op == B1U_OP_JNONE && tr.rec[4].next == 5, "add result + branch not taken");
+    CHECK(tr.rec[5].vd == sqrtf(s3), "sqrt result");
+    float pl[800];
+    b1u_fabric_read_plane(f, 0, pl);
+    CHECK(tr.rec[6].op == B1U_OP_STP && tr.rec[6].vd == pl[18 * 40 + 37], "stp records the plane cell");
+    b1u_program_free(&p);
+    b1u_fabric_free(f);
+    free(tr.rec);
+    /* on a real PAINT program: tracing leaves every pixel identical, and the last write to
+     * the colour plane matches the plane */
+    const int W = 64, H = 40;
+    uint8_t *a1 = malloc(W * H * 3), *a2 = malloc(W * H * 3);
+    b1u_engine *e = b1u_engine_new(W, H, 3);
+    CHECK(b1u_engine_set_prompt(e, "an anime school hallway at sunset", 2, err, sizeof err) == 0, "prompt: %s", err);
+    b1u_engine_render(e, 1.0f, 24, a1, err, sizeof err);
+    b1u_trace t2 = {41, 17, 1 << 16, 0, 0, malloc(sizeof(b1u_trace_rec) << 16)};
+    b1u_engine_fabric(e)->trace = &t2;
+    b1u_engine_render(e, 1.0f, 24, a2, err, sizeof err);
+    b1u_engine_fabric(e)->trace = NULL;
+    CHECK(!memcmp(a1, a2, W * H * 3), "tracing changed the frame");
+    CHECK(t2.n > 500 && !t2.dropped, "paint trace length %d", t2.n);
+    float *p4 = malloc(sizeof(float) * W * H);
+    b1u_fabric_read_plane(b1u_engine_fabric(e), 4, p4);
+    int last = -1;
+    for (int i = 0; i < t2.n; i++)
+        if (t2.rec[i].op == B1U_OP_STP && t2.rec[i].dst == 4) last = i;
+    CHECK(last >= 0 && t2.rec[last].vd == p4[17 * W + 41], "last plane-4 write equals plane 4");
+    free(p4);
+    free(t2.rec);
+    free(a1);
+    free(a2);
+    b1u_engine_free(e);
+}
+
 static void test_game(void) {
     section("game: deterministic replay");
     char err[256];
@@ -857,6 +908,7 @@ int main(void) {
     test_paint();
     test_tensors();
     test_params_snapshot();
+    test_trace();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

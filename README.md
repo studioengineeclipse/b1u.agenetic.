@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 360 unit/property checks + 46 end-to-end checks
+make test            # 372 unit/property checks + 48 end-to-end checks
 ```
 
 ## Use it
@@ -126,7 +126,12 @@ write their own cells (`stp`). This is the architecture of a pixel-processor arr
 - **Verifier:** checks operand ranges, labels, control flow crossing barriers, and plane read/write races.
 - **Determinism:** registers read as zero at the start of every pass on every tile, and the RNG, noise, and hashes are seeded. Output is bit-identical across 1–N worker threads, and the tests check this.
 - **Uniformity tracking:** ops on values that are equal across a tile execute once instead of 256 times. This exact optimization is verified bit-identical against full-lane execution.
-- **Tooling:** `B1U_PROFILE=1` gives a per-instruction profile, `B1U_POISON=1` NaN-poisons registers to catch read-before-write, and `--dump-planes` writes the memory stack as images.
+- **Tooling:**
+  - `B1U_PROFILE=1` gives a per-instruction profile.
+  - `B1U_POISON=1` NaN-poisons registers to catch read-before-write.
+  - `--dump-planes` writes the memory stack as images.
+  - `--dump-tensors` captures the memory stack as exact f32 tensors.
+  - `b1u trace --pixel X,Y` lists every instruction one atom executed, with operand values, results, bit patterns, branch outcomes, and the first non-finite value.
 
 Write programs by hand:
 

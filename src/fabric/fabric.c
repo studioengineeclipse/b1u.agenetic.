@@ -485,6 +485,7 @@ typedef struct {
     const b1u_program *p;
     const float *sc; /* scalars: uniforms then constants */
     int seg_start;
+    int pass;
     atomic_int failed;
     pthread_mutex_t err_mu;
     char err[256];
@@ -638,6 +639,14 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
     uint64_t budget = 0;
     const uint32_t hseed = (uint32_t)(f->seed ^ (f->seed >> 32));
     const uint8_t *perm = f->perm;
+    /* the traced atom's lane, if it lives in this tile */
+    b1u_trace *tr = f->trace;
+    int tl = -1;
+    if (tr && tr->x >= 0 && tr->y >= 0 && tr->x < W && tr->y < H &&
+        tile == (tr->y / B1U_TILE_H) * f->tiles_x + tr->x / B1U_TILE_W)
+        tl = (tr->y % B1U_TILE_H) * B1U_TILE_W + tr->x % B1U_TILE_W;
+    b1u_trace_rec trec;
+#define TLV(s) ((s) >= B1U_SLOT_UNIFORM ? SV(s) : (c->uni[s] ? R[s][0] : R[s][tl]))
     for (;;) {
         if (pc >= p->ncode) return 0;
         if (++budget > TILE_BUDGET) return set_err(rs, "instruction budget exceeded (runaway loop?)", pc);
@@ -645,6 +654,20 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
         c->tile_instr++;
         if (c->prof) c->prof[pc]++;
         int next = pc + 1;
+        if (tl >= 0) {
+            const b1u_opinfo *oi = &b1u_ops[in->op < B1U_OP_COUNT ? in->op : 0];
+            memset(&trec, 0, sizeof trec);
+            trec.pc = pc;
+            trec.op = in->op;
+            trec.dst = in->dst;
+            trec.a = in->a;
+            trec.b = in->b;
+            trec.c = in->c;
+            trec.pass = (uint8_t)rs->pass;
+            if (oi->ka == K_SLOT) trec.va = TLV(in->a);
+            if (oi->kb == K_SLOT) trec.vb = TLV(in->b);
+            if (oi->kc == K_SLOT) trec.vc = TLV(in->c);
+        }
         switch (in->op) {
         case B1U_OP_NOP: break;
         case B1U_OP_HALT:
@@ -846,8 +869,21 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
             break;
         default: return set_err(rs, "invalid opcode", pc);
         }
+        if (tl >= 0) {
+            const b1u_opinfo *oi = &b1u_ops[in->op];
+            if (oi->kd == K_DREG) {
+                trec.vd = TLV(in->dst);
+                trec.uniform = c->uni[in->dst];
+            } else if (oi->kd == K_PLANE) {
+                trec.vd = f->planes[in->dst][c->pidx[tl]];
+            }
+            trec.next = next;
+            if (tr->n < tr->cap) tr->rec[tr->n++] = trec;
+            else tr->dropped++;
+        }
         pc = next;
     }
+#undef TLV
 }
 
 /* ------------------------------------------------------------------ thread pool */
@@ -1027,6 +1063,7 @@ int b1u_fabric_run(b1u_fabric *f, const b1u_program *p, char *err, size_t errn) 
             if (pc > seg_start) {
                 rs.seg_start = seg_start;
                 pool_run(pl, &rs, ntiles);
+                rs.pass++;
                 if (atomic_load(&rs.failed)) break;
             }
             seg_start = pc + 1;
