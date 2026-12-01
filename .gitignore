@@ -7,3 +7,5 @@ bin/
 *.y4m
 /b1u.png
 /b1u.wav
+*.mp4
+/showcase/

@@ -1307,10 +1307,11 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
     c_mix(b, o, 0.46f, 0.42f, 0.80f, st);
     int gz = cg2(b, OP_(SUB), dz, C(SUNDZ)), gy = cg2(b, OP_(SUB), dy, C(SUNDY));
     int gd = cg2(b, OP_(LEN2), gz, gy);
-    int halo = cg2(b, OP_(MUL), gd, C(-1.5f));
+    int halo = cg2(b, OP_(MUL), gd, C(-1.8f));
     cg_op(b, OP_(EXP), halo, halo, 0, 0);
+    cgi2(b, OP_(MUL), halo, C(0.7f));
     int disc = cg3(b, OP_(SSTEP), C(0.07f), C(0.05f), gd);
-    cg_op(b, OP_(MAD), halo, disc, C(2.5f), halo);
+    cg_op(b, OP_(MAD), halo, disc, C(1.6f), halo);
     c_addk(b, o, 1.0f, 0.66f, 0.40f, halo);
     FREE(gz, gy, gd, disc, halo);
     /* stratus streaks, pink-lit undersides */
@@ -1448,8 +1449,11 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         cg_op(b, OP_(MAD), w, w, C(0.85f), C(0.15f));
         cgi2(b, OP_(MUL), rim, w);
         int tone = cg3(b, OP_(MAD), v + 2, C(0.3f), C(0.7f));
-        cg_op(b, OP_(SSTEP), w, C(0.0f), C(0.12f), v + 1);
-        cg_op(b, OP_(MAD), w, w, C(0.35f), C(0.65f));
+        cg_op(b, OP_(SSTEP), w, C(0.0f), C(0.035f), v + 1); /* hairline between clumps */
+        cg_op(b, OP_(MAD), w, w, C(0.3f), C(0.7f));
+        cgi2(b, OP_(MUL), tone, w);
+        cg_op(b, OP_(SSTEP), w, C(0.55f), C(0.05f), v); /* rounded: clump centres a touch lighter */
+        cg_op(b, OP_(MAD), w, w, C(0.3f), C(0.8f));
         cgi2(b, OP_(MUL), tone, w);
         free_voro(b, v);
         FREE(w, el);
@@ -2153,7 +2157,7 @@ static void gen_post(pctx *P, int letterbox) {
             }
             FREE(l, w);
         }
-        int k = C(0.06f);
+        int k = C(P->s->paint_tmpl == B1U_PT_CORRIDOR ? 0.04f : 0.06f);
         cg_op(b, OP_(MAD), c.x, acc.x, k, c.x);
         cg_op(b, OP_(MAD), c.y, acc.y, k, c.y);
         cg_op(b, OP_(MAD), c.z, acc.z, k, c.z);
