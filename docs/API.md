@@ -1,0 +1,66 @@
+# B1U APIs
+
+## C (link `build/libb1u.a`, include `b1u/b1u.h`)
+
+```c
+b1u_engine *b1u_engine_new(int w, int h, int threads);          // threads 0 = all cores
+int  b1u_engine_set_prompt(b1u_engine*, const char *prompt, uint64_t seed, char *err, size_t n);
+int  b1u_engine_set_scene(b1u_engine*, const b1u_scene*, char *err, size_t n);
+int  b1u_engine_set_program(b1u_engine*, const b1u_program*, char *err, size_t n);
+int  b1u_engine_render(b1u_engine*, float t, int frame, uint8_t *rgb, char *err, size_t n);
+void b1u_engine_set_input(b1u_engine*, int channel, float value);   // @in0..@in3
+int  b1u_engine_resize(b1u_engine*, int w, int h);
+int  b1u_export_video(b1u_engine*, const char *path, int fmt, float dur, float fps, int audio, ...);
+int  b1u_export_png(b1u_engine*, const char *path, float t, ...);
+int  b1u_export_audio(b1u_engine*, const char *path, float dur, ...);
+```
+
+Lower layers are public too:
+
+| header | what it exposes |
+|---|---|
+| `fabric.h` | machine, assembler, verifier, builder |
+| `scene.h` | IR, `.b1s` read/write, 3D compiler, per-frame animation |
+| `motion.h`, `audio.h`, `quantum.h`, `choreo.h` | the corresponding subsystems |
+| `codec.h` | every encoder and decoder |
+| `game.h` | ORB DRIFT |
+
+### Scenes from code
+
+`b1u_scene` is a plain struct. Fill in materials (`mats`) and objects (`objs`), then pass
+it to `b1u_engine_set_scene`. Each object takes a `shape`, `pos`, `size`, `rot`, `pivot`,
+and `mat`. Optional object features:
+
+- **Animation:** `anim` (spin, bob, pulse, bounce, sway) with `anim_speed`, `anim_amp`, and `phase`.
+- **Limited repetition:** `rep_n` and `rep_s`, with per-instance variation through `vary`.
+- **Sparse presence:** `sparse` and `density`. Use `b1u_hash2f` with the same seed on the host to know which cells exist.
+- **Host-driven position:** `dyn` makes the object's offset come from `@p[dyn..dyn+2]`.
+
+## HTTP (`b1u serve --port 8080 [--host 127.0.0.1]`)
+
+| endpoint | returns |
+|---|---|
+| `GET /` | web studio |
+| `GET /stream?prompt=&seed=&w=&h=&fps=` | live MJPEG with dynamic resolution; each part carries `X-B1U-Time` and `X-B1U-Fabric` |
+| `GET /frame.png`, `/frame.jpg?prompt=&t=` | one frame |
+| `GET /video.avi?prompt=&dur=&fps=` | MJPEG + PCM AVI |
+| `GET /video.gif?prompt=&dur=` | animated GIF |
+| `GET /audio.wav?prompt=&dur=` | music + foley |
+| `GET /scene?prompt=` | scene IR (`.b1s`) |
+| `GET /asm?prompt=` | atom assembly |
+| `POST /quantum` (body = `.b1q`), `?json=1` | quantum report |
+| `GET /game/new?seed=&w=&h=` → `{"sid":…}` | new game session |
+| `GET /game/stream?sid=`, `GET /game/input?sid=&key=left\|right\|jump\|restart&down=1\|0` | play |
+| `GET /api/info` | engine and fabric description |
+
+The server binds to 127.0.0.1 by default and caps resolution (1920×1080), duration
+(`--max-seconds`, default 120), and request size.
+
+## Scene text (`.b1s`)
+
+`b1u scene "<prompt>"` prints the full IR:
+
+- one `key value` line per scene field (enums by name);
+- `mat …`, `obj …`, and `fig …` lines of `key=value` pairs.
+
+Edit it and render with `--scene file.b1s`. Write → read → write is byte-identical.

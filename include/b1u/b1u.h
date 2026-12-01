@@ -50,6 +50,9 @@ int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, f
 int b1u_export_png(b1u_engine *e, const char *path, float t, char *err, size_t errn);
 int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err, size_t errn);
 
+/* bilinear RGB8 resample (used for dynamic-resolution live streaming) */
+void b1u_resize_rgb(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh);
+
 const char *b1u_version(void);
 
 #endif

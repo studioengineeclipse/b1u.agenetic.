@@ -1,0 +1,46 @@
+# B1U architecture
+
+## Layers
+
+1. **Core** (`src/core`) provides xoshiro256** seeded by splitmix64, SHA-256, CRC32, Adler-32, and buffers. These are the only sources of variation in the engine.
+2. **Atom Fabric** (`src/fabric`) is the machine: the ISA, the tile-parallel broadcast executor with uniformity tracking, seeded noise, the verifier, the `.b1a`/`.b1x` toolchain, and `b1u_pb`, the program builder every compiler uses. The builder handles register allocation, constant pooling, labels, and fix-ups.
+3. **Compilers** turn content into atom programs.
+   - `src/sem`: prompt → scene IR. It tokenizes, binds compounds, resolves modifier and noun scopes, synthesizes composites, places them on the terrain (sharing the host terrain function with the renderer), and frames the camera.
+   - `src/render/compile3d.c`: scene → two-pass program.
+     - Pass 1 sphere-traces the scene and computes per-atom lighting, materials, sky, water, and fog.
+     - Pass 2 reads neighbours for ink outlines, bloom, weather, and style transforms.
+     - The `map` subroutine owns registers r38..r63; the main body owns r0..r37.
+     - Branch-skippable blocks write results in place, so tiles never read stale registers.
+   - `src/motion`: KAGENASHI JMV renderer, one program drawing 40 parametric shape slots with tile culling.
+   - `src/quantum`: one atom program per gate.
+4. **Host animation** sets per-frame uniforms: camera paths, music phase, choreography joints, limb bounds, and motion-slot states. It is closed-form in `t`, so any frame can be rendered independently (random access, live scrubbing, parallel export).
+5. **Audio** (`src/audio`) is a seeded arrangement with Karplus-Strong plucks, a Schroeder reverb, foley from choreography contacts, and Japanese formant speech. `b1u_music_state_at()` exposes the same clock to the visuals.
+6. **Codecs** (`src/codec`): DEFLATE (LZ77 with dynamic, fixed, or stored blocks), inflate, PNG encode/decode, baseline JPEG, GIF, AVI/MJPEG+PCM, WAV, and Y4M.
+7. **Surfaces:** the CLI (`src/cli`), the live HTTP studio (`src/serve`), and the game (`src/game`).
+
+## Determinism contract
+
+`(content, seed, t, resolution)` → identical pixels on any thread count. These are enforced:
+
+- registers are zero at every pass start;
+- every random source is seeded;
+- noise permutation tables are derived from the seed;
+- host animation is a pure function of `t`;
+- tests compare 1/2/4/7-thread renders and repeat the game twice bit-for-bit.
+
+## Choreography (fights)
+
+`src/render/choreo.c` plans attack → defence → counter events. Every counter starts before
+the previous action finishes, and the first frame is already mid-exchange. The resulting
+contact list feeds both the impact camera shake and the audio foley. Poses are guard pose
+plus action envelopes (anticipation, strike, hold, recovery) solved with 2-bone IK. Tests
+check bone-length preservation, fighter separation, and the overlap rule.
+
+## Motion director (abstract MV)
+
+A phrase is one bar. Each phrase derives its layout from the previous one along a
+continuity graph: circles → rings → orbit → grid → checker → split → bars → stairs → lines.
+Hidden slots park at their last position so new shapes emerge from existing ones. Between
+phrase morphs, beat-level micro-operations (nudge, snap-rotate, pop, flip, colour swap)
+land on the beat with expo-out easing. Section energy sets density and how much colour
+information is on screen.

@@ -1,1 +1,159 @@
-# b1u.agenetic.
+# B1U
+
+B1U is a deterministic generative media engine. You give it a prompt, a scene file, or
+a hand-written atom program. It returns images, video with synchronized audio, live
+streams, and quantum-circuit results. Everything is computed by **B1U's own machine, the
+Atom Fabric**, from (input, seed). It uses no neural networks, no machine learning, no
+external image or audio services, and no third-party libraries. Every component lives in
+this repository: the virtual machine, the compilers, every codec, the synthesizer, and
+the HTTP server. They are about 13k lines of C11 that build with only a C compiler,
+`libc`, `libm`, and pthreads.
+
+```
+prompt ──► semantic compiler ──► scene IR (.b1s) ──► compiler ──► atom program (.b1a / .b1x)
+                                                                       │
+seed ─────────────────────────────────────────────────────────► Atom Fabric (W×H atoms)
+                                                                       │
+                                    frames ◄── memory-stack planes ◄───┘
+                                    audio  ◄── synthesizer (same music clock drives visuals)
+```
+
+## Build and test
+
+```sh
+make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
+make test            # 274 unit/property checks + 34 end-to-end checks
+```
+
+## Use it
+
+```sh
+./bin/b1u render "red glass spheres floating over a misty lake at sunset" -o lake.png
+./bin/b1u video  "two fighters duel in a dojo anime" -d 8 -o fight.avi       # MJPEG + PCM audio
+./bin/b1u video  "abstract geometric motion graphics" -d 10 -o mv.gif
+./bin/b1u audio  "calm lake at dawn" -o calm.wav
+./bin/b1u voice  "konnichiwa sekai" -o hello.wav                              # Japanese formant voice
+./bin/b1u serve  --port 8080        # live studio: open http://127.0.0.1:8080/
+```
+
+The same prompt and seed always produce the same pixels and samples, whatever the thread
+count. Add `--seed N` for variations, `-w/-h` for size, and `--quality 0|1|2`.
+
+### Live generation
+
+`b1u serve` runs a web studio. You type a prompt, press **Live**, and the Atom Fabric
+renders frames in real time, streamed to the browser as MJPEG. Each live session uses
+dynamic resolution: the fabric size adapts so the stream holds its frame rate. The
+studio also exports PNG, GIF, AVI with audio, and WAV, shows the scene IR and atom
+assembly, runs quantum circuits, and hosts the game.
+
+### What prompts can describe
+
+The lexicon binds about 800 words across 27 concept classes. You can list them with
+`b1u lexicon`:
+
+- **Subjects:** primitives such as spheres, cubes, tori, gems, rocks, and domes. Composites include trees, pines, palms, houses, towers, castles, torii, pagodas, lighthouses, cities, forests, roads, cars, boats, robots, snowmen, mushrooms, planets, moons, crystals, pillars, spirals, flowers, windmills, bridges, and stairs.
+- **Worlds:** hills, mountains with snow lines, dunes, islands, oceans and lakes with animated water, studio, and space with nebulae.
+- **Light and sky:** day, dawn, sunset, night (stars and moon), aurora, overcast, storm, fog and mist, and clouds.
+- **Weather:** rain, snow, embers, and petals.
+- **Materials:** gold, chrome, glass, ice, marble, wood, stone, jade, lava, neon, glowing, checkered, striped, and more.
+- **Styles:** cinematic, anime/cel (ink outlines with 2–3-tone shadows), flat, ink/sumi-e, pixel art, watercolor/painterly, neon, blueprint, noir, and pastel.
+- **Camera and motion:** orbit, dolly, pan, crane, flyover, handheld, close-up, aerial, low-angle; spinning, floating, bouncing, pulsing, swaying.
+- **Counts, sizes, moods, and arrangements:** "three", "giant", "dramatic", "in a circle", and so on.
+- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded, with foley synced to every contact.
+- **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
+
+Words B1U has no model for are reported as *unbound*, still perturb the seed, and become
+a seeded sculptural form when they are the only subject. B1U does not claim to understand
+words it doesn't.
+
+## The Atom Fabric
+
+The fabric is a 2D array of **atoms**, one per output pixel, specified at 1 µm pitch. Each
+atom has 64 float registers and a vertical **memory stack** of up to 64 planes. Atoms
+are grouped in 16×16 **tiles**. One instruction stream is broadcast to all tiles; control
+flow (`jany`, `jnone`, `loop`, `call`) is tile-uniform; `barrier` splits passes. Atoms
+read neighbours (`ldn`), gather (`gather`), and sample (`sample`) from the stack, and
+write their own cells (`stp`). This is the architecture of a pixel-processor array.
+
+- **ISA:** 66 opcodes, 8-byte instructions. See [docs/ISA.md](docs/ISA.md).
+- **Assembly:** `.b1a` text with labels, aliases, metadata, and a constant pool. Disassembly round-trips byte-identically.
+- **Binary:** `.b1x` carries a seed, a plane count, a SHA-256 of the executable content, and provenance metadata. Tampered binaries are rejected.
+- **Verifier:** checks operand ranges, labels, control flow crossing barriers, and plane read/write races.
+- **Determinism:** registers read as zero at the start of every pass on every tile, and the RNG, noise, and hashes are seeded. Output is bit-identical across 1–N worker threads, and the tests check this.
+- **Uniformity tracking:** ops on values that are equal across a tile execute once instead of 256 times. This exact optimization is verified bit-identical against full-lane execution.
+- **Tooling:** `B1U_PROFILE=1` gives a per-instruction profile, `B1U_POISON=1` NaN-poisons registers to catch read-before-write, and `--dump-planes` writes the memory stack as images.
+
+Write programs by hand:
+
+```sh
+./bin/b1u video --program examples/asm/plasma.b1a -d 6 -o plasma.avi
+./bin/b1u video --program examples/asm/life.b1a -w 320 -h 180 -d 8 -o life.gif   # Conway's Life, one atom per cell
+./bin/b1u compile "golden torus" -o torus.b1x --asm torus.b1a                    # see what a prompt compiles to
+```
+
+## Quantum circuits
+
+`b1u quantum circuit.b1q` runs exact state-vector simulation on the fabric. Each atom holds
+one complex amplitude, and every gate is an atom program that gathers its partner
+amplitude and applies the unitary, with any number of controls. It supports
+`h x y z s sdg t tdg sx rx ry rz p u3`, controlled forms (`cx`, `ccx`, `cp`, `crz`, …),
+`swap`, `mcx/mcz`, mid-circuit `measure`, `shots`, and the macros `qft`, `iqft`, `grover`,
+`ghz`, and `bell`. Results are checked against an independent double-precision simulator
+in the test suite. The 10-qubit Grover example finds its target with p = 0.99945, matching
+theory. See [docs/QUANTUM.md](docs/QUANTUM.md).
+
+## Video-game integration
+
+`include/b1u/game.h` and `src/game/game.c` implement **ORB DRIFT**, a lane runner whose
+whole world is a B1U scene rendered by the fabric:
+
+- **Dynamic objects:** host-driven positions through uniforms.
+- **Sparse repetition:** obstacles and gems exist where a seeded hash says so. The game logic queries the same hash functions as the atom program, so collisions match the pixels exactly.
+- **Determinism:** `bin/b1u-game-demo` plays with an autopilot, records AVI, and replays the run to verify bit-identical frames. You can also play it in the browser studio.
+
+Any host engine can embed B1U the same way through `include/b1u/b1u.h`:
+
+```c
+b1u_engine *e = b1u_engine_new(1280, 720, 0);
+b1u_engine_set_prompt(e, "pixel art castle on hills at sunset", 7, err, sizeof err);
+b1u_engine_set_input(e, 0, player_x);          // in0..in3 reach atom programs as @in0..@in3
+b1u_engine_render(e, t, frame, rgb, err, sizeof err);
+```
+
+## Measured performance
+
+These numbers come from a 4-vCPU cloud container at 640×360:
+
+| content | ms / frame |
+|---|---|
+| motion design (40 animated shape slots) | 15 |
+| studio object (golden torus) | ~15 |
+| two-fighter cel-shaded combat | ~220 |
+| terrain + water + 5 objects, soft shadows, AO | ~370 |
+
+Live streaming adapts resolution to hold the requested frame rate.
+
+## What is real, precisely
+
+- **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library. Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
+- **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
+- **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
+
+## Layout
+
+```
+include/b1u/     public headers (b1u.h umbrella)
+src/fabric/      Atom Fabric VM, ISA tables, assembler, verifier, program builder
+src/codec/       deflate/inflate, PNG, JPEG, GIF, AVI, WAV, Y4M
+src/sem/         lexicon, prompt → scene compiler, .b1s format
+src/render/      3D scene compiler, host animation, combat choreography
+src/motion/      KAGENASHI JMV motion-design compiler + director
+src/audio/       music, foley, formant voice
+src/quantum/     state-vector circuits on the fabric, .b1q interpreter
+src/serve/       HTTP live studio
+src/game/        ORB DRIFT
+tests/           unit/property tests, CLI integration script
+examples/        atom programs, quantum circuits, game demo
+docs/            architecture, ISA, scene format, quantum, API
+```

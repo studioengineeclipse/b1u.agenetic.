@@ -1,0 +1,77 @@
+b1u-scene 1
+seed 7401769990214570867
+prompt "a lighthouse on islands by the ocean at sunset watercolor"
+mode 3d
+style paint
+sky sunset
+sky_zenith 0.219999999,0.25,0.550000012
+sky_horizon 1,0.550000012,0.300000012
+sun_color 1,0.620000005,0.319999993
+sun_dir -0.550000012,0.119999997,-0.819999993
+ambient 0.449999988,0.379999995,0.5
+sun_size 0.00150000001
+sun_intensity 2.5999999
+cloud_cover 0.449999988
+cloud_speed 0.0399999991
+stars 0
+aurora 0
+moon 0
+fog_density 0.00800000038
+fog_color 0.850000024,0.550000012,0.449999988
+weather none
+weather_amount 0
+terrain islands
+terrain_height 2
+terrain_scale 0.0799999982
+terrain_mat 0
+water 1
+water_level 0
+water_color 0.119999997,0.119999997,0.200000003
+snow_line 1000
+cel_bands 2
+outline 0.5
+grain 0.0149999997
+vignette 0.25
+saturation 1.10000002
+contrast 1.04999995
+exposure 1
+bloom 0.200000003
+pixel_size 4
+ink_color 0.0799999982,0.0700000003,0.100000001
+paper_color 0.949999988,0.920000017,0.850000024
+cam_motion orbit
+cam_pos -1.48753512,5.12938118,8.87489986
+cam_target 0,2.20552659,0
+fov 50
+cam_speed 0.5
+cam_dist 1
+cam_height 18
+shake 0
+nfigures 0
+arena_center 0,0,0
+duration 6
+fps 30
+quality 1
+tempo 112
+music_mode 0
+music_energy 1
+voice 0
+voice_text ""
+bound "a lighthouse islands ocean sunset watercolor"
+unbound ""
+motion.bg 0.959999979,0.939999998,0.889999986
+motion.ink 0.0900000036,0.0900000036,0.109999999
+motion.accent 0.600000024,0.879999995,0.779999971,0.75999999,0.689999998,0.949999988,0.980000019,0.699999988,0.779999971,1,0.779999971,0.620000005
+motion.naccent 4
+motion.family_mask 0
+motion.density 0.550000012
+motion.energy 0.600000024
+motion.depth25 0.600000024
+motion.grain 0.0350000001
+mat albedo=0.419999987,0.579999983,0.280000001 albedo2=0.147,0.202999994,0.0979999974 rough=0.899999976 metal=0 emit=0 pattern_scale=1 pattern=solid
+mat albedo=0.949999988,0.949999988,0.930000007 albedo2=0.332499981,0.332499981,0.325500011 rough=0.600000024 metal=0 emit=0 pattern_scale=1 pattern=solid
+mat albedo=0.850000024,0.119999997,0.100000001 albedo2=0.949999988,0.949999988,0.930000007 rough=0.5 metal=0 emit=0 pattern_scale=0.800000012 pattern=stripes
+mat albedo=1,0.899999976,0.600000024 albedo2=0.349999994,0.314999998,0.210000008 rough=0.300000012 metal=0 emit=4 pattern_scale=1 pattern=solid
+obj shape=cone pos=0,2.11199594,0 size=0.78818047,2.31199598,0 rot=0,0,0 pivot=0,2.11199594,0 mat=2 anim=0 anim_speed=0 anim_amp=0 phase=0 rep_n=0,0 rep_s=0,0 round=0 smooth=0 vary=0 sparse=0 density=0 dyn=0
+obj shape=cylinder pos=0,4.52908278,0 size=0.3362903,0.231199592,0 rot=0,0,0 pivot=0,4.52908278,0 mat=3 anim=0 anim_speed=0 anim_amp=0 phase=0 rep_n=0,0 rep_s=0,0 round=0 smooth=0 vary=0 sparse=0 density=0 dyn=0
+obj shape=cone pos=0,5.05453634,0 size=0.472908258,0.294254035,0 rot=0,0,0 pivot=0,5.05453634,0 mat=1 anim=0 anim_speed=0 anim_amp=0 phase=0 rep_n=0,0 rep_s=0,0 round=0 smooth=0 vary=0 sparse=0 density=0 dyn=0

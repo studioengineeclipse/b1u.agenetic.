@@ -1,0 +1,6 @@
+# Quantum Fourier transform of |0101>, then its inverse: returns |0101> exactly
+qubits 4
+x 0
+x 2
+qft
+iqft

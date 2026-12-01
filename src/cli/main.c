@@ -27,6 +27,7 @@ typedef struct {
     int quality;
     int max_seconds;
     const char *dump_planes;
+    const char *program;
 } opts;
 
 static void usage(void) {
@@ -49,7 +50,8 @@ static void usage(void) {
             "  bench                                              fabric throughput\n"
             "  lexicon                                            list bound concepts\n"
             "  version\n\n"
-            "common: -w W -h H --seed N --threads N --scene file.b1s --quality 0|1|2\n",
+            "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
+            "debug:  --dump-planes prefix (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
 }
 
@@ -74,6 +76,7 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--quality")) o->quality = atoi(NEXT());
         else if (!strcmp(a, "--max-seconds")) o->max_seconds = atoi(NEXT());
         else if (!strcmp(a, "--dump-planes")) o->dump_planes = NEXT();
+        else if (!strcmp(a, "--program")) o->program = NEXT();
         else if (a[0] == '-' && a[1]) { fprintf(stderr, "unknown option %s\n", a); return -1; }
         else if (!o->prompt) o->prompt = a;
         else { fprintf(stderr, "unexpected argument %s\n", a); return -1; }
@@ -101,6 +104,22 @@ static int load_program_file(const char *path, b1u_program *p, char *err, size_t
 static b1u_engine *make_engine(opts *o, char *err, size_t errn) {
     b1u_engine *e = b1u_engine_new(o->w, o->h, o->threads);
     if (!e) { snprintf(err, errn, "invalid resolution %dx%d", o->w, o->h); return NULL; }
+    if (o->program) {
+        /* raw atom program as the content source; a prompt (if given) only seeds the music */
+        b1u_program p;
+        if (load_program_file(o->program, &p, err, errn)) { b1u_engine_free(e); return NULL; }
+        if (o->prompt) {
+            b1u_scene *s = malloc(sizeof *s);
+            b1u_scene_from_prompt(s, o->prompt, o->seed);
+            b1u_scene_finalize(s);
+            b1u_engine_set_scene(e, s, err, errn);
+            free(s);
+        }
+        int rc = b1u_engine_set_program(e, &p, err, errn);
+        b1u_program_free(&p);
+        if (rc) { b1u_engine_free(e); return NULL; }
+        return e;
+    }
     if (o->scene_file) {
         size_t n;
         uint8_t *d = b1u_read_file(o->scene_file, &n);
@@ -133,6 +152,7 @@ static void progress(void *user, int fr, int n, double ms) {
 
 static void report_scene(const b1u_engine *e) {
     const b1u_scene *s = b1u_engine_scene(e);
+    if (!s) return;
     const b1u_program *p = b1u_engine_program(e);
     uint8_t d[32];
     char hx[65];

@@ -1,0 +1,4 @@
+# 8-qubit GHZ state built by the macro, then sampled
+qubits 8
+ghz 8
+shots 2000

@@ -150,6 +150,38 @@ b1u_fabric *b1u_engine_fabric(b1u_engine *e) { return e->fab; }
 int b1u_engine_width(const b1u_engine *e) { return e->w; }
 int b1u_engine_height(const b1u_engine *e) { return e->h; }
 
+void b1u_resize_rgb(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh) {
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)sw * sh * 3);
+        return;
+    }
+    for (int y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+        int y0 = (int)floorf(fy);
+        float ay = fy - (float)y0;
+        int y1 = y0 + 1;
+        if (y0 < 0) y0 = 0;
+        if (y1 >= sh) y1 = sh - 1;
+        if (y0 >= sh) y0 = sh - 1;
+        for (int x = 0; x < dw; x++) {
+            float fx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+            int x0 = (int)floorf(fx);
+            float ax = fx - (float)x0;
+            int x1 = x0 + 1;
+            if (x0 < 0) x0 = 0;
+            if (x1 >= sw) x1 = sw - 1;
+            if (x0 >= sw) x0 = sw - 1;
+            const uint8_t *a = src + ((size_t)y0 * sw + x0) * 3, *b = src + ((size_t)y0 * sw + x1) * 3;
+            const uint8_t *c = src + ((size_t)y1 * sw + x0) * 3, *d = src + ((size_t)y1 * sw + x1) * 3;
+            uint8_t *o = dst + ((size_t)y * dw + x) * 3;
+            for (int k = 0; k < 3; k++) {
+                float top = a[k] + (b[k] - a[k]) * ax, bot = c[k] + (d[k] - c[k]) * ax;
+                o[k] = (uint8_t)(top + (bot - top) * ay + 0.5f);
+            }
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ export */
 
 static void provenance_kv(b1u_engine *e, char *seedbuf, char *dg, const char **kv) {

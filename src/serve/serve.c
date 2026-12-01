@@ -141,29 +141,55 @@ static void h_stream(int fd, const char *q) {
     const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=b1uframe\r\n"
                       "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
     if (send_all(fd, hdr, strlen(hdr))) { b1u_engine_free(e); return; }
+    uint8_t *out = malloc((size_t)w * h * 3);
     uint8_t *rgb = malloc((size_t)w * h * 3);
+    /* dynamic resolution: the fabric size adapts so the stream keeps its frame rate */
+    static const float scales[] = {1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f};
+    int si = 0;
+    double budget = 1000.0 / fps, avg = budget;
     double start = b1u_now_ms();
-    int frame = 0;
+    int frame = 0, settle = 0;
     for (;;) {
         double now = b1u_now_ms();
         float t = (float)((now - start) / 1000.0);
         if (t > (float)g_max_seconds) break;
+        int iw = b1u_engine_width(e), ih = b1u_engine_height(e);
         if (b1u_engine_render(e, t, frame, rgb, err, sizeof err)) break;
+        double spent = b1u_now_ms() - now;
+        avg = avg * 0.7 + spent * 0.3;
+        b1u_resize_rgb(rgb, iw, ih, out, w, h);
         b1u_buf j;
         b1u_buf_init(&j);
-        b1u_jpeg_encode(rgb, w, h, 82, &j);
-        char ph[160];
-        int pl = snprintf(ph, sizeof ph, "--b1uframe\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\nX-B1U-Time: %.3f\r\n\r\n", j.len, t);
+        b1u_jpeg_encode(out, w, h, 82, &j);
+        char ph[200];
+        int pl = snprintf(ph, sizeof ph,
+                          "--b1uframe\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\nX-B1U-Time: %.3f\r\nX-B1U-Fabric: %dx%d\r\n\r\n",
+                          j.len, t, iw, ih);
         int bad = send_all(fd, ph, (size_t)pl) || send_all(fd, j.data, j.len) || send_all(fd, "\r\n", 2);
         b1u_buf_free(&j);
         if (bad) break;
         frame++;
-        double spent = b1u_now_ms() - now, budget = 1000.0 / fps;
-        if (spent < budget) {
-            struct timespec ts = {0, (long)((budget - spent) * 1e6)};
+        if (++settle > 4) {
+            int nsi = si;
+            if (avg > budget * 1.15 && si < (int)(sizeof scales / sizeof scales[0]) - 1) nsi = si + 1;
+            else if (avg < budget * 0.45 && si > 0) nsi = si - 1;
+            if (nsi != si) {
+                si = nsi;
+                int nw = (int)((float)w / scales[si]) & ~1, nh = (int)((float)h / scales[si]) & ~1;
+                if (nw < 64) nw = 64;
+                if (nh < 36) nh = 36;
+                b1u_engine_resize(e, nw, nh);
+                settle = 0;
+                avg = budget;
+            }
+        }
+        double total = b1u_now_ms() - now;
+        if (total < budget) {
+            struct timespec ts = {0, (long)((budget - total) * 1e6)};
             nanosleep(&ts, NULL);
         }
     }
+    free(out);
     free(rgb);
     b1u_engine_free(e);
 }

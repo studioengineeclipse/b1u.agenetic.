@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# B1U end-to-end checks through the CLI. Generation uses only bin/b1u; ffprobe / python3+PIL
+# are used (when present) purely as independent validators of the files B1U wrote.
+set -u
+B=${B1U_BIN:-./bin/b1u}
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/b1u-it.XXXXXX")
+trap 'rm -rf "$OUT"' EXIT
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf '  FAIL %s\n' "$1"; }
+run() { local name=$1; shift; if "$@" >"$OUT/log" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$OUT/log" | tail -5; fi; }
+
+echo "[cli generation]"
+run "render 3d still" "$B" render "golden torus spinning in a studio" -w 320 -h 180 -o "$OUT/torus.png"
+run "render landscape" "$B" render "snowy mountains at dawn" -w 320 -h 180 -o "$OUT/mtn.png"
+run "render motion design" "$B" render "abstract geometric motion graphics" -w 320 -h 180 -t 3 -o "$OUT/mv.png"
+run "render fight" "$B" render "two fighters duel in a dojo anime" -w 320 -h 180 -t 2 -o "$OUT/fight.png"
+run "render style ink" "$B" render "red torii gate with cherry blossoms ink" -w 320 -h 180 -o "$OUT/ink.png"
+run "render style pixel" "$B" render "pixel art castle on hills" -w 320 -h 180 -o "$OUT/pixel.png"
+run "video avi+audio" "$B" video "neon city at night" -w 320 -h 180 -d 2 --fps 12 -o "$OUT/city.avi"
+run "video gif" "$B" video "abstract circles grid" -w 240 -h 135 -d 2 --fps 10 -o "$OUT/mv.gif"
+run "video y4m" "$B" video "planet with rings in space" -w 160 -h 90 -d 1 --fps 8 -o "$OUT/space.y4m"
+run "audio wav" "$B" audio "calm lake at dawn" -d 3 -o "$OUT/calm.wav"
+run "voice wav" "$B" voice "konnichiwa sekai" -o "$OUT/voice.wav"
+run "scene ir" "$B" scene "three marble pillars in a misty forest" -o "$OUT/p.b1s"
+run "render from b1s" "$B" render --scene "$OUT/p.b1s" -w 320 -h 180 -o "$OUT/p.png"
+run "compile + asm" "$B" compile "golden torus" -o "$OUT/t.b1x" --asm "$OUT/t.b1a"
+run "verify b1x" "$B" verify "$OUT/t.b1x"
+run "reassemble b1a" "$B" asm "$OUT/t.b1a" -o "$OUT/t2.b1x"
+if cmp -s "$OUT/t.b1x" "$OUT/t2.b1x"; then ok "b1x -> b1a -> b1x is byte-identical"; else bad "b1x round trip differs"; fi
+run "run raw program" "$B" run "$OUT/t.b1x" -w 160 -h 90 -o "$OUT/raw.png"
+run "hand-written program" "$B" render --program examples/asm/plasma.b1a -w 160 -h 90 -o "$OUT/plasma.png"
+run "cellular automaton video" "$B" video --program examples/asm/life.b1a -w 160 -h 90 -d 1 --fps 10 -o "$OUT/life.gif"
+run "inspect image" "$B" inspect "$OUT/torus.png"
+for q in examples/quantum/*.b1q; do run "quantum $(basename "$q")" "$B" quantum "$q"; done
+
+echo "[determinism]"
+"$B" render "a lighthouse on islands by the ocean at sunset" -w 200 -h 112 --seed 9 -o "$OUT/d1.png" >/dev/null 2>&1
+"$B" render "a lighthouse on islands by the ocean at sunset" -w 200 -h 112 --seed 9 --threads 1 -o "$OUT/d2.png" >/dev/null 2>&1
+if cmp -s "$OUT/d1.png" "$OUT/d2.png"; then ok "same prompt+seed -> identical PNG (4 vs 1 threads)"; else bad "non-deterministic render"; fi
+"$B" render "a lighthouse on islands by the ocean at sunset" -w 200 -h 112 --seed 10 -o "$OUT/d3.png" >/dev/null 2>&1
+if ! cmp -s "$OUT/d1.png" "$OUT/d3.png"; then ok "different seed -> different image"; else bad "seed ignored"; fi
+if "$B" quantum examples/quantum/grover.b1q --json | grep -q '"state":"1100001001"'; then ok "grover finds 777"; else bad "grover"; fi
+
+echo "[independent validation of B1U-written files]"
+if command -v ffprobe >/dev/null 2>&1; then
+    if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/city.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: AVI = MJPEG + PCM"; else bad "ffprobe AVI"; fi
+    if ffmpeg -v error -i "$OUT/city.avi" -f null - 2>"$OUT/ff.log" && [ ! -s "$OUT/ff.log" ]; then ok "ffmpeg decodes AVI cleanly"; else bad "ffmpeg AVI decode"; fi
+    if ffprobe -v error "$OUT/space.y4m" >/dev/null 2>&1; then ok "ffprobe: Y4M"; else bad "ffprobe Y4M"; fi
+    if ffprobe -v error "$OUT/calm.wav" >/dev/null 2>&1; then ok "ffprobe: WAV"; else bad "ffprobe WAV"; fi
+else
+    echo "  (ffprobe not found: skipped)"
+fi
+if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+    if python3 -I - "$OUT" <<'PY'
+import sys, glob
+from PIL import Image
+out = sys.argv[1]
+for f in glob.glob(out + "/*.png") + glob.glob(out + "/*.gif"):
+    im = Image.open(f)
+    n = getattr(im, "n_frames", 1)
+    for k in range(n):
+        im.seek(k)
+        im.load()
+print("decoded")
+PY
+    then ok "PIL decodes every PNG and GIF frame"; else bad "PIL decode"; fi
+else
+    echo "  (python3+PIL not found: skipped)"
+fi
+
+echo
+echo "integration: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

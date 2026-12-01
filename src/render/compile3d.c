@@ -42,6 +42,7 @@ typedef struct {
     int nm;
     int fig_mat0; /* first figure material index */
     float tmax;
+    float ymax;   /* conservative scene ceiling: rays above it heading up cannot hit anything */
 } cctx;
 
 static float lin(float c) { return powf(b1u_clampf(c, 0.0f, 1.0f), 2.2f); }
@@ -358,7 +359,19 @@ static int gen_object(cctx *cx, const b1u_object *o) {
 static int gen_terrain_height(cctx *cx, int x, int z, int detail) {
     b1u_pb *b = cx->b;
     const b1u_scene *s = cx->s;
-    int oct = cg_c(b, (float)(detail ? 7 : 4));
+    /* per-atom LOD: keep octaves whose wavelength exceeds ~2 pixels at this distance */
+    float sc0 = s->terrain_scale > 0 ? s->terrain_scale : 0.08f;
+    int dx = cg2(b, OP_(SUB), x, cg_u(B1U_U_CAMX));
+    int dz = cg2(b, OP_(SUB), z, cg_u(B1U_U_CAMZ));
+    int dist = cg2(b, OP_(LEN2), dx, dz);
+    cg_f(b, dx); cg_f(b, dz);
+    cgi2(b, OP_(MAX), dist, cg_c(b, 1.0f));
+    int oct = cg2(b, OP_(MUL), dist, cg_c(b, sc0 * 1.9f));
+    cg_op(b, OP_(DIV), oct, cg_u(B1U_U_HEIGHT), oct, 0);
+    cg_op(b, OP_(LOG), oct, oct, 0, 0);
+    cg_op(b, OP_(MUL), oct, oct, cg_c(b, 1.4426950f), 0);
+    cg_op(b, OP_(CLAMP), oct, oct, cg_c(b, 2.0f), cg_c(b, detail ? 7.0f : 4.0f));
+    cg_f(b, dist);
     float sc = s->terrain_scale > 0 ? s->terrain_scale : 0.08f;
     int X = cg2(b, OP_(MUL), x, cg_c(b, sc)), Z = cg2(b, OP_(MUL), z, cg_c(b, sc));
     int h;
@@ -367,16 +380,17 @@ static int gen_terrain_height(cctx *cx, int x, int z, int detail) {
         h = cg1(b, OP_(MOV), cg_c(b, 0.0f));
         break;
     case B1U_TER_MOUNTAINS: {
-        int n = cg3(b, OP_(FBM2), X, Z, oct);
-        cg_op(b, OP_(ABS), n, n, 0, 0);
+        int n0 = cg3(b, OP_(FBM2), X, Z, oct);
+        int n = cg1(b, OP_(ABS), n0);
         int r = cg3(b, OP_(MAD), n, cg_c(b, -2.2f), cg_c(b, 1.0f));
         cgi2(b, OP_(MAX), r, cg_c(b, 0.0f));
         cgi2(b, OP_(MUL), r, r);
         /* valley near origin so the subject stays visible */
         int rad = cg2(b, OP_(LEN2), x, z);
         int fall = cg3(b, OP_(SSTEP), cg_c(b, 4.0f), cg_c(b, 28.0f), rad);
-        int lo = cg3(b, OP_(FBM2), X, Z, cg_c(b, 3.0f));
-        cg_op(b, OP_(MAD), lo, lo, cg_c(b, 0.15f), cg_c(b, 0.0f));
+        /* gentle valley floor reuses the same noise stack (no second fBm) */
+        int lo = cg2(b, OP_(MUL), n0, cg_c(b, 0.15f));
+        cg_f(b, n0);
         h = cg3(b, OP_(MIX), lo, r, fall);
         cgi2(b, OP_(MUL), h, cg_c(b, s->terrain_height));
         cg_f(b, n); cg_f(b, r); cg_f(b, rad); cg_f(b, fall); cg_f(b, lo);
@@ -409,6 +423,7 @@ static int gen_terrain_height(cctx *cx, int x, int z, int detail) {
     }
     }
     cg_f(b, X); cg_f(b, Z);
+    cg_f(b, oct);
     return h;
 }
 
@@ -449,15 +464,77 @@ static void fig_union(b1u_pb *b, int *acc, int *macc, int d, float mid) {
     cg_f(b, d);
 }
 
+/* figure limb groups: each has a host-computed bounding sphere (uniforms) so tiles that
+ * are only near one limb evaluate only that limb */
+enum { FG_TORSO = 0, FG_LARM, FG_RARM, FG_LLEG, FG_RLEG, FG_COUNT };
+
+static V3 group_center(int fig, int g) { return v3u(B1U_R3_FIGEXTRA + (fig * FG_COUNT + g) * 4); }
+static int group_radius(int fig, int g) { return cg_u(B1U_R3_FIGEXTRA + (fig * FG_COUNT + g) * 4 + 3); }
+
+static void fig_group_exact(b1u_pb *b, int f, int g, float r, float base, int *acc, int *macc) {
+    V3 P = {RP0, RP1, RP2};
+    switch (g) {
+    case FG_TORSO: {
+        fig_union(b, acc, macc, seg_dist(b, f, J_PELVIS, J_CHEST, r * 1.9f), base + 1);
+        fig_union(b, acc, macc, seg_dist(b, f, J_LSH, J_RSH, r * 1.05f), base + 1);
+        fig_union(b, acc, macc, seg_dist(b, f, J_LHIP, J_RHIP, r * 1.3f), base + 2);
+        V3 H = joint(f, J_HEAD);
+        V3 d3 = v3sub(b, P, H);
+        int hd = v3len(b, d3);
+        cgi2(b, OP_(SUB), hd, cg_c(b, 0.115f * r / 0.085f));
+        fig_union(b, acc, macc, hd, base + 0);
+        int hy = cg2(b, OP_(SUB), d3.y, cg_c(b, 0.035f * r / 0.085f));
+        int hl = cg3(b, OP_(LEN3), d3.x, hy, d3.z);
+        cgi2(b, OP_(SUB), hl, cg_c(b, 0.125f * r / 0.085f));
+        int cut = cg2(b, OP_(SUB), cg_c(b, -0.01f * r / 0.085f), d3.y);
+        cgi2(b, OP_(MAX), hl, cut);
+        cg_f(b, cut); cg_f(b, hy);
+        fig_union(b, acc, macc, hl, base + 3);
+        v3free(b, d3);
+        fig_union(b, acc, macc, seg_dist(b, f, J_NECK, J_HEAD, r * 0.6f), base + 0);
+        fig_union(b, acc, macc, seg_dist(b, f, J_CHEST, J_NECK, r * 0.75f), base + 0);
+        break;
+    }
+    case FG_LARM:
+    case FG_RARM: {
+        int sh = g == FG_LARM ? J_LSH : J_RSH, el = g == FG_LARM ? J_LEL : J_REL, ha = g == FG_LARM ? J_LHA : J_RHA;
+        fig_union(b, acc, macc, seg_dist(b, f, sh, el, r * 0.82f), base + 1);
+        fig_union(b, acc, macc, seg_dist(b, f, el, ha, r * 0.68f), base + 0);
+        V3 Hh = joint(f, ha);
+        V3 a = v3sub(b, P, Hh);
+        int da = v3len(b, a);
+        cgi2(b, OP_(SUB), da, cg_c(b, r * 0.95f));
+        v3free(b, a);
+        fig_union(b, acc, macc, da, base + 0);
+        break;
+    }
+    default: {
+        int hp = g == FG_LLEG ? J_LHIP : J_RHIP, kn = g == FG_LLEG ? J_LKN : J_RKN, ft = g == FG_LLEG ? J_LFT : J_RFT;
+        fig_union(b, acc, macc, seg_dist(b, f, hp, kn, r * 1.12f), base + 2);
+        fig_union(b, acc, macc, seg_dist(b, f, kn, ft, r * 0.9f), base + 2);
+        break;
+    }
+    }
+}
+
+/* union a distance/material pair into the scene accumulators */
+static void scene_union(b1u_pb *b, int d, int m) {
+    int lt = cg2(b, OP_(LT), d, RD);
+    cg_op(b, OP_(SEL), RM, lt, m, RM);
+    cg_op(b, OP_(MIN), RD, RD, d, 0);
+    cg_f(b, lt);
+}
+
 static void gen_figures(cctx *cx) {
     b1u_pb *b = cx->b;
     const b1u_scene *s = cx->s;
+    V3 P = {RP0, RP1, RP2};
     for (int f = 0; f < s->nfigures; f++) {
         float base = (float)(cx->fig_mat0 + f * 4);
         float hscale = s->figs[f].height > 0 ? s->figs[f].height / 1.75f : 1.0f;
-        /* bounding test: skip the whole figure when no lane is near it */
+        float r = 0.085f * hscale;
+        /* outer test: whole figure */
         V3 pel = joint(f, J_PELVIS);
-        V3 P = {RP0, RP1, RP2};
         V3 dp = v3sub(b, P, pel);
         int bd = v3len(b, dp);
         v3free(b, dp);
@@ -465,72 +542,33 @@ static void gen_figures(cctx *cx) {
         int near = cg2(b, OP_(LT), bd, RQ);
         int skip = b1u_pb_label(b), done = b1u_pb_label(b);
         b1u_pb_jmp(b, OP_(JNONE), near, skip);
-        int acc = -1, macc = -1;
-        float r = 0.085f * hscale;
-        /* torso (cloth) */
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_PELVIS, J_CHEST, r * 1.9f), base + 1);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LSH, J_RSH, r * 1.05f), base + 1);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LHIP, J_RHIP, r * 1.3f), base + 2);
-        /* head (skin) + hair */
-        {
-            V3 H = joint(f, J_HEAD);
-            V3 d3 = v3sub(b, P, H);
-            int hd = v3len(b, d3);
-            cgi2(b, OP_(SUB), hd, cg_c(b, 0.115f * hscale));
-            fig_union(b, &acc, &macc, hd, base + 0);
-            /* hair cap: sphere offset up/back, cut below */
-            int hy = cg2(b, OP_(SUB), d3.y, cg_c(b, 0.035f * hscale));
-            int hl = cg3(b, OP_(LEN3), d3.x, hy, d3.z);
-            cgi2(b, OP_(SUB), hl, cg_c(b, 0.125f * hscale));
-            int cut = cg2(b, OP_(SUB), cg_c(b, -0.01f * hscale), d3.y);
-            cgi2(b, OP_(MAX), hl, cut);
-            cg_f(b, cut); cg_f(b, hy);
-            fig_union(b, &acc, &macc, hl, base + 3);
-            v3free(b, d3);
+        for (int g = 0; g < FG_COUNT; g++) {
+            /* group bound; lanes not near the group use it (per-lane, tile independent) */
+            V3 C = group_center(f, g);
+            V3 dc = v3sub(b, P, C);
+            int gd = v3len(b, dc);
+            v3free(b, dc);
+            cgi2(b, OP_(SUB), gd, group_radius(f, g));
+            int gnear = cg2(b, OP_(LT), gd, RQ);
+            int gskip = b1u_pb_label(b), gdone = b1u_pb_label(b);
+            b1u_pb_jmp(b, OP_(JNONE), gnear, gskip);
+            {
+                int acc = -1, macc = -1;
+                fig_group_exact(b, f, g, r, base, &acc, &macc);
+                cg_op(b, OP_(SEL), acc, gnear, acc, gd);
+                scene_union(b, acc, macc);
+                cg_f(b, acc); cg_f(b, macc);
+            }
+            b1u_pb_jmp(b, OP_(JMP), 0, gdone);
+            b1u_pb_place(b, gskip);
+            scene_union(b, gd, cg_c(b, base + 1.0f));
+            b1u_pb_place(b, gdone);
+            cg_f(b, gd); cg_f(b, gnear);
         }
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_NECK, J_HEAD, r * 0.6f), base + 0);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_CHEST, J_NECK, r * 0.75f), base + 0);
-        /* arms: upper cloth, forearm skin */
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LSH, J_LEL, r * 0.82f), base + 1);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LEL, J_LHA, r * 0.68f), base + 0);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_RSH, J_REL, r * 0.82f), base + 1);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_REL, J_RHA, r * 0.68f), base + 0);
-        /* legs: cloth2 */
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LHIP, J_LKN, r * 1.12f), base + 2);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_LKN, J_LFT, r * 0.9f), base + 2);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_RHIP, J_RKN, r * 1.12f), base + 2);
-        fig_union(b, &acc, &macc, seg_dist(b, f, J_RKN, J_RFT, r * 0.9f), base + 2);
-        /* hands / fists */
-        {
-            V3 Lh = joint(f, J_LHA), Rh = joint(f, J_RHA);
-            V3 a = v3sub(b, P, Lh);
-            int da = v3len(b, a);
-            cgi2(b, OP_(SUB), da, cg_c(b, r * 0.95f));
-            v3free(b, a);
-            fig_union(b, &acc, &macc, da, base + 0);
-            V3 c2 = v3sub(b, P, Rh);
-            int dc = v3len(b, c2);
-            cgi2(b, OP_(SUB), dc, cg_c(b, r * 0.95f));
-            v3free(b, c2);
-            fig_union(b, &acc, &macc, dc, base + 0);
-        }
-        /* per-lane: lanes that are not near use the bound, so results never depend on
-         * which other atoms share the tile */
-        cg_op(b, OP_(SEL), acc, near, acc, bd);
-        cg_op(b, OP_(SEL), macc, near, macc, cg_c(b, base + 1.0f));
-        int lt = cg2(b, OP_(LT), acc, RD);
-        cg_op(b, OP_(SEL), RM, lt, macc, RM);
-        cg_op(b, OP_(MIN), RD, RD, acc, 0);
-        cg_f(b, lt); cg_f(b, acc); cg_f(b, macc);
         b1u_pb_jmp(b, OP_(JMP), 0, done);
         b1u_pb_place(b, skip);
-        {
-            /* whole tile is far from this figure: the bounding sphere is a conservative distance */
-            int lt0 = cg2(b, OP_(LT), bd, RD);
-            cg_op(b, OP_(SEL), RM, lt0, cg_c(b, base + 1.0f), RM);
-            cg_op(b, OP_(MIN), RD, RD, bd, 0);
-            cg_f(b, lt0);
-        }
+        /* whole tile is far from this figure: the bounding sphere is a conservative distance */
+        scene_union(b, bd, cg_c(b, base + 1.0f));
         b1u_pb_place(b, done);
         cg_f(b, near);
         cg_f(b, bd);
@@ -602,13 +640,13 @@ static V3 gen_sky(cctx *cx, V3 rd, int detailed) {
     lin3(s->sky_zenith, zen);
     lin3(s->sky_horizon, hor);
     lin3(s->sun_color, sun);
-    int y = cg2(b, OP_(MAX), rd.y, cg_c(b, 0.0f));
+    int y = s->sky == B1U_SKY_SPACE ? cg1(b, OP_(ABS), rd.y) : cg2(b, OP_(MAX), rd.y, cg_c(b, 0.0f));
     int sy = cg1(b, OP_(SQRT), y);
     V3 Z = v3c(b, zen[0], zen[1], zen[2]), Hh = v3c(b, hor[0], hor[1], hor[2]);
     V3 col = v3mix(b, Hh, Z, sy);
     cg_f(b, sy);
     /* below horizon: darker haze */
-    int below = cg2(b, OP_(LT), rd.y, cg_c(b, 0.0f));
+    int below = cg2(b, OP_(LT), rd.y, cg_c(b, s->sky == B1U_SKY_SPACE ? -2.0f : 0.0f));
     V3 haze = v3c(b, hor[0] * 0.55f, hor[1] * 0.55f, hor[2] * 0.6f);
     V3 c2 = v3sel(b, below, haze, col);
     v3assign(b, &col, c2);
@@ -683,7 +721,7 @@ static V3 gen_sky(cctx *cx, V3 rd, int detailed) {
         cg_op(b, OP_(MAD), tw, tw, cg_c(b, 0.3f), cg_c(b, 0.7f));
         cgi2(b, OP_(MUL), st, tw);
         cgi2(b, OP_(MUL), st, cg_c(b, 2.5f * s->stars));
-        int up = cg3(b, OP_(SSTEP), cg_c(b, -0.02f), cg_c(b, 0.12f), rd.y);
+        int up = s->sky == B1U_SKY_SPACE ? cg1(b, OP_(MOV), cg_c(b, 1.0f)) : cg3(b, OP_(SSTEP), cg_c(b, -0.02f), cg_c(b, 0.12f), rd.y);
         cgi2(b, OP_(MUL), st, up);
         V3 c3 = {cg2(b, OP_(ADD), col.x, st), cg2(b, OP_(ADD), col.y, st), cg3(b, OP_(MAD), st, cg_c(b, 1.1f), col.z)};
         v3assign(b, &col, c3);
@@ -938,6 +976,13 @@ static void gen_main(cctx *cx, int lab_lo, int lab_hi) {
         int eps = cg2(b, OP_(MUL), t, cg_c(b, 0.0012f));
         int hit = cg2(b, OP_(LT), RD, eps);
         int far = cg2(b, OP_(GT), t, cg_c(b, tmax));
+        if (cx->ymax < 1e8f) {
+            int esc = cg2(b, OP_(GT), RP1, cg_c(b, cx->ymax));
+            int up = cg2(b, OP_(GT), rd.y, cg_c(b, 0.0f));
+            cgi2(b, OP_(AND), esc, up);
+            cgi2(b, OP_(OR), far, esc);
+            cg_f(b, esc); cg_f(b, up);
+        }
         int newhit = cg1(b, OP_(NOT), done);
         cgi2(b, OP_(AND), newhit, hit);
         cgi2(b, OP_(OR), hitf, newhit);
@@ -1022,6 +1067,16 @@ static void gen_main(cctx *cx, int lab_lo, int lab_hi) {
             int skipp = b1u_pb_label(b);
             b1u_pb_jmp(b, OP_(JNONE), eq, skipp);
             int pv = gen_pattern(cx, m, p);
+            {
+                /* pattern LOD: high-frequency patterns average out with distance instead of
+                 * aliasing (footprint grows with t * pattern frequency) */
+                float mean = m->pattern == B1U_PAT_WINDOWS ? 0.28f : (m->pattern == B1U_PAT_GRID ? 0.1f : 0.5f);
+                float freq = m->pscale * (m->pattern == B1U_PAT_WINDOWS ? 2.5f : 1.0f);
+                int fade = cg2(b, OP_(MUL), t, cg_c(b, freq * 0.035f));
+                cg_op(b, OP_(SSTEP), fade, cg_c(b, 0.35f), cg_c(b, 1.0f), fade);
+                cg_op(b, OP_(MIX), pv, pv, cg_c(b, mean), fade);
+                cg_f(b, fade);
+            }
             cgi2(b, OP_(MUL), pv, eq);
             V3 a2 = v3c(b, m->alb2[0], m->alb2[1], m->alb2[2]);
             V3 na = v3mix(b, alb, a2, pv);
@@ -1140,6 +1195,12 @@ static void gen_main(cctx *cx, int lab_lo, int lab_hi) {
                 int a2 = cg2(b, OP_(LT), st, cg_c(b, 30.0f));
                 cgi2(b, OP_(AND), act, a1);
                 cgi2(b, OP_(AND), act, a2);
+                if (cx->ymax < 1e8f) {
+                    /* the sun is above the horizon: once above the ceiling nothing can occlude */
+                    int below = cg2(b, OP_(LT), RP1, cg_c(b, cx->ymax));
+                    cgi2(b, OP_(AND), act, below);
+                    cg_f(b, below);
+                }
                 b1u_pb_jmp(b, OP_(JNONE), act, send);
                 cg_f(b, r); cg_f(b, inc); cg_f(b, a1); cg_f(b, a2);
             }
@@ -1421,75 +1482,6 @@ static void gen_post(cctx *cx) {
         cg_op(b, OP_(POW), x, x, cg_c(b, 1.0f / 2.2f), 0);
         cg_f(b, num); cg_f(b, den);
     }
-    /* ---- weather layers (screen space, after tone map) ---- */
-    if (s->weather != B1U_WX_NONE) {
-        int px = cg1(b, OP_(ATTR), B1U_ATTR_X), py = cg1(b, OP_(ATTR), B1U_ATTR_Y);
-        int sc = cg2(b, OP_(DIV), cg_c(b, 720.0f), cg_u(B1U_U_HEIGHT));
-        cgi2(b, OP_(MUL), px, sc);
-        cgi2(b, OP_(MUL), py, sc);
-        int layer = cg1(b, OP_(MOV), cg_c(b, 0.0f));
-        float amt = s->weather_amount > 0 ? s->weather_amount : 0.6f;
-        for (int L = 0; L < 3; L++) {
-            float scale = 1.0f + (float)L * 0.6f;
-            if (s->weather == B1U_WX_RAIN) {
-                /* streaks: cells 6 x 60 px falling fast, slanted */
-                int x = cg3(b, OP_(MAD), py, cg_c(b, 0.18f), px);
-                cgi2(b, OP_(MUL), x, cg_c(b, scale / 7.0f));
-                int y = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, 900.0f / scale), py);
-                cgi2(b, OP_(MUL), y, cg_c(b, scale / 70.0f));
-                int col = cg1(b, OP_(FLOOR), x);
-                int off = cg2(b, OP_(HASH2), col, cg_c(b, (float)L * 13.0f));
-                cgi2(b, OP_(ADD), y, off);
-                int fy = cg1(b, OP_(FRACT), y);
-                int fx = cg1(b, OP_(FRACT), x);
-                int on = cg2(b, OP_(HASH2), col, cg1(b, OP_(FLOOR), y));
-                int sel = cg3(b, OP_(SSTEP), cg_c(b, 1.0f - amt * 0.35f), cg_c(b, 1.0f), on);
-                int sx2 = cg2(b, OP_(SUB), fx, cg_c(b, 0.5f));
-                cg_op(b, OP_(ABS), sx2, sx2, 0, 0);
-                int lx = cg3(b, OP_(SSTEP), cg_c(b, 0.12f), cg_c(b, 0.0f), sx2);
-                int ly = cg3(b, OP_(SSTEP), cg_c(b, 0.0f), cg_c(b, 0.6f), fy);
-                cgi2(b, OP_(MUL), lx, ly);
-                cgi2(b, OP_(MUL), lx, sel);
-                cg_op(b, OP_(MAD), layer, lx, cg_c(b, 0.35f / scale), layer);
-                cg_f(b, x); cg_f(b, y); cg_f(b, col); cg_f(b, off); cg_f(b, fy); cg_f(b, fx); cg_f(b, on); cg_f(b, sel); cg_f(b, sx2); cg_f(b, lx); cg_f(b, ly);
-            } else {
-                /* flakes / embers / petals: drifting soft dots */
-                float cell = 38.0f / scale;
-                float fall = s->weather == B1U_WX_EMBERS ? -50.0f : (s->weather == B1U_WX_SNOW ? 45.0f : 60.0f);
-                int y = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, -fall / scale), py);
-                int sway = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, 0.9f), cg2(b, OP_(MUL), py, cg_c(b, 0.01f)));
-                cg_op(b, OP_(SIN), sway, sway, 0, 0);
-                int x = cg3(b, OP_(MAD), sway, cg_c(b, 12.0f), px);
-                cgi2(b, OP_(MUL), x, cg_c(b, 1.0f / cell));
-                cgi2(b, OP_(MUL), y, cg_c(b, 1.0f / cell));
-                int cxr = cg1(b, OP_(FLOOR), x), cyr = cg1(b, OP_(FLOOR), y);
-                cgi2(b, OP_(ADD), cxr, cg_c(b, (float)L * 31.0f));
-                int h = cg2(b, OP_(HASH2), cxr, cyr);
-                int h2 = cg2(b, OP_(HASH2), cyr, cxr);
-                int fx = cg1(b, OP_(FRACT), x), fy = cg1(b, OP_(FRACT), y);
-                int ox = cg3(b, OP_(MAD), h, cg_c(b, 0.6f), cg_c(b, 0.2f));
-                int oy = cg3(b, OP_(MAD), h2, cg_c(b, 0.6f), cg_c(b, 0.2f));
-                cgi2(b, OP_(SUB), fx, ox);
-                cgi2(b, OP_(SUB), fy, oy);
-                int d = cg2(b, OP_(LEN2), fx, fy);
-                float rad = 0.06f * scale * (s->weather == B1U_WX_PETALS ? 1.4f : 1.0f);
-                int dot = cg3(b, OP_(SSTEP), cg_c(b, rad), cg_c(b, rad * 0.4f), d);
-                int keep = cg3(b, OP_(SSTEP), cg_c(b, 1.0f - amt * 0.7f), cg_c(b, 1.0f), cg2(b, OP_(HASH2), cyr, cg2(b, OP_(ADD), cxr, cg_c(b, 7.0f))));
-                cgi2(b, OP_(MUL), dot, keep);
-                cg_op(b, OP_(MAD), layer, dot, cg_c(b, 0.9f / scale), layer);
-                cg_f(b, y); cg_f(b, sway); cg_f(b, x); cg_f(b, cxr); cg_f(b, cyr); cg_f(b, h); cg_f(b, h2); cg_f(b, fx); cg_f(b, fy); cg_f(b, ox); cg_f(b, oy); cg_f(b, d); cg_f(b, dot); cg_f(b, keep);
-            }
-        }
-        cg_op(b, OP_(SAT), layer, layer, 0, 0);
-        float wc[3] = {0.85f, 0.88f, 0.95f};
-        if (s->weather == B1U_WX_EMBERS) { wc[0] = 1.0f; wc[1] = 0.55f; wc[2] = 0.15f; }
-        if (s->weather == B1U_WX_PETALS) { wc[0] = 1.0f; wc[1] = 0.72f; wc[2] = 0.82f; }
-        if (s->weather == B1U_WX_SNOW) { wc[0] = 1.0f; wc[1] = 1.0f; wc[2] = 1.0f; }
-        cg_op(b, OP_(MIX), c.x, c.x, cg_c(b, wc[0]), layer);
-        cg_op(b, OP_(MIX), c.y, c.y, cg_c(b, wc[1]), layer);
-        cg_op(b, OP_(MIX), c.z, c.z, cg_c(b, wc[2]), layer);
-        cg_f(b, px); cg_f(b, py); cg_f(b, sc); cg_f(b, layer);
-    }
     /* ---- grading: saturation, contrast ---- */
     int lum = cg2(b, OP_(MUL), c.x, cg_c(b, 0.2126f));
     cg_op(b, OP_(MAD), lum, c.y, cg_c(b, 0.7152f), lum);
@@ -1608,6 +1600,75 @@ static void gen_post(cctx *cx) {
         }
         break;
     }
+    /* ---- weather layers (screen space, after styling so every style keeps them) ---- */
+    if (s->weather != B1U_WX_NONE) {
+        int px = cg1(b, OP_(ATTR), B1U_ATTR_X), py = cg1(b, OP_(ATTR), B1U_ATTR_Y);
+        int sc = cg2(b, OP_(DIV), cg_c(b, 720.0f), cg_u(B1U_U_HEIGHT));
+        cgi2(b, OP_(MUL), px, sc);
+        cgi2(b, OP_(MUL), py, sc);
+        int layer = cg1(b, OP_(MOV), cg_c(b, 0.0f));
+        float amt = s->weather_amount > 0 ? s->weather_amount : 0.6f;
+        for (int L = 0; L < 3; L++) {
+            float scale = 1.0f + (float)L * 0.6f;
+            if (s->weather == B1U_WX_RAIN) {
+                /* streaks: cells 6 x 60 px falling fast, slanted */
+                int x = cg3(b, OP_(MAD), py, cg_c(b, 0.18f), px);
+                cgi2(b, OP_(MUL), x, cg_c(b, scale / 7.0f));
+                int y = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, 900.0f / scale), py);
+                cgi2(b, OP_(MUL), y, cg_c(b, scale / 70.0f));
+                int col = cg1(b, OP_(FLOOR), x);
+                int off = cg2(b, OP_(HASH2), col, cg_c(b, (float)L * 13.0f));
+                cgi2(b, OP_(ADD), y, off);
+                int fy = cg1(b, OP_(FRACT), y);
+                int fx = cg1(b, OP_(FRACT), x);
+                int on = cg2(b, OP_(HASH2), col, cg1(b, OP_(FLOOR), y));
+                int sel = cg3(b, OP_(SSTEP), cg_c(b, 1.0f - amt * 0.35f), cg_c(b, 1.0f), on);
+                int sx2 = cg2(b, OP_(SUB), fx, cg_c(b, 0.5f));
+                cg_op(b, OP_(ABS), sx2, sx2, 0, 0);
+                int lx = cg3(b, OP_(SSTEP), cg_c(b, 0.12f), cg_c(b, 0.0f), sx2);
+                int ly = cg3(b, OP_(SSTEP), cg_c(b, 0.0f), cg_c(b, 0.6f), fy);
+                cgi2(b, OP_(MUL), lx, ly);
+                cgi2(b, OP_(MUL), lx, sel);
+                cg_op(b, OP_(MAD), layer, lx, cg_c(b, 0.35f / scale), layer);
+                cg_f(b, x); cg_f(b, y); cg_f(b, col); cg_f(b, off); cg_f(b, fy); cg_f(b, fx); cg_f(b, on); cg_f(b, sel); cg_f(b, sx2); cg_f(b, lx); cg_f(b, ly);
+            } else {
+                /* flakes / embers / petals: drifting soft dots */
+                float cell = 38.0f / scale;
+                float fall = s->weather == B1U_WX_EMBERS ? -50.0f : (s->weather == B1U_WX_SNOW ? 45.0f : 60.0f);
+                int y = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, -fall / scale), py);
+                int sway = cg3(b, OP_(MAD), cg_u(B1U_U_TIME), cg_c(b, 0.9f), cg2(b, OP_(MUL), py, cg_c(b, 0.01f)));
+                cg_op(b, OP_(SIN), sway, sway, 0, 0);
+                int x = cg3(b, OP_(MAD), sway, cg_c(b, 12.0f), px);
+                cgi2(b, OP_(MUL), x, cg_c(b, 1.0f / cell));
+                cgi2(b, OP_(MUL), y, cg_c(b, 1.0f / cell));
+                int cxr = cg1(b, OP_(FLOOR), x), cyr = cg1(b, OP_(FLOOR), y);
+                cgi2(b, OP_(ADD), cxr, cg_c(b, (float)L * 31.0f));
+                int h = cg2(b, OP_(HASH2), cxr, cyr);
+                int h2 = cg2(b, OP_(HASH2), cyr, cxr);
+                int fx = cg1(b, OP_(FRACT), x), fy = cg1(b, OP_(FRACT), y);
+                int ox = cg3(b, OP_(MAD), h, cg_c(b, 0.6f), cg_c(b, 0.2f));
+                int oy = cg3(b, OP_(MAD), h2, cg_c(b, 0.6f), cg_c(b, 0.2f));
+                cgi2(b, OP_(SUB), fx, ox);
+                cgi2(b, OP_(SUB), fy, oy);
+                int d = cg2(b, OP_(LEN2), fx, fy);
+                float rad = 0.06f * scale * (s->weather == B1U_WX_PETALS ? 1.4f : 1.0f);
+                int dot = cg3(b, OP_(SSTEP), cg_c(b, rad), cg_c(b, rad * 0.4f), d);
+                int keep = cg3(b, OP_(SSTEP), cg_c(b, 1.0f - amt * 0.7f), cg_c(b, 1.0f), cg2(b, OP_(HASH2), cyr, cg2(b, OP_(ADD), cxr, cg_c(b, 7.0f))));
+                cgi2(b, OP_(MUL), dot, keep);
+                cg_op(b, OP_(MAD), layer, dot, cg_c(b, 0.9f / scale), layer);
+                cg_f(b, y); cg_f(b, sway); cg_f(b, x); cg_f(b, cxr); cg_f(b, cyr); cg_f(b, h); cg_f(b, h2); cg_f(b, fx); cg_f(b, fy); cg_f(b, ox); cg_f(b, oy); cg_f(b, d); cg_f(b, dot); cg_f(b, keep);
+            }
+        }
+        cg_op(b, OP_(SAT), layer, layer, 0, 0);
+        float wc[3] = {0.85f, 0.88f, 0.95f};
+        if (s->weather == B1U_WX_EMBERS) { wc[0] = 1.0f; wc[1] = 0.55f; wc[2] = 0.15f; }
+        if (s->weather == B1U_WX_PETALS) { wc[0] = 1.0f; wc[1] = 0.72f; wc[2] = 0.82f; }
+        if (s->weather == B1U_WX_SNOW) { wc[0] = 1.0f; wc[1] = 1.0f; wc[2] = 1.0f; }
+        cg_op(b, OP_(MIX), c.x, c.x, cg_c(b, wc[0]), layer);
+        cg_op(b, OP_(MIX), c.y, c.y, cg_c(b, wc[1]), layer);
+        cg_op(b, OP_(MIX), c.z, c.z, cg_c(b, wc[2]), layer);
+        cg_f(b, px); cg_f(b, py); cg_f(b, sc); cg_f(b, layer);
+    }
     /* ---- vignette + film grain ---- */
     if (s->vignette > 0.0f) {
         int dx = cg2(b, OP_(SUB), u, cg_c(b, 0.5f)), dy = cg2(b, OP_(SUB), v, cg_c(b, 0.5f));
@@ -1646,6 +1707,28 @@ int b1u_compile_3d(const b1u_scene *s, b1u_program *out, char *err, size_t errn)
     cx.b = &pb;
     cx.tmax = s->terrain == B1U_TER_NONE ? 120.0f : 260.0f;
     if (s->sky == B1U_SKY_SPACE) cx.tmax = 400.0f;
+    {
+        float ym = -1e9f;
+        if (s->terrain != B1U_TER_NONE) {
+            float k = s->terrain == B1U_TER_PLANE ? 0.0f : (s->terrain == B1U_TER_ISLANDS ? 2.2f : (s->terrain == B1U_TER_DUNES ? 1.7f : 1.15f));
+            ym = fmaxf(ym, s->terrain_height * k + 0.05f);
+        }
+        if (s->water) ym = fmaxf(ym, s->water_level + 0.05f);
+        for (int i = 0; i < s->nobjs; i++) {
+            const b1u_object *o = &s->objs[i];
+            if (o->dyn > 0) { ym = 1e9f; break; } /* host-driven: no static bound */
+            float ext = fmaxf(o->size[0], fmaxf(o->size[1], o->size[2]));
+            if (o->vary) ext *= 1.7f;
+            if (o->anim & B1U_ANIM_PULSE) ext *= 1.5f;
+            float dpiv = sqrtf((o->pos[0] - o->pivot[0]) * (o->pos[0] - o->pivot[0]) + (o->pos[1] - o->pivot[1]) * (o->pos[1] - o->pivot[1]) +
+                               (o->pos[2] - o->pivot[2]) * (o->pos[2] - o->pivot[2]));
+            float amp = (o->anim & (B1U_ANIM_BOB | B1U_ANIM_BOUNCE)) ? (o->anim_amp > 0 ? o->anim_amp : 0.3f) * 3.0f : 0.0f;
+            float top = (o->anim & (B1U_ANIM_SPIN | B1U_ANIM_SWAY)) ? o->pivot[1] + dpiv + ext : o->pos[1] + ext;
+            ym = fmaxf(ym, top + amp + 0.1f);
+        }
+        if (s->nfigures) ym = fmaxf(ym, s->arena_center[1] + 2.4f);
+        cx.ymax = ym > -1e8f ? ym : 1e9f;
+    }
     build_mats(&cx);
     int lab_main = b1u_pb_label(&pb), lab_lo = b1u_pb_label(&pb), lab_hi = b1u_pb_label(&pb);
     b1u_pb_jmp(&pb, OP_(JMP), 0, lab_main);

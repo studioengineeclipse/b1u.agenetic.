@@ -1,0 +1,4 @@
+# Grover search over 2^10 = 1024 states for index 777 (25 iterations, ~0.999 success)
+qubits 10
+grover marked=777
+shots 200

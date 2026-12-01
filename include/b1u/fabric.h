@@ -209,6 +209,7 @@ typedef struct {
     uint64_t stat_lane_ops;
     uint64_t stat_tile_instr;
     uint64_t stat_tiles_skipped_branch;
+    uint64_t stat_scalar_ops;   /* ops executed once thanks to uniformity tracking */
     double stat_ms;
 } b1u_fabric;
 
@@ -229,6 +230,7 @@ void b1u_fabric_write_plane(b1u_fabric *f, int plane, const float *src);
 float b1u_noise2(const uint8_t *perm, float x, float y);
 float b1u_noise3(const uint8_t *perm, float x, float y, float z);
 float b1u_fbm2(const uint8_t *perm, float x, float y, int oct);
+float b1u_fbm2f(const uint8_t *perm, float x, float y, float octaves); /* fractional octaves */
 float b1u_fbm3(const uint8_t *perm, float x, float y, float z, int oct);
 float b1u_worley2(uint32_t seed, float x, float y);
 float b1u_hash2f(uint32_t seed, float x, float y);

@@ -241,6 +241,7 @@ typedef struct {
     float color[3], color2[3];
     int mat;      /* material preset or -1 */
     int anim;
+    int unknown;   /* created from an unbound word */
     char word[32];
 } group_t;
 
@@ -375,7 +376,14 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             /* unknown word: provenance + seed perturbation; a noun after modifiers becomes a form */
             append_word(s->unbound, sizeof s->unbound, toks[i]);
             s->seed = b1u_mix64(s->seed ^ b1u_hash_str(toks[i]));
-            int looks_noun = (pend_color || pend_mat >= 0 || pend_count || pend_scale != 1.0f);
+            /* an unknown word directly before a known noun is a modifier ("sports car") */
+            int before_noun = 0;
+            if (i + 1 < nt) {
+                char n2[64];
+                const b1u_lex *nx = lookup_word(toks[i + 1], n2, sizeof n2);
+                before_noun = nx && (nx->cat == L_SHAPE || nx->cat == L_COMP || nx->cat == L_PERSON);
+            }
+            int looks_noun = !before_noun && (pend_color || pend_mat >= 0 || pend_count || pend_scale != 1.0f);
             if (looks_noun && P->ng < 24) {
                 group_t *g = &P->g[P->ng++];
                 memset(g, 0, sizeof *g);
@@ -388,6 +396,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
                 cp3(g->color2, pc2);
                 g->mat = pend_mat;
                 g->anim = pend_anim;
+                g->unknown = 1;
                 snprintf(g->word, sizeof g->word, "%s", toks[i]);
                 last_group = P->ng - 1;
                 since_group = 0;
@@ -418,14 +427,20 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             break;
         case L_SHAPE:
         case L_COMP:
+            if (last_group >= 0 && since_group == 1 && !pend_count && !pend_color &&
+                (P->g[last_group].kind == e->a || !strcmp(norm, "gate") || !strcmp(norm, "tree") ||
+                 !strcmp(norm, "building") || !strcmp(norm, "house") || !strcmp(norm, "tower"))) {
+                /* head noun of a compound already bound ("torii gate", "pine tree") */
+                since_group = 0;
+                break;
+            }
             if (P->ng < 24) {
                 group_t *g = &P->g[P->ng++];
                 memset(g, 0, sizeof *g);
                 g->kind = e->cat == L_SHAPE ? e->a : e->a;
                 g->count = pend_count ? pend_count : 1;
-                if (!pend_count && strlen(toks[i]) > 3 && toks[i][strlen(toks[i]) - 1] == 's' && e->cat == L_SHAPE &&
-                    strcmp(norm, toks[i]) != 0)
-                    g->count = 5; /* bare plural: "spheres" */
+                if (!pend_count && strlen(toks[i]) > 3 && toks[i][strlen(toks[i]) - 1] == 's' && strcmp(norm, toks[i]) != 0)
+                    g->count = e->cat == L_SHAPE ? 5 : 4; /* bare plural: "spheres", "mushrooms" */
                 g->scale = pend_scale;
                 g->has_color = pend_color;
                 cp3(g->color, pc);
@@ -471,6 +486,16 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_QUALITY: s->quality = e->a; break;
         case L_VOICE: s->voice = 1; break;
         default: break;
+        }
+    }
+    {
+        int known = 0;
+        for (int g = 0; g < P->ng; g++) known += !P->g[g].unknown;
+        if (known > 0 || P->fight || P->persons) {
+            int k = 0;
+            for (int g = 0; g < P->ng; g++)
+                if (!P->g[g].unknown) P->g[k++] = P->g[g];
+            P->ng = k;
         }
     }
     if (pend_mat >= 0) P->leftover_mat = pend_mat + 1;
@@ -627,7 +652,7 @@ static float build_group(b1u_scene *s, b1u_rng *r, const group_t *g, anchor_t A,
         }
         b1u_object *o = add_obj(s, B1U_SH_BOX, x, y0 + 2.2f * sc, z, 0.75f * sc, 2.2f * sc, 0.75f * sc, m);
         if (o) {
-            o->rep_n[0] = 5; o->rep_n[1] = 5;
+            o->rep_n[0] = 4; o->rep_n[1] = 4;
             o->rep_s[0] = 2.6f * sc; o->rep_s[1] = 2.6f * sc;
             o->vary = 1;
         }
@@ -920,6 +945,16 @@ static float build_group(b1u_scene *s, b1u_rng *r, const group_t *g, anchor_t A,
         rad = 2.0f * sc;
         break;
     }
+    case C_ROAD: {
+        int asphalt = add_mat(s, (float[]){0.16f, 0.16f, 0.17f}, 0.85f, 0, 0, B1U_PAT_STRIPES);
+        set3(s->mats[asphalt].albedo2, 0.16f, 0.16f, 0.17f);
+        b1u_object *rd = add_obj(s, B1U_SH_BOX, x, y0 + 0.02f, z, 3.0f, 0.04f, 60.0f, asphalt);
+        int paint = add_mat(s, (float[]){0.95f, 0.85f, 0.3f}, 0.6f, 0, 0, 0);
+        b1u_object *ln = add_obj(s, B1U_SH_BOX, x, y0 + 0.045f, z, 0.08f, 0.02f, 0.9f, paint);
+        if (ln) { ln->rep_n[1] = 30; ln->rep_s[1] = 3.0f; }
+        (void)rd;
+        return 3.0f;
+    }
     case C_CASTLE: {
         int m = group_material(s, r, g, (float[]){0.72f, 0.7f, 0.66f});
         if (g->mat < 0) { s->mats[m].pattern = B1U_PAT_NOISE; s->mats[m].pattern_scale = 3.0f; for (int i = 0; i < 3; i++) s->mats[m].albedo2[i] = s->mats[m].albedo[i] * 0.75f; }
@@ -1021,8 +1056,24 @@ static void layout(b1u_scene *s, parse_t *P) {
     typedef struct { int g; float scale; float rad; } inst_t;
     inst_t inst[96];
     int ni = 0;
+    /* environment composites (forest, city) become the surroundings, not row members */
+    int nsubject = 0;
+    for (int gi = 0; gi < P->ng; gi++)
+        if (P->g[gi].kind != C_FOREST && P->g[gi].kind != C_CITY && P->g[gi].kind != C_ROAD) nsubject++;
+    for (int gi = 0; gi < P->ng && nsubject > 0; gi++) {
+        group_t *g = &P->g[gi];
+        if (g->kind != C_FOREST && g->kind != C_CITY && g->kind != C_ROAD) continue;
+        anchor_t A;
+        A.x = 0;
+        A.z = g->kind == C_FOREST ? -15.0f : (g->kind == C_ROAD ? 0.0f : -22.0f);
+        A.ground = b1u_terrain_height(s, perm, A.x, A.z);
+        A.scale = g->scale;
+        build_group(s, &r, g, A, 99, speed);
+        g->count = 0; /* consumed */
+    }
     for (int gi = 0; gi < P->ng; gi++) {
         group_t *g = &P->g[gi];
+        if (g->count == 0) continue;
         int big = g->kind == C_CITY || g->kind == C_FOREST || g->kind == C_PYRAMIDS || g->kind == C_PILLARS;
         int n = big ? 1 : g->count;
         if (n > 24) n = 24;
@@ -1085,6 +1136,7 @@ static void layout(b1u_scene *s, parse_t *P) {
         A.scale = inst[i].scale;
         int o0 = s->nobjs;
         float rad = build_group(s, &r, &P->g[inst[i].g], A, i, speed);
+        if (nsubject > 0 && (P->g[inst[i].g].kind == C_FOREST || P->g[inst[i].g].kind == C_CITY)) continue;
         for (int k = o0; k < s->nobjs; k++) {
             const b1u_object *o = &s->objs[k];
             float ext = fmaxf(o->size[0], fmaxf(o->size[1], o->size[2]));
@@ -1161,6 +1213,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
         if (s->style == B1U_STYLE_NOIR) { s->motion.naccent = 1; set3(s->motion.accent[0], 0.85f, 0.85f, 0.85f); }
         if (P.speed > 0) { s->motion.energy = b1u_clampf(s->motion.energy * P.speed, 0.1f, 1.0f); s->tempo *= P.speed > 1 ? 1.15f : 0.85f; }
         s->music_mode = (int)(b1u_rng_next(&r) % 4);
+        if (s->tempo == 112.0f) s->tempo = 104.0f + (float)(b1u_rng_next(&r) % 29);
         s->music_energy = s->motion.energy > 0.7f ? 3 : (s->motion.energy > 0.45f ? 2 : 1);
         s->duration = 10.0f;
         s->fps = 30.0f;
@@ -1266,6 +1319,23 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     }
     if (s->terrain == B1U_TER_PLANE && !s->nfigures && s->sky != B1U_SKY_STUDIO && P.ng > 0 && !P.ter_set) {
         /* objects on a soft studio-like ground unless a landscape was requested */
+    }
+    int outdoor = 0;
+    for (int gi = 0; gi < P.ng; gi++) {
+        int k = P.g[gi].kind;
+        if (k == C_FOREST || k == C_CITY || k == C_TREE || k == C_PINE || k == C_PALM || k == C_HOUSE || k == C_CASTLE ||
+            k == C_LIGHTHOUSE || k == C_TORII || k == C_PAGODA || k == C_WINDMILL || k == C_PYRAMIDS || k == C_BRIDGE ||
+            k == C_FLOWER || k == C_MUSHROOM || k == C_SNOWMAN || k == C_ROCKS || k == C_BOAT || k == C_CAR || k == C_ROAD)
+            outdoor = 1;
+    }
+    if (outdoor && s->terrain == B1U_TER_NONE && s->sky != B1U_SKY_SPACE) {
+        s->terrain = B1U_TER_HILLS;
+        s->terrain_height = 0.8f;
+        s->terrain_scale = 0.05f;
+        float base[3] = {0.36f, 0.52f, 0.24f};
+        if (P.snow) set3(base, 0.92f, 0.94f, 0.98f);
+        if (s->sky == B1U_SKY_SUNSET) set3(base, 0.45f, 0.48f, 0.25f);
+        s->terrain_mat = add_mat(s, base, 0.9f, 0, 0, 0);
     }
     if (P.ng > 0 && s->terrain == B1U_TER_NONE && s->sky != B1U_SKY_SPACE) {
         s->terrain = B1U_TER_PLANE;

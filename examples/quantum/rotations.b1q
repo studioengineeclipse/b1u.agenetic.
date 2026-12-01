@@ -1,0 +1,9 @@
+# parameterised gates and a mid-circuit measurement
+qubits 3
+ry(pi/3) 0
+rx(-pi/4) 1
+cp(pi/2) 0 1
+u3(0.4 1.1 -0.7) 2
+ccx 0 1 2
+measure 0
+shots 1000

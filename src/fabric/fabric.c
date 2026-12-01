@@ -368,34 +368,39 @@ float b1u_noise3(const uint8_t *perm, float x, float y, float z) {
                  w);
 }
 
-float b1u_fbm2(const uint8_t *perm, float x, float y, int oct) {
-    if (oct < 1) oct = 1;
-    if (oct > 10) oct = 10;
-    float sum = 0, amp = 0.5f, norm = 0;
+/* fBm with a fractional octave count (smooth LOD). Partial sums are NOT renormalised, so
+ * dropping far-away octaves removes detail without changing the large-scale shape. */
+float b1u_fbm2f(const uint8_t *perm, float x, float y, float octf) {
+    if (octf < 1.0f) octf = 1.0f;
+    if (octf > 10.0f) octf = 10.0f;
+    int oct = (int)octf;
+    float frac = octf - (float)oct;
+    float sum = 0, amp = 0.5f;
     for (int i = 0; i < oct; i++) {
         sum += amp * b1u_noise2(perm, x, y);
-        norm += amp;
         float nx = 0.8f * x - 0.6f * y, ny = 0.6f * x + 0.8f * y;
         x = nx * 2.02f + 17.13f;
         y = ny * 2.02f + 9.71f;
         amp *= 0.5f;
     }
-    return sum / norm;
+    if (frac > 0.0f) sum += frac * amp * b1u_noise2(perm, x, y);
+    return sum;
 }
+
+float b1u_fbm2(const uint8_t *perm, float x, float y, int oct) { return b1u_fbm2f(perm, x, y, (float)oct); }
 
 float b1u_fbm3(const uint8_t *perm, float x, float y, float z, int oct) {
     if (oct < 1) oct = 1;
     if (oct > 10) oct = 10;
-    float sum = 0, amp = 0.5f, norm = 0;
+    float sum = 0, amp = 0.5f;
     for (int i = 0; i < oct; i++) {
         sum += amp * b1u_noise3(perm, x, y, z);
-        norm += amp;
         x = x * 2.03f + 11.7f;
         y = y * 2.03f + 3.1f;
         z = z * 2.03f + 7.9f;
         amp *= 0.5f;
     }
-    return sum / norm;
+    return sum;
 }
 
 static inline uint32_t hcell(uint32_t seed, int32_t x, int32_t y, int32_t z) {
@@ -437,10 +442,12 @@ typedef struct {
     int pidx[B1U_LANES];
     int lx[B1U_LANES], ly[B1U_LANES];
     uint8_t valid[B1U_LANES];
+    uint8_t uni[B1U_NREG];
+    uint64_t *prof; /* per-pc vector-op counters when profiling */
     int k[B1U_NK];
     int cs[B1U_CALLDEPTH];
     int csp;
-    uint64_t lane_ops, tile_instr, skipped;
+    uint64_t lane_ops, scalar_ops, tile_instr, skipped;
 } exec_ctx;
 
 typedef struct {
@@ -456,43 +463,58 @@ typedef struct {
 #define SV(s) (sc[(s)-B1U_SLOT_UNIFORM])
 #define FOR_LANES for (int i = 0; i < B1U_LANES; i++)
 
+/*
+ * Uniformity tracking (scalarisation): every register carries a flag saying whether all
+ * 256 lanes hold the same value. Ops whose operands are all uniform (constants, uniforms,
+ * or uniform registers) execute once instead of 256 times; only lane 0 is stored. This is
+ * an exact optimisation — results are bit-identical to full-lane execution.
+ */
+#define ISU(s) ((s) >= B1U_SLOT_UNIFORM || c->uni[s])
+#define UV(s) ((s) >= B1U_SLOT_UNIFORM ? SV(s) : R[s][0])
+#define SETU(d, v) do { float v__ = (v); R[d][0] = v__; c->uni[d] = 1; c->scalar_ops++; } while (0)
+#define SETV(d) do { c->uni[d] = 0; c->lane_ops += B1U_LANES; } while (0)
+
 #define BIN(EXPR)                                                                    \
     do {                                                                             \
+        const int au = ISU(in->a), bu = ISU(in->b);                                  \
         float *D = R[in->dst];                                                       \
-        if (in->a < B1U_SLOT_UNIFORM && in->b < B1U_SLOT_UNIFORM) {                  \
+        if (au && bu) {                                                              \
+            const float x = UV(in->a), y = UV(in->b);                                \
+            SETU(in->dst, (EXPR));                                                   \
+        } else if (!au && !bu) {                                                     \
             const float *A = R[in->a], *B = R[in->b];                                \
             FOR_LANES { float x = A[i], y = B[i]; D[i] = (EXPR); }                  \
-        } else if (in->a < B1U_SLOT_UNIFORM) {                                       \
+            SETV(in->dst);                                                           \
+        } else if (!au) {                                                            \
             const float *A = R[in->a];                                               \
-            const float y = SV(in->b);                                               \
+            const float y = UV(in->b);                                               \
             FOR_LANES { float x = A[i]; D[i] = (EXPR); }                            \
-        } else if (in->b < B1U_SLOT_UNIFORM) {                                       \
-            const float x = SV(in->a);                                               \
+            SETV(in->dst);                                                           \
+        } else {                                                                     \
+            const float x = UV(in->a);                                               \
             const float *B = R[in->b];                                               \
             FOR_LANES { float y = B[i]; D[i] = (EXPR); }                            \
-        } else {                                                                     \
-            const float x = SV(in->a), y = SV(in->b);                                \
-            const float v = (EXPR);                                                  \
-            FOR_LANES D[i] = v;                                                      \
+            SETV(in->dst);                                                           \
         }                                                                            \
     } while (0)
 
 #define UN(EXPR)                                                                     \
     do {                                                                             \
         float *D = R[in->dst];                                                       \
-        if (in->a < B1U_SLOT_UNIFORM) {                                              \
+        if (ISU(in->a)) {                                                            \
+            const float x = UV(in->a);                                               \
+            SETU(in->dst, (EXPR));                                                   \
+        } else {                                                                     \
             const float *A = R[in->a];                                               \
             FOR_LANES { float x = A[i]; D[i] = (EXPR); }                            \
-        } else {                                                                     \
-            const float x = SV(in->a);                                               \
-            const float v = (EXPR);                                                  \
-            FOR_LANES D[i] = v;                                                      \
+            SETV(in->dst);                                                           \
         }                                                                            \
     } while (0)
 
+/* vector view of any operand: uniform registers / scalars are splatted into scratch */
 static inline const float *vec_opnd(exec_ctx *c, const float *sc, int slot, int which) {
-    if (slot < B1U_SLOT_UNIFORM) return c->r[slot];
-    float v = SV(slot);
+    if (slot < B1U_SLOT_UNIFORM && !c->uni[slot]) return c->r[slot];
+    float v = slot < B1U_SLOT_UNIFORM ? c->r[slot][0] : SV(slot);
     float *s = c->splat[which];
     FOR_LANES s[i] = v;
     return s;
@@ -500,11 +522,17 @@ static inline const float *vec_opnd(exec_ctx *c, const float *sc, int slot, int 
 
 #define TRI(EXPR)                                                                    \
     do {                                                                             \
-        const float *A = vec_opnd(c, sc, in->a, 0);                                  \
-        const float *B = vec_opnd(c, sc, in->b, 1);                                  \
-        const float *C = vec_opnd(c, sc, in->c, 2);                                  \
-        float *D = R[in->dst];                                                       \
-        FOR_LANES { float x = A[i], y = B[i], z = C[i]; D[i] = (EXPR); }            \
+        if (ISU(in->a) && ISU(in->b) && ISU(in->c)) {                                \
+            const float x = UV(in->a), y = UV(in->b), z = UV(in->c);                 \
+            SETU(in->dst, (EXPR));                                                   \
+        } else {                                                                     \
+            const float *A = vec_opnd(c, sc, in->a, 0);                              \
+            const float *B = vec_opnd(c, sc, in->b, 1);                              \
+            const float *C = vec_opnd(c, sc, in->c, 2);                              \
+            float *D = R[in->dst];                                                   \
+            FOR_LANES { float x = A[i], y = B[i], z = C[i]; D[i] = (EXPR); }        \
+            SETV(in->dst);                                                           \
+        }                                                                            \
     } while (0)
 
 static inline float f_sstep(float e0, float e1, float x) {
@@ -524,6 +552,20 @@ static int set_err(run_state *rs, const char *msg, int pc) {
     }
     pthread_mutex_unlock(&rs->err_mu);
     return -1;
+}
+
+static inline float sample_plane(const float *P, int W, int H, float u, float v) {
+    float x = u * (float)W - 0.5f, y = v * (float)H - 0.5f;
+    float fx = floorf(x), fy = floorf(y);
+    float ax = x - fx, ay = y - fy;
+    int x0 = (int)fx, y0 = (int)fy, x1 = x0 + 1, y1 = y0 + 1;
+    x0 = x0 < 0 ? 0 : (x0 >= W ? W - 1 : x0);
+    x1 = x1 < 0 ? 0 : (x1 >= W ? W - 1 : x1);
+    y0 = y0 < 0 ? 0 : (y0 >= H ? H - 1 : y0);
+    y1 = y1 < 0 ? 0 : (y1 >= H ? H - 1 : y1);
+    float a = P[y0 * W + x0], b = P[y0 * W + x1], cc = P[y1 * W + x0], d = P[y1 * W + x1];
+    float top = a + (b - a) * ax, bot = cc + (d - cc) * ax;
+    return top + (bot - top) * ay;
 }
 
 #define TILE_BUDGET 50000000ULL
@@ -546,15 +588,18 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
     float(*R)[B1U_LANES] = c->r;
     /* ISA guarantee: every register reads 0 at the start of a pass on every tile, so output
      * never depends on which tile a worker processed before (determinism across thread
-     * counts). B1U_POISON=1 fills with NaN instead to expose read-before-write bugs. */
+     * counts). With uniformity tracking that is just "uniform 0". B1U_POISON=1 fills with
+     * NaN instead to expose read-before-write bugs. */
     {
         static int poison = -1;
         if (poison < 0) poison = getenv("B1U_POISON") != NULL;
         if (poison) {
             float nanv = nanf("");
             for (int r = 0; r < B1U_NREG; r++) FOR_LANES R[r][i] = nanv;
+            memset(c->uni, 0, sizeof c->uni);
         } else {
-            memset(c->r, 0, sizeof c->r);
+            for (int r = 0; r < B1U_NREG; r++) R[r][0] = 0.0f;
+            memset(c->uni, 1, sizeof c->uni);
         }
     }
     memset(c->k, 0, sizeof c->k);
@@ -568,6 +613,7 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
         if (++budget > TILE_BUDGET) return set_err(rs, "instruction budget exceeded (runaway loop?)", pc);
         const b1u_ins *in = &p->code[pc];
         c->tile_instr++;
+        if (c->prof) c->prof[pc]++;
         int next = pc + 1;
         switch (in->op) {
         case B1U_OP_NOP: break;
@@ -588,6 +634,7 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
             case B1U_ATTR_LANE: FOR_LANES D[i] = (float)i; break;
             default: return set_err(rs, "unknown ATTR index", pc);
             }
+            SETV(in->dst);
             break;
         }
         case B1U_OP_ADD: BIN(x + y); break;
@@ -638,8 +685,18 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
         case B1U_OP_NOISE3: TRI(b1u_noise3(perm, x, y, z)); break;
         case B1U_OP_HASH3: TRI(b1u_hash3f(hseed, x, y, z)); break;
         case B1U_OP_FBM2: {
-            int oct = (int)(in->c < B1U_SLOT_UNIFORM ? R[in->c][0] : SV(in->c));
-            BIN(b1u_fbm2(perm, x, y, oct));
+            /* octave operand may be a per-lane register (distance-based LOD) */
+            if (ISU(in->c)) {
+                const float oct = UV(in->c);
+                BIN(b1u_fbm2f(perm, x, y, oct));
+            } else {
+                const float *A = vec_opnd(c, sc, in->a, 0);
+                const float *B = vec_opnd(c, sc, in->b, 1);
+                const float *O = R[in->c];
+                float *D = R[in->dst];
+                FOR_LANES D[i] = b1u_fbm2f(perm, A[i], B[i], O[i]);
+                SETV(in->dst);
+            }
             break;
         }
         case B1U_OP_FBM3: TRI(b1u_fbm3(perm, x, y, z, 5)); break;
@@ -647,17 +704,19 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
             const float *P = f->planes[in->a];
             float *D = R[in->dst];
             FOR_LANES D[i] = P[c->pidx[i]];
+            SETV(in->dst);
             break;
         }
         case B1U_OP_STP: {
             float *P = f->planes[in->dst];
-            if (in->a < B1U_SLOT_UNIFORM) {
+            if (!ISU(in->a)) {
                 const float *A = R[in->a];
                 FOR_LANES if (c->valid[i]) P[c->pidx[i]] = A[i];
             } else {
-                float v = SV(in->a);
+                float v = UV(in->a);
                 FOR_LANES if (c->valid[i]) P[c->pidx[i]] = v;
             }
+            c->lane_ops += B1U_LANES;
             break;
         }
         case B1U_OP_LDN: {
@@ -670,36 +729,38 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
                 y = y < 0 ? 0 : (y >= H ? H - 1 : y);
                 D[i] = P[y * W + x];
             }
+            SETV(in->dst);
             break;
         }
         case B1U_OP_GATHER: {
             const float *P = f->planes[in->a];
-            const float *I = vec_opnd(c, sc, in->b, 0);
-            float *D = R[in->dst];
             const int N = W * H;
-            FOR_LANES {
-                int k = (int)floorf(I[i]);
+            if (ISU(in->b)) {
+                int k = (int)floorf(UV(in->b));
                 k = k < 0 ? 0 : (k >= N ? N - 1 : k);
-                D[i] = P[k];
+                SETU(in->dst, P[k]);
+            } else {
+                const float *I = R[in->b];
+                float *D = R[in->dst];
+                FOR_LANES {
+                    int k = (int)floorf(I[i]);
+                    k = k < 0 ? 0 : (k >= N ? N - 1 : k);
+                    D[i] = P[k];
+                }
+                SETV(in->dst);
             }
             break;
         }
         case B1U_OP_SAMPLE: {
             const float *P = f->planes[in->a];
-            const float *U = vec_opnd(c, sc, in->b, 0);
-            const float *V = vec_opnd(c, sc, in->c, 1);
-            float *D = R[in->dst];
-            FOR_LANES {
-                float x = U[i] * (float)W - 0.5f, y = V[i] * (float)H - 0.5f;
-                float fx = floorf(x), fy = floorf(y);
-                float ax = x - fx, ay = y - fy;
-                int x0 = (int)fx, y0 = (int)fy, x1 = x0 + 1, y1 = y0 + 1;
-                x0 = x0 < 0 ? 0 : (x0 >= W ? W - 1 : x0);
-                x1 = x1 < 0 ? 0 : (x1 >= W ? W - 1 : x1);
-                y0 = y0 < 0 ? 0 : (y0 >= H ? H - 1 : y0);
-                y1 = y1 < 0 ? 0 : (y1 >= H ? H - 1 : y1);
-                float a = P[y0 * W + x0], b = P[y0 * W + x1], cc = P[y1 * W + x0], d = P[y1 * W + x1];
-                D[i] = (a + (b - a) * ax) + ((cc + (d - cc) * ax) - (a + (b - a) * ax)) * ay;
+            if (ISU(in->b) && ISU(in->c)) {
+                SETU(in->dst, sample_plane(P, W, H, UV(in->b), UV(in->c)));
+            } else {
+                const float *U = vec_opnd(c, sc, in->b, 0);
+                const float *V = vec_opnd(c, sc, in->c, 1);
+                float *D = R[in->dst];
+                FOR_LANES D[i] = sample_plane(P, W, H, U[i], V[i]);
+                SETV(in->dst);
             }
             break;
         }
@@ -707,11 +768,11 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
         case B1U_OP_JANY:
         case B1U_OP_JNONE: {
             int any = 0;
-            if (in->a < B1U_SLOT_UNIFORM) {
+            if (!ISU(in->a)) {
                 const float *A = R[in->a];
                 FOR_LANES if (c->valid[i] && A[i] > 0.0f) { any = 1; break; }
             } else {
-                any = SV(in->a) > 0.0f;
+                any = UV(in->a) > 0.0f;
             }
             if ((in->op == B1U_OP_JANY) == (any != 0)) {
                 next = in->b;
@@ -734,9 +795,6 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
             break;
         default: return set_err(rs, "invalid opcode", pc);
         }
-        if (in->op != B1U_OP_JMP && in->op != B1U_OP_JANY && in->op != B1U_OP_JNONE && in->op != B1U_OP_KSET &&
-            in->op != B1U_OP_LOOP && in->op != B1U_OP_CALL && in->op != B1U_OP_RET && in->op != B1U_OP_NOP)
-            c->lane_ops += B1U_LANES;
         pc = next;
     }
 }
@@ -905,8 +963,11 @@ int b1u_fabric_run(b1u_fabric *f, const b1u_program *p, char *err, size_t errn) 
     pthread_mutex_init(&rs.err_mu, NULL);
 
     b1u_pool *pl = f->pool;
+    static int profiling = -1;
+    if (profiling < 0) profiling = getenv("B1U_PROFILE") != NULL;
     for (int i = 0; i <= pl->nworkers; i++) {
-        pl->ctx[i]->lane_ops = pl->ctx[i]->tile_instr = pl->ctx[i]->skipped = 0;
+        pl->ctx[i]->lane_ops = pl->ctx[i]->scalar_ops = pl->ctx[i]->tile_instr = pl->ctx[i]->skipped = 0;
+        pl->ctx[i]->prof = profiling ? b1u_xcalloc((size_t)p->ncode, sizeof(uint64_t)) : NULL;
     }
     int ntiles = f->tiles_x * f->tiles_y;
     int seg_start = 0;
@@ -920,13 +981,43 @@ int b1u_fabric_run(b1u_fabric *f, const b1u_program *p, char *err, size_t errn) 
             seg_start = pc + 1;
         }
     }
-    f->stat_lane_ops = f->stat_tile_instr = f->stat_tiles_skipped_branch = 0;
+    f->stat_lane_ops = f->stat_tile_instr = f->stat_tiles_skipped_branch = f->stat_scalar_ops = 0;
     for (int i = 0; i <= pl->nworkers; i++) {
         f->stat_lane_ops += pl->ctx[i]->lane_ops;
+        f->stat_scalar_ops += pl->ctx[i]->scalar_ops;
         f->stat_tile_instr += pl->ctx[i]->tile_instr;
         f->stat_tiles_skipped_branch += pl->ctx[i]->skipped;
     }
     f->stat_ms = b1u_now_ms() - t0;
+    if (profiling) {
+        /* aggregate per-pc execution counts and report the hottest instructions */
+        uint64_t *tot = b1u_xcalloc((size_t)p->ncode, sizeof(uint64_t));
+        for (int i = 0; i <= pl->nworkers; i++) {
+            for (int k = 0; k < p->ncode; k++) tot[k] += pl->ctx[i]->prof[k];
+            free(pl->ctx[i]->prof);
+            pl->ctx[i]->prof = NULL;
+        }
+        uint64_t all = 0;
+        for (int k = 0; k < p->ncode; k++) all += tot[k];
+        fprintf(stderr, "B1U profile: %d instructions, %llu tile-instructions executed, %.1f ms\n", p->ncode,
+                (unsigned long long)all, f->stat_ms);
+        /* coarse histogram over 32 program regions */
+        int nb = 32, span = (p->ncode + nb - 1) / nb;
+        for (int bkt = 0; bkt < nb; bkt++) {
+            uint64_t sum = 0;
+            for (int k = bkt * span; k < (bkt + 1) * span && k < p->ncode; k++) sum += tot[k];
+            if (sum * 100 >= all) fprintf(stderr, "  pc %5d-%5d: %5.1f%%\n", bkt * span, (bkt + 1) * span - 1, 100.0 * (double)sum / (double)all);
+        }
+        for (int t = 0; t < 12; t++) {
+            int best = -1;
+            for (int k = 0; k < p->ncode; k++)
+                if (tot[k] && (best < 0 || tot[k] > tot[best])) best = k;
+            if (best < 0) break;
+            fprintf(stderr, "  hot pc %5d %-7s x%llu\n", best, b1u_ops[p->code[best].op].name, (unsigned long long)tot[best]);
+            tot[best] = 0;
+        }
+        free(tot);
+    }
     int rc = 0;
     if (atomic_load(&rs.failed)) {
         snprintf(err, errn, "run: %s", rs.err);

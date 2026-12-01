@@ -1,0 +1,38 @@
+; plasma.b1a — a hand-written B1U atom program (render with:  b1u video --program examples/asm/plasma.b1a)
+; Every atom computes its own colour from its coordinates, time and seeded noise.
+.seed 2026
+.planes 4
+.meta title "plasma"
+    attr  r0, 5              ; sx: centred, aspect-correct x
+    attr  r1, 6              ; sy
+    mul   r2, @time, #0.35
+    ; domain warp: q = p + fbm(p + t)
+    add   r3, r0, r2
+    fbm2  r4, r3, r1, #5
+    sub   r5, r1, r2
+    fbm2  r6, r0, r5, #5
+    mad   r7, r4, #1.6, r0
+    mad   r8, r6, #1.6, r1
+    len2  r9, r7, r8
+    mul   r10, r9, #6.0
+    sub   r10, r10, @time
+    sin   r11, r10
+    mad   r11, r11, #0.5, #0.5     ; 0..1 bands
+    ; palette: cosine ramp
+    mul   r12, r11, #6.2831853
+    cos   r13, r12
+    add   r14, r12, #2.1
+    cos   r14, r14
+    add   r15, r12, #4.2
+    cos   r15, r15
+    mad   r13, r13, #0.45, #0.55
+    mad   r14, r14, #0.45, #0.5
+    mad   r15, r15, #0.4, #0.55
+    ; beat pulse from the music clock
+    mad   r16, @kick, #0.12, #0.9
+    mul   r13, r13, r16
+    mul   r14, r14, r16
+    mul   r15, r15, r16
+    stp   0, r13
+    stp   1, r14
+    stp   2, r15

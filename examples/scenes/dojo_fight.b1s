@@ -1,0 +1,75 @@
+b1u-scene 1
+seed 5654236758637069541
+prompt "two fighters duel in a dojo anime"
+mode 3d
+style cel
+sky sunset
+sky_zenith 0.219999999,0.25,0.550000012
+sky_horizon 1,0.550000012,0.300000012
+sun_color 1,0.620000005,0.319999993
+sun_dir -0.550000012,0.119999997,-0.819999993
+ambient 0.449999988,0.379999995,0.5
+sun_size 0.00150000001
+sun_intensity 2.5999999
+cloud_cover 0.449999988
+cloud_speed 0.0399999991
+stars 0
+aurora 0
+moon 0
+fog_density 0.00600000005
+fog_color 0.850000024,0.550000012,0.449999988
+weather none
+weather_amount 0
+terrain plane
+terrain_height 2
+terrain_scale 0.0799999982
+terrain_mat 0
+water 0
+water_level 0
+water_color 0.0500000007,0.25,0.349999994
+snow_line 1000
+cel_bands 3
+outline 1
+grain 0.0120000001
+vignette 0.25
+saturation 1.14999998
+contrast 1.04999995
+exposure 1
+bloom 0.300000012
+pixel_size 4
+ink_color 0.0799999982,0.0700000003,0.100000001
+paper_color 0.949999988,0.920000017,0.850000024
+cam_motion orbit
+cam_pos 0.699055731,2.85810232,6.1716156
+cam_target 0,0.839999974,0
+fov 50
+cam_speed 0.5
+cam_dist 1
+cam_height 18
+shake 0
+nfigures 2
+arena_center 0,0,0
+duration 10
+fps 30
+quality 1
+tempo 150
+music_mode 1
+music_energy 3
+voice 0
+voice_text ""
+bound "two fighters duel a dojo anime"
+unbound ""
+motion.bg 0.959999979,0.939999998,0.889999986
+motion.ink 0.0900000036,0.0900000036,0.109999999
+motion.accent 0.600000024,0.879999995,0.779999971,0.75999999,0.689999998,0.949999988,0.980000019,0.699999988,0.779999971,1,0.779999971,0.620000005
+motion.naccent 4
+motion.family_mask 0
+motion.density 0.550000012
+motion.energy 0.600000024
+motion.depth25 0.600000024
+motion.grain 0.0350000001
+mat albedo=0.620000005,0.449999988,0.280000001 albedo2=0.433999985,0.314999998,0.195999995 rough=0.550000012 metal=0 emit=0 pattern_scale=1.5 pattern=wood
+mat albedo=0.349999994,0.119999997,0.0799999982 albedo2=0.122499995,0.0419999994,0.027999999 rough=0.600000024 metal=0 emit=0 pattern_scale=1 pattern=solid
+obj shape=cylinder pos=-6,2,-5 size=0.25,2,0 rot=0,0,0 pivot=-6,2,-5 mat=1 anim=0 anim_speed=0 anim_amp=0 phase=0 rep_n=3,0 rep_s=4,0 round=0 smooth=0 vary=0 sparse=0 density=0 dyn=0
+fig skin=0.949999988,0.75999999,0.620000005 cloth=0.601293504,0.75,0.262500018 cloth2=0.181309074,0.25,0.162499994 hair=0.600000024,0.150000006,0.100000001 height=1.84862733
+fig skin=0.980000019,0.819999993,0.699999988 cloth=0.262500018,0.75,0.576375425 cloth2=0.162499994,0.239163369,0.25 hair=0.150000006,0.200000003,0.449999988 height=1.76689696

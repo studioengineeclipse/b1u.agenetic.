@@ -310,7 +310,7 @@ static void build_state(const b1u_scene *sc, int phrase, const state_t *prev, st
     if (cam == 0) st->gscale = frand(&r, 1.05f, 1.35f);
     else if (cam == 1) st->gscale = frand(&r, 0.8f, 0.95f);
     else st->gscale = 1.0f;
-    float dens = M->density * (0.55f + 0.6f * energy);
+    float dens = M->density * (0.75f + 0.5f * energy);
     int budget = 2 + (int)(dens * (NS - 4));
     if (budget > NS - 1) budget = NS - 1;
     float depth = M->depth25 * frand(&r, 0.04f, 0.1f);
@@ -526,6 +526,8 @@ static void build_state(const b1u_scene *sc, int phrase, const state_t *prev, st
         break;
     }
     }
+    /* every slot a layout used is visible */
+    for (int i = 1; i < ts; i++) st->s[i].p[MS_A] = 1.0f;
     /* rare flips: a 2D panel reveals thickness by turning */
     for (int i = 1; i < ts; i++)
         if (b1u_rng_unit(&r) < 0.08f + 0.1f * energy) st->s[i].p[MS_FLIP] = -1.0f;
@@ -575,8 +577,9 @@ void b1u_animate_motion(const b1u_scene *sc, b1u_fabric *f, float t, int frame) 
     U[B1U_U_ENERGY] = ms.energy;
     U[B1U_U_SECTION] = (float)ms.section;
     float bar_len = 240.0f / (ms.bpm > 0 ? ms.bpm : 120.0f);
-    float phrase_len = bar_len * (sc->motion.energy > 0.75f ? 1.0f : 2.0f);
-    if (phrase_len < 0.8f) phrase_len *= 2.0f;
+    float beat_len = bar_len / 4.0f;
+    float phrase_len = bar_len * (sc->motion.energy > 0.85f ? 0.5f : 1.0f);
+    if (phrase_len < 0.9f) phrase_len *= 2.0f;
     int k = (int)floorf(t / phrase_len);
     if (k < 0) k = 0;
     float local = t - (float)k * phrase_len;
@@ -627,6 +630,39 @@ void b1u_animate_motion(const b1u_scene *sc, b1u_fabric *f, float t, int frame) 
         if (a->p[MS_FLIP] != b->p[MS_FLIP]) {
             float th = ease_apply(1, x) * B1U_PI;
             out[MS_FLIP] = a->p[MS_FLIP] > 0 ? cosf(th) : -cosf(th);
+        }
+        /* beat-level micro operations between phrase morphs: nudge, snap-rotate, pop, flip,
+         * colour swap. Each is a step event with expo-out easing (crisp stops, no blur). */
+        if (b->p[MS_A] > 0.0f && i > 0) {
+            int nb = (int)(phrase_len / beat_len + 0.5f);
+            for (int j = 1; j < nb; j++) {
+                float tj = (float)j * beat_len;
+                if (local < tj) break;
+                uint32_t hsh = b1u_hash_u32((uint32_t)(sc->seed ^ (uint64_t)(k * 131 + j * 17 + i * 7919)));
+                float pr = (float)(hsh & 0xFFFF) / 65535.0f;
+                if (pr > 0.18f + 0.4f * ms.energy * sc->motion.energy) continue;
+                float u = ease_apply(0, (local - tj) / (beat_len * 0.55f));
+                int op = (int)((hsh >> 16) % 5);
+                float dir = (hsh >> 21) & 1 ? 1.0f : -1.0f;
+                switch (op) {
+                case 0: out[MS_X] += dir * u * (0.06f + 0.5f * b->p[MS_W]); break;
+                case 1: out[MS_Y] += dir * u * (0.06f + 0.5f * b->p[MS_H]); break;
+                case 2: out[MS_ROT] += dir * u * (b->p[MS_ROUND] > 0.9f ? 0.0f : 1.5708f); break;
+                case 3: {
+                    float pop = 1.0f + 0.35f * sinf(B1U_PI * b1u_saturate((local - tj) / (beat_len * 0.5f)));
+                    out[MS_W] *= pop;
+                    out[MS_H] *= pop;
+                    break;
+                }
+                default:
+                    if (u > 0.5f) {
+                        int na = sc->motion.naccent > 0 ? sc->motion.naccent : 1;
+                        const float *ac = sc->motion.accent[(hsh >> 8) % (uint32_t)na];
+                        out[MS_R] = ac[0]; out[MS_G] = ac[1]; out[MS_B] = ac[2];
+                    }
+                    break;
+                }
+            }
         }
         /* within-phrase life: drift, orbit, wave, beat pulse */
         float lt = local;
