@@ -51,6 +51,7 @@ int b1u_engine_set_scene(b1u_engine *e, const b1u_scene *s, char *err, size_t er
     int rc = s->mode == B1U_MODE_MOTION  ? b1u_compile_motion(s, &np, err, errn)
              : s->mode == B1U_MODE_PAINT ? b1u_compile_paint(s, &np, err, errn)
                                          : b1u_compile_3d(s, &np, err, errn);
+    if (rc == 0 && s->finish) rc = b1u_finish_append(s, &np, err, errn);
     if (rc != 0) {
         b1u_program_free(&np);
         return rc;

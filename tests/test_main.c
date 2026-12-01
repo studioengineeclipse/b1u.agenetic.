@@ -871,6 +871,58 @@ static void test_trace(void) {
     b1u_engine_free(e);
 }
 
+static void test_finish(void) {
+    section("STROKE finish: oil strokes and sketch over any compiler, verified, thread-invariant");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "two fighters duel in a dojo oil painting", 3);
+    CHECK(s->finish == B1U_FINISH_OIL, "oil painting -> oil finish");
+    b1u_scene_from_prompt(s, "a forest path with stone ruins pencil", 3);
+    CHECK(s->finish == B1U_FINISH_GRAPHITE && s->mode == B1U_MODE_PAINT, "pencil -> graphite finish over PAINT");
+    b1u_scene_from_prompt(s, "a castle sketch", 3);
+    CHECK(s->finish == B1U_FINISH_SKETCH && s->style != B1U_STYLE_INK, "sketch draws over a shaded render");
+    b1u_buf o;
+    b1u_buf_init(&o);
+    b1u_scene_write(s, &o);
+    b1u_buf_u8(&o, 0);
+    b1u_scene *s2 = malloc(sizeof *s2);
+    char err[256];
+    CHECK(b1u_scene_read(s2, (char *)o.data, err, sizeof err) == 0 && s2->finish == B1U_FINISH_SKETCH, ".b1s finish round trip");
+    b1u_buf_free(&o);
+    const char *prompts[3] = {"two fighters duel in a dojo oil painting", "an anime school hallway at sunset sketch",
+                              "abstract geometric motion graphics oil painting"};
+    const int W = 96, H = 56;
+    uint8_t *rgb = malloc(W * H * 3), *plain = malloc(W * H * 3);
+    for (int k = 0; k < 3; k++) {
+        uint8_t ref[32];
+        for (int ti = 0; ti < 2; ti++) {
+            b1u_engine *e = b1u_engine_new(W, H, ti ? 4 : 1);
+            CHECK(b1u_engine_set_prompt(e, prompts[k], 7, err, sizeof err) == 0, "prompt '%s': %s", prompts[k], err);
+            const char *fm = b1u_program_get_meta(b1u_engine_program(e), "finish");
+            CHECK(fm != NULL, "'%s' carries a finish stage", prompts[k]);
+            CHECK(b1u_engine_render(e, 1.5f, 36, rgb, err, sizeof err) == 0, "render: %s", err);
+            uint8_t d[32];
+            b1u_sha256_oneshot(rgb, W * H * 3, d);
+            if (ti == 0) memcpy(ref, d, 32);
+            else CHECK(!memcmp(ref, d, 32), "'%s' differs across thread counts", prompts[k]);
+            b1u_engine_free(e);
+        }
+        /* the finish really repaints the frame */
+        b1u_scene_from_prompt(s, prompts[k], 7);
+        s->finish = B1U_FINISH_NONE;
+        b1u_engine *e = b1u_engine_new(W, H, 2);
+        CHECK(b1u_engine_set_scene(e, s, err, sizeof err) == 0, "plain: %s", err);
+        b1u_engine_render(e, 1.5f, 36, plain, err, sizeof err);
+        b1u_engine_free(e);
+        long diff = 0;
+        for (int i = 0; i < W * H * 3; i++) diff += abs((int)rgb[i] - (int)plain[i]);
+        CHECK(diff > (long)W * H * 3 * 4, "'%s' finish barely changed the frame (mean |d| %.2f)", prompts[k], (double)diff / (W * H * 3));
+    }
+    free(rgb);
+    free(plain);
+    free(s);
+    free(s2);
+}
+
 static void test_game(void) {
     section("game: deterministic replay");
     char err[256];
@@ -917,6 +969,7 @@ int main(void) {
     test_tensors();
     test_params_snapshot();
     test_trace();
+    test_finish();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

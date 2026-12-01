@@ -20,6 +20,8 @@ run "render style ink" "$B" render "red torii gate with cherry blossoms ink" -w 
 run "render style pixel" "$B" render "pixel art castle on hills" -w 320 -h 180 -o "$OUT/pixel.png"
 run "render paint forest" "$B" render "a forest path with stone ruins anime" -w 320 -h 180 -o "$OUT/pforest.png"
 run "render paint corridor" "$B" render "an anime school hallway at sunset" -w 320 -h 180 -o "$OUT/pcorr.png"
+run "render oil finish (fight)" "$B" render "two fighters duel in a dojo oil painting" -w 320 -h 180 -t 2 -o "$OUT/oil.png"
+run "render sketch finish (PAINT)" "$B" render "a forest path with stone ruins pencil" -w 320 -h 180 -o "$OUT/pencil.png"
 run "video paint avi+audio" "$B" video "anime forest glade" -w 192 -h 108 -d 1 --fps 8 -o "$OUT/pforest.avi"
 run "video avi+audio" "$B" video "neon city at night" -w 320 -h 180 -d 2 --fps 12 -o "$OUT/city.avi"
 run "video gif" "$B" video "abstract circles grid" -w 240 -h 135 -d 2 --fps 10 -o "$OUT/mv.gif"

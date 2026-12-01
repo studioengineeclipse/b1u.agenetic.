@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 375 unit/property checks + 48 end-to-end checks
+make test            # 406 unit/property checks + 50 end-to-end checks
 ```
 
 ## Use it
@@ -91,6 +91,32 @@ chromatic fringe, split-tone grading, screen-tone halftone, film grain, and lett
 ./bin/b1u render "an anime school hallway at sunset" -w 1920 -h 1080 -o hall.png
 ./bin/b1u video  "a forest path with stone ruins" -d 8 -o forest.avi
 ```
+
+## STROKE: painted and drawn frames
+
+Add "oil painting", "painterly", or "impasto" to a prompt, or "sketch", "pencil", or
+"drawing". B1U then repaints or redraws the rendered frame, stroke by stroke, on the
+fabric. The finish is a stack of extra passes appended to any compiled program: 3D
+scenes and fights, PAINT scenery, or motion design. It works live as well as offline.
+
+1. **Flow field:** each frame's luminance becomes a Sobel structure tensor, smoothed into a coherent flow field.
+2. **Oil:** three layers of brush strokes go down, coarse to fine.
+   - A pre-pass computes every stroke once and stores it in a cell grid on the memory stack: flow at its seed, colour averaged along its spine, a per-stroke value and temperature shift, and local detail.
+   - Each atom then gathers the strokes seeded around it. Strokes taper, show their bristles, and run dry toward the tail. The highest-priority covering stroke wins.
+   - Fine strokes land only where the image has detail, as a painter refines.
+   - Finally the paint height is lit as impasto relief, with canvas weave where the paint is thin.
+3. **Sketch / pencil:** graphite goes onto toothy paper.
+   - Three hatching families are switched on by tone. They wobble, and they lift and break with pencil pressure.
+   - Doubled contour lines come from jittered luminance edges.
+   - Sketch adds a light wash of the scene's colour; pencil is pure graphite.
+
+```sh
+./bin/b1u render "two fighters duel in a dojo oil painting" -o oil.png
+./bin/b1u video  "a forest path with stone ruins pencil" -d 8 -o pencil.avi
+```
+
+Sizes are defined at 540p and scale with the frame, so a program compiled once paints
+identically at any resolution and under dynamic-resolution streaming.
 
 ## Tensors and parameters
 
@@ -184,6 +210,7 @@ These numbers come from a 4-vCPU cloud container at 640×360:
 | terrain + water + 5 objects, soft shadows, AO | ~370 |
 | PAINT corridor (shafts, motes, floor reflection) | ~110 |
 | PAINT forest (layered foliage, ruins, path) | ~310 |
+| STROKE oil finish (3 stroke layers + impasto), added to any of the above | ~+260 |
 
 Live streaming adapts resolution to hold the requested frame rate.
 
@@ -202,7 +229,7 @@ src/codec/       deflate/inflate, PNG, JPEG, GIF, AVI, WAV, Y4M
 src/sem/         lexicon, prompt → scene compiler, .b1s format
 src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
-src/paint/       PAINT dense 2.5D painter (forest, corridor templates) + parameter registry
+src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio

@@ -12,6 +12,8 @@ enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1, B1U_MODE_PAINT = 2 };
 
 /* PAINT templates (dense 2.5D analytic painter) */
 enum { B1U_PT_FOREST = 0, B1U_PT_CORRIDOR = 1, B1U_PT_COUNT };
+/* finish stage appended after any compiler: paints or draws the frame (src/paint/stroke.c) */
+enum { B1U_FINISH_NONE = 0, B1U_FINISH_OIL = 1, B1U_FINISH_SKETCH = 2, B1U_FINISH_GRAPHITE = 3 };
 
 enum {
     B1U_STYLE_SOFT = 0, B1U_STYLE_CEL, B1U_STYLE_FLAT, B1U_STYLE_INK, B1U_STYLE_PIXEL, B1U_STYLE_PAINT,
@@ -137,6 +139,7 @@ typedef struct b1u_scene {
     float duration, fps;
     int quality;      /* march steps scale: 0 draft, 1 normal, 2 high */
     int paint_tmpl;   /* B1U_PT_* when mode == B1U_MODE_PAINT */
+    int finish;       /* B1U_FINISH_*: stroke stage over the rendered frame */
     float tempo;      /* bpm */
     int music_mode;   /* 0 major,1 minor,2 dorian,3 pentatonic,4 phrygian */
     int music_energy; /* 0 calm .. 3 intense */
@@ -186,6 +189,8 @@ int  b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t e
  * stable order; returns the count. b1u_paint_param_known tells a valid name and its arity. */
 int  b1u_paint_params(const b1u_scene *s, b1u_param *out, int max);
 int  b1u_paint_param_known(const b1u_scene *s, const char *name);
+/* append the finish passes (oil strokes / sketch) for s->finish to a compiled program */
+int  b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn);
 void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame);
 
 #endif

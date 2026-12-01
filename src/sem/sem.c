@@ -472,7 +472,22 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_TER: s->terrain = e->a; P->ter_set = 1; break;
         case L_WATER: P->water = e->a; break;
         case L_SNOW: P->snow = 1; break;
-        case L_STYLE: style_preset(s, e->a); P->style_set = 1; break;
+        case L_STYLE: {
+            /* painting and drawing words choose a finish (real strokes over the render) */
+            static const char *const oilw[] = {"painterly", "painting", "oil", "impressionist", "gouache", "impasto",
+                                               "brushstrokes", "oil-painting"};
+            static const char *const skw[] = {"sketch", "drawing", "sketched"};
+            static const char *const grw[] = {"pencil", "graphite", "hatching"};
+            int fin = 0;
+            for (size_t k = 0; k < sizeof oilw / sizeof *oilw; k++) if (!strcmp(norm, oilw[k])) fin = B1U_FINISH_OIL;
+            for (size_t k = 0; k < sizeof skw / sizeof *skw; k++) if (!strcmp(norm, skw[k])) fin = B1U_FINISH_SKETCH;
+            for (size_t k = 0; k < sizeof grw / sizeof *grw; k++) if (!strcmp(norm, grw[k])) fin = B1U_FINISH_GRAPHITE;
+            if (fin) s->finish = fin;
+            if (fin == B1U_FINISH_SKETCH || fin == B1U_FINISH_GRAPHITE) break; /* draw over a plainly shaded render */
+            style_preset(s, e->a);
+            P->style_set = 1;
+            break;
+        }
         case L_CAM: s->cam_motion = e->a; P->cam_set = 1; break;
         case L_ARRANGE:
             if (e->a == 100) P->frame_mul = e->f0;
