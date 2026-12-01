@@ -18,6 +18,7 @@
 #include "b1u/motion.h"
 #include "b1u/audio.h"
 #include "b1u/quantum.h"
+#include "b1u/tensor.h"
 
 typedef struct b1u_engine b1u_engine;
 
@@ -32,6 +33,12 @@ int b1u_engine_set_program(b1u_engine *e, const b1u_program *p, char *err, size_
 
 /* render one frame (RGB8, w*h*3) at time t */
 int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err, size_t errn);
+
+/* render and capture the frame at t as exact tensors: every fabric plane as f32 [H,W]
+ * ("plane.NN"), the display frame as u8 [H,W,3] ("frame.rgb"), the atom program's .b1x
+ * bytes ("program.b1x"), the uniforms ("uniforms") and the scene's resolved parameters
+ * ("param.<name>"), with provenance metadata. out must be initialised. */
+int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char *err, size_t errn);
 
 /* game / host input channels (uniforms in0..in3) */
 void b1u_engine_set_input(b1u_engine *e, int ch, float v);

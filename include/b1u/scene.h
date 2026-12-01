@@ -87,6 +87,14 @@ typedef struct {
     int text_free;     /* always 1: no text unless supplied */
 } b1u_motion_params;
 
+/* named numeric parameter override (PAINT palettes, light, grading ...); see b1u_paint_params */
+#define B1U_MAX_PARAMS 128
+typedef struct {
+    char name[40];
+    int n;       /* 1..4 components */
+    float v[4];
+} b1u_param;
+
 typedef struct b1u_scene {
     int version;
     uint64_t seed;
@@ -134,10 +142,17 @@ typedef struct b1u_scene {
     int music_energy; /* 0 calm .. 3 intense */
     int voice;        /* 1 = include synthesized Japanese voice line */
     char voice_text[128];
+    /* named parameter overrides, applied by the compiler that owns the name */
+    b1u_param params[B1U_MAX_PARAMS];
+    int nparams;
     /* provenance */
     char bound[1024];
     char unbound[512];
 } b1u_scene;
+
+/* add or replace an override; returns 0, or -1 if the table is full / n out of range */
+int b1u_scene_param_set(b1u_scene *s, const char *name, int n, const float *v);
+const b1u_param *b1u_scene_param_find(const b1u_scene *s, const char *name);
 
 /* defaults + semantic compilation */
 void b1u_scene_default(b1u_scene *s, uint64_t seed);
@@ -167,6 +182,10 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame);
 
 /* dense painter: analytic 2.5D geometry + procedural micro-detail + painterly post */
 int  b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t errn);
+/* every PAINT parameter for this scene, resolved (template defaults + overrides), in a
+ * stable order; returns the count. b1u_paint_param_known tells a valid name and its arity. */
+int  b1u_paint_params(const b1u_scene *s, b1u_param *out, int max);
+int  b1u_paint_param_known(const b1u_scene *s, const char *name);
 void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame);
 
 #endif

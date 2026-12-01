@@ -662,6 +662,156 @@ static void test_paint(void) {
     free(s);
 }
 
+/* ------------------------------------------------------------------ tensors + parameters */
+static void test_tensors(void) {
+    section("tensors: exhaustive f16, rounding vs reference, ULP, quantisation, sealed packs");
+    /* every binary16 pattern survives f16 -> f32 -> f16 exactly (NaN stays NaN) */
+    int bad = 0;
+    for (uint32_t h = 0; h < 65536; h++) {
+        float x = b1u_f16_to_f32((uint16_t)h);
+        uint16_t back = b1u_f32_to_f16(x);
+        int isnan16 = ((h >> 10) & 0x1F) == 31 && (h & 0x3FF);
+        if (isnan16 ? !(x != x && ((back >> 10) & 0x1F) == 31 && (back & 0x3FF)) : back != h) bad++;
+    }
+    CHECK(bad == 0, "f16 round trip failed for %d of 65536 patterns", bad);
+    /* f32 -> f16 is the correctly rounded (nearest, ties-to-even) binary16 value */
+    b1u_rng r;
+    b1u_rng_seed(&r, 99);
+    int wrong = 0;
+    for (int i = 0; i < 300000; i++) {
+        uint32_t u = (uint32_t)b1u_rng_next(&r);
+        uint32_t e = 100 + (uint32_t)(b1u_rng_next(&r) % 46); /* 2^-27 .. 2^18: subnormal, normal, overflow */
+        u = (u & 0x807FFFFFu) | (e << 23);
+        float x = b1u_bits_f32(u);
+        uint16_t h = b1u_f32_to_f16(x);
+        double ax = fabs((double)x);
+        if (ax >= 65520.0) { if ((h & 0x7FFF) != 0x7C00) wrong++; continue; }
+        double y = fabs((double)b1u_f16_to_f32(h));
+        uint16_t m = h & 0x7FFF;
+        double dn = m > 0 ? fabs((double)b1u_f16_to_f32((uint16_t)(m - 1))) : -1.0;
+        double up = m < 0x7BFF ? fabs((double)b1u_f16_to_f32((uint16_t)(m + 1))) : 1e30;
+        double e0 = fabs(y - ax), e1 = dn >= 0 ? fabs(dn - ax) : 1e30, e2 = fabs(up - ax);
+        if (e0 > e1 || e0 > e2) wrong++;
+        else if ((e0 == e1 || e0 == e2) && (m & 1)) wrong++; /* ties must land on even */
+        if ((h & 0x8000) != ((u >> 16) & 0x8000) && m) wrong++;
+    }
+    CHECK(wrong == 0, "f32->f16 not correctly rounded in %d of 300000 cases", wrong);
+    CHECK(b1u_f32_to_f16(65504.0f) == 0x7BFF && b1u_f32_to_f16(65520.0f) == 0x7C00, "f16 max / overflow boundary");
+    CHECK(b1u_f32_to_f16(ldexpf(1.0f, -24)) == 0x0001 && b1u_f32_to_f16(ldexpf(1.0f, -25)) == 0x0000 &&
+              b1u_f32_to_f16(ldexpf(3.0f, -26)) == 0x0001,
+          "f16 smallest subnormal and tie-to-even at 2^-25");
+    CHECK(b1u_f32_to_f16(-0.0f) == 0x8000 && b1u_f32_to_f16(INFINITY) == 0x7C00, "f16 signed zero / inf");
+    CHECK(b1u_ulp_distance(1.0f, nextafterf(1.0f, 2.0f)) == 1 && b1u_ulp_distance(-0.0f, 0.0f) == 0 &&
+              b1u_ulp_distance(-ldexpf(1.0f, -149), ldexpf(1.0f, -149)) == 2,
+          "ULP distance");
+    /* affine u8 quantisation error is bounded by half a step */
+    b1u_tensor t, q;
+    uint32_t sh[2] = {37, 53};
+    b1u_tensor_init(&t, "x", B1U_DT_F32, 2, sh);
+    for (size_t i = 0; i < b1u_tensor_numel(&t); i++) b1u_tensor_set(&t, i, (float)(b1u_rng_unit(&r) * 7.0 - 2.5));
+    b1u_tensor_convert(&t, &q, B1U_DT_U8);
+    b1u_tdiff d;
+    b1u_tensor_diff(&t, &q, &d);
+    CHECK(d.max_abs <= q.qscale * 0.5 + 1e-6, "u8 quantisation error %.6g > half step %.6g", d.max_abs, q.qscale * 0.5);
+    b1u_tensor_free(&q);
+    /* packs: all dtypes round-trip byte-identically; any modification breaks the seal */
+    b1u_tpack pk, pk2;
+    b1u_tpack_init(&pk);
+    b1u_tensor *a = b1u_tpack_add(&pk, "a.f32", B1U_DT_F32, 2, sh);
+    memcpy(a->data, t.data, b1u_tensor_nbytes(&t));
+    b1u_tensor_convert(&t, b1u_tpack_add(&pk, "a.f16", B1U_DT_F32, 0, NULL), B1U_DT_F16);
+    b1u_tensor *u8 = b1u_tpack_add(&pk, "a.u8", B1U_DT_F32, 0, NULL);
+    b1u_tensor_free(u8);
+    b1u_tensor_convert(&t, u8, B1U_DT_U8);
+    uint32_t sh1[1] = {5};
+    b1u_tensor *ii = b1u_tpack_add(&pk, "ints", B1U_DT_I32, 1, sh1);
+    for (int i = 0; i < 5; i++) ((int32_t *)ii->data)[i] = -2147483647 + i * 100000007;
+    snprintf(ii->meta, sizeof ii->meta, "unit=count\n");
+    b1u_tpack_meta(&pk, "kind", "test");
+    b1u_buf w1, w2;
+    b1u_buf_init(&w1);
+    b1u_buf_init(&w2);
+    b1u_tpack_write(&pk, &w1);
+    char err[256];
+    CHECK(b1u_tpack_read(&pk2, w1.data, w1.len, err, sizeof err) == 0, "pack read: %s", err);
+    b1u_tpack_write(&pk2, &w2);
+    CHECK(w1.len == w2.len && !memcmp(w1.data, w2.data, w1.len), "pack write/read/write not byte-identical");
+    char mv[32];
+    CHECK(b1u_meta_get(pk2.meta, "kind", mv, sizeof mv) && !strcmp(mv, "test"), "pack metadata");
+    CHECK(pk2.n == 4 && !strcmp(pk2.t[3].meta, "unit=count\n") && ((int32_t *)pk2.t[3].data)[4] == -2147483647 + 4 * 100000007,
+          "pack tensors and per-tensor metadata");
+    b1u_tpack_free(&pk2);
+    int caught = 0;
+    for (size_t at = 4; at < w1.len; at += w1.len / 23) {
+        w1.data[at] ^= 0x10;
+        if (b1u_tpack_read(&pk2, w1.data, w1.len, err, sizeof err) != 0) caught++;
+        else b1u_tpack_free(&pk2);
+        w1.data[at] ^= 0x10;
+    }
+    CHECK(caught >= 23, "seal missed a flipped bit (%d caught)", caught);
+    CHECK(b1u_tpack_read(&pk2, w1.data, w1.len - 1, err, sizeof err) != 0, "truncated pack accepted");
+    b1u_buf_free(&w1);
+    b1u_buf_free(&w2);
+    b1u_tpack_free(&pk);
+    b1u_tensor_free(&t);
+}
+
+static void test_params_snapshot(void) {
+    section("parameters: overrides in the scene IR, PAINT registry, exact frame snapshots");
+    b1u_scene *s = malloc(sizeof *s), *s2 = malloc(sizeof *s2);
+    b1u_scene_from_prompt(s, "an anime school hallway at sunset", 4);
+    b1u_param ps[96];
+    int n = b1u_paint_params(s, ps, 96);
+    CHECK(n >= 25 && b1u_paint_param_known(s, "corr.sun") == 3 && !b1u_paint_param_known(s, "pal.moss"), "corridor registry (%d)", n);
+    float sun[3] = {3.0f, 0.5f, 0.2f};
+    CHECK(b1u_scene_param_set(s, "corr.sun", 3, sun) == 0, "set param");
+    n = b1u_paint_params(s, ps, 96);
+    int seen = 0;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(ps[i].name, "corr.sun")) seen = ps[i].v[0] == 3.0f && ps[i].v[2] == 0.2f;
+    CHECK(seen, "override resolved by the registry");
+    b1u_buf o;
+    b1u_buf_init(&o);
+    b1u_scene_write(s, &o);
+    b1u_buf_u8(&o, 0);
+    char err[256];
+    CHECK(b1u_scene_read(s2, (char *)o.data, err, sizeof err) == 0 && s2->nparams == 1 && s2->params[0].v[1] == 0.5f,
+          ".b1s param round trip: %s", err);
+    b1u_buf_free(&o);
+    /* the override reaches the pixels; the same override reproduces them exactly */
+    b1u_scene_from_prompt(s2, "an anime school hallway at sunset", 4);
+    uint8_t d0[32], d1[32], d2[32];
+    const int W = 80, H = 48;
+    uint8_t *rgb = malloc(W * H * 3);
+    for (int k = 0; k < 3; k++) {
+        b1u_engine *e = b1u_engine_new(W, H, 2);
+        CHECK(b1u_engine_set_scene(e, k == 0 ? s2 : s, err, sizeof err) == 0, "set scene: %s", err);
+        b1u_tpack pk;
+        b1u_tpack_init(&pk);
+        CHECK(b1u_engine_snapshot(e, 1.5f, 36, &pk, err, sizeof err) == 0, "snapshot: %s", err);
+        const b1u_tensor *fr = b1u_tpack_find(&pk, "frame.rgb");
+        b1u_engine_render(e, 1.5f, 36, rgb, err, sizeof err);
+        CHECK(fr && !memcmp(fr->data, rgb, W * H * 3), "snapshot frame equals render");
+        CHECK(b1u_tpack_find(&pk, "plane.13") && b1u_tpack_find(&pk, "param.corr.sun"), "snapshot carries planes + params");
+        const b1u_tensor *pr = b1u_tpack_find(&pk, "program.b1x");
+        b1u_program p;
+        uint8_t pd[32], ed[32];
+        CHECK(pr && b1u_program_load(&p, pr->data, b1u_tensor_numel(pr), err, sizeof err) == 0, "embedded program loads: %s", err);
+        b1u_program_digest(&p, pd);
+        b1u_program_digest(b1u_engine_program(e), ed);
+        CHECK(!memcmp(pd, ed, 32), "embedded program digest matches");
+        b1u_program_free(&p);
+        b1u_sha256_oneshot(rgb, W * H * 3, k == 0 ? d0 : k == 1 ? d1 : d2);
+        b1u_tpack_free(&pk);
+        b1u_engine_free(e);
+    }
+    CHECK(memcmp(d0, d1, 32) != 0, "parameter override did not change the frame");
+    CHECK(!memcmp(d1, d2, 32), "same overrides gave different frames");
+    free(rgb);
+    free(s);
+    free(s2);
+}
+
 static void test_game(void) {
     section("game: deterministic replay");
     char err[256];
@@ -705,6 +855,8 @@ int main(void) {
     test_choreo();
     test_solo();
     test_paint();
+    test_tensors();
+    test_params_snapshot();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

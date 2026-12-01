@@ -22,7 +22,7 @@ seed ─────────────────────────
 
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 323 unit/property checks + 37 end-to-end checks
+make test            # 360 unit/property checks + 46 end-to-end checks
 ```
 
 ## Use it
@@ -88,6 +88,27 @@ chromatic fringe, split-tone grading, screen-tone halftone, film grain, and lett
 ```sh
 ./bin/b1u render "an anime school hallway at sunset" -w 1920 -h 1080 -o hall.png
 ./bin/b1u video  "a forest path with stone ruins" -d 8 -o forest.avi
+```
+
+## Tensors and parameters
+
+Every number B1U computes or is driven by can be captured and replayed exactly. `--dump-tensors`
+writes a sealed `.b1w` pack containing:
+
+- every fabric plane as f32 [H,W], plus the display frame;
+- the uniform bank and the atom program's bytes;
+- every resolved parameter, with provenance.
+
+`b1u tensor info|stats|diff|convert|png` inspects, compares, and requantises packs. Diffs
+report ULP distance, and f16 conversion is checked exhaustively. `b1u params` lists a
+template's palette, light, and grading parameters by name, and `--params` / `--param`
+overrides them. They travel in the scene IR as `param` lines. These are authored and
+procedural parameters, not trained weights. See [docs/TENSORS.md](docs/TENSORS.md).
+
+```sh
+./bin/b1u params "an anime school hallway at sunset" -o hall.b1w
+./bin/b1u render "an anime school hallway at sunset" --param corr.sun=2.8,1.0,0.4 --dump-tensors snap.b1w
+./bin/b1u tensor diff snap.b1w other.b1w      # bit-identical? else max |d|, RMS, max ULP per tensor
 ```
 
 ## The Atom Fabric
@@ -174,12 +195,12 @@ src/codec/       deflate/inflate, PNG, JPEG, GIF, AVI, WAV, Y4M
 src/sem/         lexicon, prompt → scene compiler, .b1s format
 src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
-src/paint/       PAINT dense 2.5D painter (forest, corridor templates)
+src/paint/       PAINT dense 2.5D painter (forest, corridor templates) + parameter registry
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio
 src/game/        ORB DRIFT
 tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
-docs/            architecture, ISA, scene format, quantum, API
+docs/            architecture, ISA, scene format, quantum, tensors/parameters, API
 ```

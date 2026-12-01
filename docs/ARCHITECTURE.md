@@ -2,7 +2,7 @@
 
 ## Layers
 
-1. **Core** (`src/core`) provides xoshiro256** seeded by splitmix64, SHA-256, CRC32, Adler-32, and buffers. These are the only sources of variation in the engine.
+1. **Core** (`src/core`) provides xoshiro256** seeded by splitmix64, SHA-256, CRC32, Adler-32, and buffers. These are the only sources of variation in the engine. It also holds the tensor layer (`tensor.c`): typed arrays, bit-exact f16, quantisation, ULP diffs, and sealed `.b1w` packs. Frame snapshots and parameter packs both use it.
 2. **Atom Fabric** (`src/fabric`) is the machine: the ISA, the tile-parallel broadcast executor with uniformity tracking, seeded noise, the verifier, the `.b1a`/`.b1x` toolchain, and `b1u_pb`, the program builder every compiler uses. The builder handles register allocation, constant pooling, labels, and fix-ups.
 3. **Compilers** turn content into atom programs.
    - `src/sem`: prompt → scene IR. It tokenizes, binds compounds, resolves modifier and noun scopes, synthesizes composites, places them on the terrain (sharing the host terrain function with the renderer), and frames the camera.
@@ -12,6 +12,7 @@
      - The `map` subroutine owns registers r38..r63; the main body owns r0..r37.
      - Branch-skippable blocks write results in place, so tiles never read stale registers.
    - `src/motion`: KAGENASHI JMV renderer, one program drawing 40 parametric shape slots with tile culling.
+   - `src/paint`: the PAINT dense 2.5D painter (forest and corridor templates). Every palette, light, and grading constant is read through a named parameter registry (`b1u_paint_params`). Scene `param` overrides replace values by name before code generation.
    - `src/quantum`: one atom program per gate.
 4. **Host animation** sets per-frame uniforms: camera paths, music phase, choreography joints, limb bounds, and motion-slot states. It is closed-form in `t`, so any frame can be rendered independently (random access, live scrubbing, parallel export).
 5. **Audio** (`src/audio`) is a seeded arrangement with Karplus-Strong plucks, a Schroeder reverb, foley from choreography contacts, and Japanese formant speech. `b1u_music_state_at()` exposes the same clock to the visuals.

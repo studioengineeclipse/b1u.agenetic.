@@ -45,6 +45,18 @@ if cmp -s "$OUT/d1.png" "$OUT/d2.png"; then ok "same prompt+seed -> identical PN
 "$B" render "a lighthouse on islands by the ocean at sunset" -w 200 -h 112 --seed 10 -o "$OUT/d3.png" >/dev/null 2>&1
 if ! cmp -s "$OUT/d1.png" "$OUT/d3.png"; then ok "different seed -> different image"; else bad "seed ignored"; fi
 if "$B" quantum examples/quantum/grover.b1q --json | grep -q '"state":"1100001001"'; then ok "grover finds 777"; else bad "grover"; fi
+echo "[tensors + parameters]"
+run "params export pack" "$B" params "an anime school hallway at sunset" -o "$OUT/corr.b1w" --param corr.sun=2.8,1.0,0.4
+run "render with --params + tensor snapshot" "$B" render "an anime school hallway at sunset" -w 160 -h 90 --params "$OUT/corr.b1w" --dump-tensors "$OUT/s1.b1w" -o "$OUT/s1.png"
+run "render snapshot (4 threads)" "$B" render "an anime school hallway at sunset" -w 160 -h 90 --threads 4 --params "$OUT/corr.b1w" --dump-tensors "$OUT/s2.b1w" -o "$OUT/s2.png"
+"$B" render "an anime school hallway at sunset" -w 160 -h 90 --dump-tensors "$OUT/s0.b1w" -o "$OUT/s0.png" >/dev/null 2>&1
+if "$B" tensor diff "$OUT/s1.b1w" "$OUT/s2.b1w" >/dev/null; then ok "snapshots bit-identical across thread counts"; else bad "snapshot thread variance"; fi
+if ! "$B" tensor diff "$OUT/s0.b1w" "$OUT/s1.b1w" >/dev/null; then ok "parameter pack changes the tensors"; else bad "params ignored"; fi
+if "$B" tensor info "$OUT/s1.b1w" | grep -q "seal verified"; then ok "tensor info verifies the seal"; else bad "tensor info"; fi
+run "tensor convert f16" "$B" tensor convert "$OUT/s1.b1w" "$OUT/s1h.b1w" f16
+run "tensor png" "$B" tensor png "$OUT/s1.b1w" plane.07 "$OUT/depth.png"
+printf 'x' | dd of="$OUT/s1.b1w" bs=1 seek=4000 conv=notrunc 2>/dev/null
+if ! "$B" tensor info "$OUT/s1.b1w" >/dev/null 2>&1; then ok "tampered pack rejected"; else bad "tampered pack accepted"; fi
 
 echo "[independent validation of B1U-written files]"
 if command -v ffprobe >/dev/null 2>&1; then

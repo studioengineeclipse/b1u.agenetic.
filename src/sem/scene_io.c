@@ -128,6 +128,11 @@ void b1u_scene_write(const b1u_scene *s, b1u_buf *o) {
         }
         b1u_buf_u8(o, '\n');
     }
+    for (int k = 0; k < s->nparams; k++) {
+        b1u_buf_printf(o, "param %s ", s->params[k].name);
+        for (int i = 0; i < s->params[k].n; i++) b1u_buf_printf(o, "%s%.9g", i ? "," : "", (double)s->params[k].v[i]);
+        b1u_buf_u8(o, '\n');
+    }
     for (int f = 0; f < s->nfigures && f < B1U_MAX_FIGS; f++) {
         b1u_buf_str(o, "fig");
         for (int i = 0; i < NF(fig_fields); i++) {
@@ -268,6 +273,25 @@ int b1u_scene_read(b1u_scene *s, const char *text, char *err, size_t errn) {
                 snprintf(err, errn, "line %d: %s", lineno, e2); rc = -1; break;
             }
             s->nobjs++;
+        } else if (!strcmp(key, "param")) {
+            char pname[40];
+            int pk = 0;
+            while (rest[pk] && !isspace((unsigned char)rest[pk]) && pk < 39) { pname[pk] = rest[pk]; pk++; }
+            pname[pk] = 0;
+            float v[4];
+            int nv = 0;
+            const char *q = rest + pk;
+            while (*q && nv < 5) {
+                while (*q == ',' || isspace((unsigned char)*q)) q++;
+                if (!*q) break;
+                char *end;
+                float fv = strtof(q, &end);
+                if (end == q || nv == 4) { nv = -1; break; }
+                v[nv++] = fv;
+                q = end;
+            }
+            if (!pname[0] || nv < 1) { snprintf(err, errn, "line %d: param expects a name and 1-4 numbers", lineno); rc = -1; break; }
+            if (b1u_scene_param_set(s, pname, nv, v)) { snprintf(err, errn, "line %d: too many params", lineno); rc = -1; break; }
         } else if (!strcmp(key, "fig")) {
             if (nfig >= B1U_MAX_FIGS) { snprintf(err, errn, "line %d: too many figures", lineno); rc = -1; break; }
             if (parse_kv_line(&s->figs[nfig], fig_fields, NF(fig_fields), rest, e2, sizeof e2)) {
@@ -289,4 +313,24 @@ int b1u_scene_read(b1u_scene *s, const char *text, char *err, size_t errn) {
         b1u_scene_finalize(s);
     }
     return rc;
+}
+
+int b1u_scene_param_set(b1u_scene *s, const char *name, int n, const float *v) {
+    if (n < 1 || n > 4) return -1;
+    b1u_param *p = (b1u_param *)b1u_scene_param_find(s, name);
+    if (!p) {
+        if (s->nparams >= B1U_MAX_PARAMS) return -1;
+        p = &s->params[s->nparams++];
+        memset(p, 0, sizeof *p);
+        snprintf(p->name, sizeof p->name, "%s", name);
+    }
+    p->n = n;
+    for (int i = 0; i < 4; i++) p->v[i] = i < n ? v[i] : 0.0f;
+    return 0;
+}
+
+const b1u_param *b1u_scene_param_find(const b1u_scene *s, const char *name) {
+    for (int i = 0; i < s->nparams; i++)
+        if (!strcmp(s->params[i].name, name)) return &s->params[i];
+    return NULL;
 }

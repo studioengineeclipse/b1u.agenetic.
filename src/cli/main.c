@@ -28,6 +28,10 @@ typedef struct {
     int max_seconds;
     const char *dump_planes;
     const char *program;
+    const char *params_file;
+    const char *param_kv[32];
+    int nparam_kv;
+    const char *dump_tensors;
 } opts;
 
 static void usage(void) {
@@ -49,9 +53,13 @@ static void usage(void) {
             "  inspect image.png                                  image analysis on the fabric\n"
             "  bench                                              fabric throughput\n"
             "  lexicon                                            list bound concepts\n"
+            "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
+            "  tensor  info|stats f.b1w | diff a.b1w b.b1w | convert in.b1w out.b1w f32|f16|u8\n"
+            "          | png f.b1w name out.png                  inspect / convert tensor packs\n"
             "  version\n\n"
             "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
-            "debug:  --dump-planes prefix (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
+            "params: --params p.b1w  --param name=v[,v,v,v] (repeatable)\n"
+            "debug:  --dump-planes prefix | --dump-tensors f.b1w (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
 }
 
@@ -77,6 +85,12 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--max-seconds")) o->max_seconds = atoi(NEXT());
         else if (!strcmp(a, "--dump-planes")) o->dump_planes = NEXT();
         else if (!strcmp(a, "--program")) o->program = NEXT();
+        else if (!strcmp(a, "--params")) o->params_file = NEXT();
+        else if (!strcmp(a, "--dump-tensors")) o->dump_tensors = NEXT();
+        else if (!strcmp(a, "--param")) {
+            const char *kv = NEXT();
+            if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;
+        }
         else if (a[0] == '-' && a[1]) { fprintf(stderr, "unknown option %s\n", a); return -1; }
         else if (!o->prompt) o->prompt = a;
         else { fprintf(stderr, "unexpected argument %s\n", a); return -1; }
@@ -99,6 +113,56 @@ static int load_program_file(const char *path, b1u_program *p, char *err, size_t
     else rc = b1u_assemble((const char *)d, p, err, errn);
     free(d);
     return rc;
+}
+
+/* named parameter overrides from a .b1w pack and/or --param name=v,... into the scene */
+static int apply_overrides(const opts *o, b1u_scene *s, char *err, size_t errn) {
+    if (o->params_file) {
+        b1u_tpack pk;
+        if (b1u_tpack_load(&pk, o->params_file, err, errn)) return -1;
+        for (int i = 0; i < pk.n; i++) {
+            const b1u_tensor *t = &pk.t[i];
+            size_t n = b1u_tensor_numel(t);
+            const char *nm = t->name;
+            if (!strncmp(nm, "param.", 6)) nm += 6; /* snapshots prefix their parameters */
+            else if (strchr(nm, '.') == NULL || !strncmp(nm, "plane.", 6) || !strncmp(nm, "frame.", 6) ||
+                     !strncmp(nm, "program.", 8) || !strcmp(nm, "uniforms"))
+                continue;
+            if (n < 1 || n > 4) continue;
+            float v[4];
+            for (size_t k = 0; k < n; k++) v[k] = b1u_tensor_get(t, k);
+            if (b1u_scene_param_set(s, nm, (int)n, v)) { snprintf(err, errn, "too many parameters"); b1u_tpack_free(&pk); return -1; }
+        }
+        b1u_tpack_free(&pk);
+    }
+    for (int i = 0; i < o->nparam_kv; i++) {
+        const char *kv = o->param_kv[i];
+        const char *eq = strchr(kv, '=');
+        if (!eq || eq == kv || eq - kv >= 40) { snprintf(err, errn, "--param expects name=v[,v...], got '%s'", kv); return -1; }
+        char nm[40];
+        memcpy(nm, kv, (size_t)(eq - kv));
+        nm[eq - kv] = 0;
+        float v[4];
+        int n = 0;
+        const char *q = eq + 1;
+        while (*q && n < 4) {
+            char *end;
+            v[n] = strtof(q, &end);
+            if (end == q) break;
+            n++;
+            q = *end == ',' ? end + 1 : end;
+        }
+        if (n < 1 || *q) { snprintf(err, errn, "--param %s: expected 1-4 comma-separated numbers", nm); return -1; }
+        if (b1u_scene_param_set(s, nm, n, v)) { snprintf(err, errn, "too many parameters"); return -1; }
+    }
+    if (s->mode == B1U_MODE_PAINT)
+        for (int i = 0; i < s->nparams; i++) {
+            int k = b1u_paint_param_known(s, s->params[i].name);
+            if (!k) fprintf(stderr, "  warning: parameter '%s' is not used by this template (see `b1u params`)\n", s->params[i].name);
+            else if (k != s->params[i].n)
+                fprintf(stderr, "  warning: parameter '%s' has %d component(s), expected %d\n", s->params[i].name, s->params[i].n, k);
+        }
+    return 0;
 }
 
 static b1u_engine *make_engine(opts *o, char *err, size_t errn) {
@@ -127,6 +191,7 @@ static b1u_engine *make_engine(opts *o, char *err, size_t errn) {
         b1u_scene *s = malloc(sizeof *s);
         int rc = b1u_scene_read(s, (const char *)d, err, errn);
         free(d);
+        if (rc == 0) rc = apply_overrides(o, s, err, errn);
         if (rc == 0) rc = b1u_engine_set_scene(e, s, err, errn);
         free(s);
         if (rc) { b1u_engine_free(e); return NULL; }
@@ -138,7 +203,8 @@ static b1u_engine *make_engine(opts *o, char *err, size_t errn) {
     if (o->quality >= 0) s->quality = o->quality;
     if (o->dur > 0) s->duration = o->dur;
     b1u_scene_finalize(s);
-    int rc = b1u_engine_set_scene(e, s, err, errn);
+    int rc = apply_overrides(o, s, err, errn);
+    if (rc == 0) rc = b1u_engine_set_scene(e, s, err, errn);
     free(s);
     if (rc) { b1u_engine_free(e); return NULL; }
     return e;
@@ -163,6 +229,132 @@ static void report_scene(const b1u_engine *e) {
             s->nfigures, p->ncode, hx);
     if (s->bound[0]) fprintf(stderr, "  bound concepts: %s\n", s->bound);
     if (s->unbound[0]) fprintf(stderr, "  unbound words (seeded, no dedicated model): %s\n", s->unbound);
+}
+
+/* ------------------------------------------------------------------ tensor packs */
+
+static void print_tensor_row(const b1u_tensor *t) {
+    char sh[64], hx[65];
+    uint8_t d[32];
+    b1u_tensor_shape_str(t, sh, sizeof sh);
+    b1u_tensor_digest(t, d);
+    b1u_hex(d, 32, hx);
+    b1u_tstats st;
+    b1u_tensor_stats(t, &st);
+    printf("  %-22s %-4s %-16s min %-11.6g max %-11.6g mean %-11.6g std %-10.4g", t->name, b1u_dtype_name(t->dtype), sh, st.min,
+           st.max, st.mean, st.std);
+    if (st.nan || st.inf) printf(" nan %zu inf %zu", st.nan, st.inf);
+    printf(" sha %.12s\n", hx);
+}
+
+static int cmd_tensor(int argc, char **argv) {
+    char err[256];
+    if (argc < 2) {
+        fprintf(stderr, "b1u tensor info|stats f.b1w | diff a.b1w b.b1w | convert in.b1w out.b1w f32|f16|u8 | png f.b1w name out.png\n");
+        return 2;
+    }
+    const char *sub = argv[0];
+    b1u_tpack a, b;
+    if (b1u_tpack_load(&a, argv[1], err, sizeof err)) { fprintf(stderr, "b1u: %s: %s\n", argv[1], err); return 1; }
+    int rc = 0;
+    if (!strcmp(sub, "info") || !strcmp(sub, "stats")) {
+        size_t bytes = 0;
+        for (int i = 0; i < a.n; i++) bytes += b1u_tensor_nbytes(&a.t[i]);
+        printf("%s: %d tensors, %zu payload bytes, seal verified\n", argv[1], a.n, bytes);
+        if (a.meta[0]) {
+            printf("meta:\n");
+            for (const char *q = a.meta; *q;) {
+                const char *e = strchr(q, '\n');
+                int l = e ? (int)(e - q) : (int)strlen(q);
+                printf("  %.*s\n", l, q);
+                q = e ? e + 1 : q + l;
+            }
+        }
+        for (int i = 0; i < a.n; i++) {
+            print_tensor_row(&a.t[i]);
+            if (!strcmp(sub, "stats")) {
+                b1u_tstats st;
+                b1u_tensor_stats(&a.t[i], &st);
+                uint64_t mx = 1;
+                for (int k = 0; k < 32; k++) if (st.hist[k] > mx) mx = st.hist[k];
+                printf("    histogram ");
+                static const char *bars[] = {" ", ".", ":", "-", "=", "+", "*", "#"};
+                for (int k = 0; k < 32; k++) printf("%s", bars[st.hist[k] ? 1 + (int)(6.0 * st.hist[k] / (double)mx) : 0]);
+                printf("  zeros %zu\n", st.zero);
+            }
+        }
+    } else if (!strcmp(sub, "diff")) {
+        if (argc < 3) { fprintf(stderr, "b1u tensor diff a.b1w b.b1w\n"); b1u_tpack_free(&a); return 2; }
+        if (b1u_tpack_load(&b, argv[2], err, sizeof err)) { fprintf(stderr, "b1u: %s: %s\n", argv[2], err); b1u_tpack_free(&a); return 1; }
+        int identical = 1;
+        for (int i = 0; i < a.n; i++) {
+            const b1u_tensor *tb = b1u_tpack_find(&b, a.t[i].name);
+            if (!tb) { printf("  %-22s only in %s\n", a.t[i].name, argv[1]); identical = 0; continue; }
+            b1u_tdiff d;
+            if (b1u_tensor_diff(&a.t[i], tb, &d)) { printf("  %-22s shape mismatch\n", a.t[i].name); identical = 0; continue; }
+            if (!d.ndiff) { printf("  %-22s bit-identical (%zu elements)\n", a.t[i].name, d.n); continue; }
+            identical = 0;
+            printf("  %-22s %zu/%zu differ  max|d| %.6g at %zu  rms %.6g  max ulp %lld\n", a.t[i].name, d.ndiff, d.n, d.max_abs, d.worst,
+                   d.rms, (long long)d.max_ulp);
+        }
+        for (int i = 0; i < b.n; i++)
+            if (!b1u_tpack_find(&a, b.t[i].name)) { printf("  %-22s only in %s\n", b.t[i].name, argv[2]); identical = 0; }
+        printf("%s\n", identical ? "packs are numerically identical" : "packs differ");
+        rc = identical ? 0 : 3;
+        b1u_tpack_free(&b);
+    } else if (!strcmp(sub, "convert")) {
+        int dt = argc >= 4 ? b1u_dtype_parse(argv[3]) : -1;
+        if (argc < 4 || dt < 0) { fprintf(stderr, "b1u tensor convert in.b1w out.b1w f32|f16|u8|i32\n"); b1u_tpack_free(&a); return 2; }
+        b1u_tpack_init(&b);
+        memcpy(b.meta, a.meta, sizeof b.meta);
+        for (int i = 0; i < a.n; i++) {
+            const b1u_tensor *src = &a.t[i];
+            /* only floating tensors change type; bytes (program, frame) stay exact */
+            int to = (src->dtype == B1U_DT_F32 || src->dtype == B1U_DT_F16) ? dt : src->dtype;
+            b1u_tensor *dst = b1u_tpack_add(&b, src->name, B1U_DT_F32, 0, NULL);
+            b1u_tensor_free(dst);
+            b1u_tensor_convert(src, dst, to);
+            b1u_tdiff d;
+            b1u_tensor_diff(src, dst, &d);
+            printf("  %-22s %s -> %s  max|err| %.6g  rms %.6g  max ulp %lld\n", src->name, b1u_dtype_name(src->dtype), b1u_dtype_name(to),
+                   d.max_abs, d.rms, (long long)d.max_ulp);
+        }
+        if (b1u_tpack_save(&b, argv[2])) { fprintf(stderr, "b1u: cannot write %s\n", argv[2]); rc = 1; }
+        b1u_tpack_free(&b);
+    } else if (!strcmp(sub, "png")) {
+        if (argc < 4) { fprintf(stderr, "b1u tensor png f.b1w name out.png\n"); b1u_tpack_free(&a); return 2; }
+        const b1u_tensor *t = b1u_tpack_find(&a, argv[2]);
+        if (!t || t->rank < 2 || (t->rank == 3 && t->shape[2] != 3) || t->rank > 3) {
+            fprintf(stderr, "b1u: '%s' is not a [H,W] or [H,W,3] tensor in %s\n", argv[2], argv[1]);
+            b1u_tpack_free(&a);
+            return 1;
+        }
+        int h = (int)t->shape[0], w = (int)t->shape[1], ch = t->rank == 3 ? 3 : 1;
+        size_t n = (size_t)w * h;
+        b1u_tstats st;
+        b1u_tensor_stats(t, &st);
+        int raw = t->dtype == B1U_DT_U8 && t->qscale == 1.0f && t->qzero == 0.0f;
+        double lo = raw ? 0 : st.min, sc = raw ? 1 : (st.max > st.min ? 255.0 / (st.max - st.min) : 0);
+        uint8_t *g = malloc(n * 3);
+        for (size_t i = 0; i < n; i++)
+            for (int c = 0; c < 3; c++) {
+                float v = b1u_tensor_get(t, i * ch + (ch == 3 ? c : 0));
+                double q = isfinite(v) ? (v - lo) * sc : 0;
+                g[i * 3 + c] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q + 0.5);
+            }
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(g, w, h, 3, 6, NULL, 0, &pb);
+        rc = b1u_write_file(argv[3], pb.data, pb.len) ? 1 : 0;
+        if (!rc) fprintf(stderr, "  wrote %s (%dx%d, %s mapped [%g, %g] -> [0, 255])\n", argv[3], w, h, t->name, raw ? 0.0 : st.min, raw ? 255.0 : st.max);
+        b1u_buf_free(&pb);
+        free(g);
+    } else {
+        fprintf(stderr, "b1u tensor: unknown subcommand '%s'\n", sub);
+        rc = 2;
+    }
+    b1u_tpack_free(&a);
+    return rc;
 }
 
 static int cmd_inspect(const char *path) {
@@ -291,6 +483,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { usage(); return 0; }
+    if (!strcmp(cmd, "tensor")) return cmd_tensor(argc - 2, argv + 2);
     if (parse(argc, argv, 2, &o)) return 2;
     char err[512] = {0};
 
@@ -304,6 +497,19 @@ int main(int argc, char **argv) {
         b1u_fabric *f = b1u_engine_fabric(e);
         fprintf(stderr, "  wrote %s (%dx%d) in %.1f ms; fabric %.1f ms, %.2f G lane-ops\n", out, o.w, o.h, b1u_now_ms() - t0,
                 f->stat_ms, (double)f->stat_lane_ops / 1e9);
+        if (o.dump_tensors) {
+            b1u_tpack pk;
+            b1u_tpack_init(&pk);
+            const b1u_scene *sc = b1u_engine_scene(e);
+            int fr = (int)(o.t * (sc && sc->fps > 0 ? sc->fps : 30));
+            if (b1u_engine_snapshot(e, o.t, fr, &pk, err, sizeof err) || b1u_tpack_save(&pk, o.dump_tensors)) {
+                fprintf(stderr, "b1u: tensor snapshot failed: %s\n", err);
+                b1u_tpack_free(&pk);
+                return 1;
+            }
+            fprintf(stderr, "  wrote %s: %d tensors (exact f32 planes, frame, program, uniforms, parameters)\n", o.dump_tensors, pk.n);
+            b1u_tpack_free(&pk);
+        }
         if (o.dump_planes) {
             /* write every memory-stack plane as a normalised greyscale PNG (debug / inspection) */
             size_t np = (size_t)f->w * f->h;
@@ -378,6 +584,7 @@ int main(int argc, char **argv) {
         b1u_scene *s = malloc(sizeof *s);
         b1u_scene_from_prompt(s, o.prompt, o.seed);
         b1u_scene_finalize(s);
+        if (apply_overrides(&o, s, err, sizeof err)) { fprintf(stderr, "b1u: %s\n", err); free(s); return 1; }
         b1u_buf b;
         b1u_buf_init(&b);
         b1u_scene_write(s, &b);
@@ -464,6 +671,63 @@ int main(int argc, char **argv) {
         return cmd_inspect(o.prompt);
     }
     if (!strcmp(cmd, "bench")) return cmd_bench(&o);
+    if (!strcmp(cmd, "params")) {
+        b1u_scene *s = malloc(sizeof *s);
+        int rc = 0;
+        if (o.scene_file) {
+            size_t n;
+            uint8_t *d = b1u_read_file(o.scene_file, &n);
+            if (!d) { fprintf(stderr, "b1u: cannot read %s\n", o.scene_file); free(s); return 1; }
+            rc = b1u_scene_read(s, (const char *)d, err, sizeof err);
+            free(d);
+        } else if (o.prompt) {
+            b1u_scene_from_prompt(s, o.prompt, o.seed);
+            b1u_scene_finalize(s);
+        } else {
+            fprintf(stderr, "b1u params \"<prompt>\" | --scene f.b1s [-o p.b1w]\n");
+            free(s);
+            return 2;
+        }
+        if (rc == 0) rc = apply_overrides(&o, s, err, sizeof err);
+        if (rc) { fprintf(stderr, "b1u: %s\n", err); free(s); return 1; }
+        if (s->mode != B1U_MODE_PAINT) {
+            printf("# mode %s: parameterised by its .b1s fields (b1u scene); no named PAINT parameters\n",
+                   s->mode == B1U_MODE_MOTION ? "motion" : "3d");
+            free(s);
+            return 0;
+        }
+        b1u_param ps[96];
+        int n = b1u_paint_params(s, ps, 96);
+        printf("# PAINT/%s parameters (%d); paste lines into a .b1s, or pass --param name=v,...\n",
+               s->paint_tmpl == B1U_PT_CORRIDOR ? "corridor" : "forest", n);
+        for (int i = 0; i < n; i++) {
+            const b1u_param *ov = b1u_scene_param_find(s, ps[i].name);
+            printf("param %-20s ", ps[i].name);
+            for (int k = 0; k < ps[i].n; k++) printf("%s%.6g", k ? "," : "", (double)ps[i].v[k]);
+            printf("%s\n", ov ? "    # overridden" : "");
+        }
+        if (o.out) {
+            b1u_tpack pk;
+            b1u_tpack_init(&pk);
+            for (int i = 0; i < n; i++) {
+                b1u_tensor *t = b1u_tpack_add_f32(&pk, ps[i].name, ps[i].v, ps[i].n);
+                snprintf(t->meta, sizeof t->meta, "source=%s\n", b1u_scene_param_find(s, ps[i].name) ? "override" : "template");
+            }
+            char sb[32];
+            b1u_tpack_meta(&pk, "generator", "b1u " B1U_VERSION_STRING);
+            b1u_tpack_meta(&pk, "kind", "paint-parameters");
+            b1u_tpack_meta(&pk, "template", s->paint_tmpl == B1U_PT_CORRIDOR ? "corridor" : "forest");
+            b1u_tpack_meta(&pk, "prompt", s->prompt);
+            snprintf(sb, sizeof sb, "%llu", (unsigned long long)s->seed);
+            b1u_tpack_meta(&pk, "seed", sb);
+            b1u_tpack_meta(&pk, "note", "authored/procedural parameters, not trained weights");
+            if (b1u_tpack_save(&pk, o.out)) { fprintf(stderr, "b1u: cannot write %s\n", o.out); rc = 1; }
+            else fprintf(stderr, "  wrote %s: %d parameter tensors\n", o.out, pk.n);
+            b1u_tpack_free(&pk);
+        }
+        free(s);
+        return rc;
+    }
     if (!strcmp(cmd, "lexicon")) {
         static const char *cats[] = {"none", "stop", "colour", "shape", "composite", "material", "sky", "terrain", "water",
                                      "style", "camera", "weather", "mood", "animation", "number", "size", "motion-mode",

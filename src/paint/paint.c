@@ -35,10 +35,25 @@ typedef struct {
     int night;
 } palette;
 
+/* corridor template parameters (named corr.* in the registry) */
+typedef struct {
+    float sun[3], ambient[3], bounce[3], sun_slope[2];
+    float wall[3], wainscot[3], window_wall[3], floor_a[3], floor_b[3], door[3], curtain[3];
+    float sky_hor[3], sky_top[3], tree[3], tree_rim[3];
+    float shaft[4], haze[4], motes, gloss;
+} cparams;
+
+/* post-pass grading parameters (post.*), shared by every template */
+typedef struct {
+    float bloom, saturation, grain, halftone, vignette, fringe;
+} postp;
+
 typedef struct {
     const b1u_scene *s;
     b1u_pb *b;
     palette pal;
+    cparams cp;
+    postp pp;
     ptrunk tr[12];
     int ntr;
     pbox bx[12];
@@ -1175,8 +1190,8 @@ static void gen_forest(pctx *P) {
 #define CW 2.1f
 #define CH 3.0f
 #define BAY 3.2f    /* window bay / ceiling beam period */
-#define SUNDY 0.27f /* toward the sun: dy per unit +x */
-#define SUNDZ 0.58f /* toward the sun: dz per unit +x */
+#define SUNDY (P->cp.sun_slope[0]) /* toward the sun: dy per unit +x */
+#define SUNDZ (P->cp.sun_slope[1]) /* toward the sun: dz per unit +x */
 
 /* anti-aliased band: 1 inside [lo, hi], edges softened over aa (register) */
 static int band(b1u_pb *b, int x, float lo, float hi, int aa) {
@@ -1303,8 +1318,8 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
     int e = cg2(b, OP_(LEN2), C(1.0f), dz);
     cg_op(b, OP_(DIV), e, dy, e, 0);
     int st = cg3(b, OP_(SSTEP), C(-0.04f), C(0.8f), e);
-    c_set(b, o, 1.0f, 0.56f, 0.36f);
-    c_mix(b, o, 0.46f, 0.42f, 0.80f, st);
+    c_set(b, o, P->cp.sky_hor[0], P->cp.sky_hor[1], P->cp.sky_hor[2]);
+    c_mix(b, o, P->cp.sky_top[0], P->cp.sky_top[1], P->cp.sky_top[2], st);
     int gz = cg2(b, OP_(SUB), dz, C(SUNDZ)), gy = cg2(b, OP_(SUB), dy, C(SUNDY));
     int gd = cg2(b, OP_(LEN2), gz, gy);
     int halo = cg2(b, OP_(MUL), gd, C(-1.8f));
@@ -1457,9 +1472,9 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         cgi2(b, OP_(MUL), tone, w);
         free_voro(b, v);
         FREE(w, el);
-        V3 tcol = v3mov(b, v3c(b, 0.06f, 0.09f, 0.12f));
+        V3 tcol = v3mov(b, K3(b, P->cp.tree));
         c_mul(b, tcol, tone);
-        c_mix(b, tcol, 0.95f, 0.52f, 0.30f, rim);
+        c_mix(b, tcol, P->cp.tree_rim[0], P->cp.tree_rim[1], P->cp.tree_rim[2], rim);
         c_mixv(b, o, tcol, crown);
         SCOPE_END
     }
@@ -1574,8 +1589,8 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         int gap = cg3(b, OP_(SSTEP), ge, C(0.002f), g);
         cgi2(b, OP_(MUL), gap, cg3(b, OP_(SSTEP), C(0.03f), C(0.006f), aa));
         int tone = cg2(b, OP_(HASH2), row, seg);
-        V3 c = v3mov(b, v3c(b, 0.48f, 0.31f, 0.20f));
-        c_mix(b, c, 0.68f, 0.47f, 0.30f, tone);
+        V3 c = v3mov(b, K3(b, P->cp.floor_a));
+        c_mix(b, c, P->cp.floor_b[0], P->cp.floor_b[1], P->cp.floor_b[2], tone);
         /* grain: fine streaks along the boards + slow figure */
         int n1 = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), p.x, C(48.0f)), cg2(b, OP_(MUL), p.z, C(1.4f)));
         int n2 = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), p.x, C(7.0f)), cg2(b, OP_(MUL), p.z, C(0.45f)), C(3.0f));
@@ -1670,7 +1685,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         cgi2(b, OP_(MUL), mu, C(8.0f));
         int y = p.y;
         /* plaster with a fine mottled tooth */
-        V3 c = v3mov(b, v3c(b, 0.80f, 0.77f, 0.72f));
+        V3 c = v3mov(b, K3(b, P->cp.wall));
         int m;
         {
             int nx = cg2(b, OP_(MUL), p.z, C(2.5f)), ny = cg2(b, OP_(MUL), y, C(2.5f));
@@ -1685,7 +1700,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             cg_op(b, OP_(SSTEP), m, e, C(0.95f), y);
             cg_f(b, e);
         }
-        c_mix(b, c, 0.54f, 0.58f, 0.64f, m);
+        c_mix(b, c, P->cp.wainscot[0], P->cp.wainscot[1], P->cp.wainscot[2], m);
         cg_f(b, m);
         m = band(b, y, 0.93f, 0.99f, aa);
         c_mix(b, c, 0.40f, 0.42f, 0.50f, m);
@@ -1716,7 +1731,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
                 FREE(dr, inr);
             }
             int m1 = rect(b, dl, y, 0.0f, 0.9f, -1.0f, 1.92f, aa);
-            c_mix(b, c, 0.50f, 0.35f, 0.25f, m1);
+            c_mix(b, c, P->cp.door[0], P->cp.door[1], P->cp.door[2], m1);
             int m2 = rect(b, dl, y, 0.05f, 0.85f, 0.06f, 1.86f, aa);
             cgi2(b, OP_(SUB), m1, m2);
             c_mix(b, c, 0.32f, 0.23f, 0.18f, m1);
@@ -1928,7 +1943,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             c_sel(b, emis, isr, o);
             SCOPE_END
         }
-        V3 c = v3mov(b, v3c(b, 0.78f, 0.74f, 0.70f));
+        V3 c = v3mov(b, K3(b, P->cp.window_wall));
         {
             SCOPE_BEGIN
             int n = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), p.z, C(2.5f)), cg2(b, OP_(MUL), p.y, C(2.5f)), C(4.0f));
@@ -1936,7 +1951,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             c_mul(b, c, n);
             int m = cg2(b, OP_(ADD), C(0.88f), aa);
             cg_op(b, OP_(SSTEP), m, m, C(0.88f), p.y);
-            c_mix(b, c, 0.56f, 0.60f, 0.66f, m);
+            c_mix(b, c, P->cp.wainscot[0] * 1.03f, P->cp.wainscot[1] * 1.03f, P->cp.wainscot[2] * 1.03f, m);
             cg_f(b, m);
             m = band(b, p.y, 0.84f, 0.92f, aa);
             c_mix(b, c, 0.88f, 0.86f, 0.82f, m);
@@ -1958,7 +1973,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             cg_op(b, OP_(MAD), zl, zl, C(BAY * 46.0f), wob);
             cg_op(b, OP_(SIN), zl, zl, 0, 0);
             cg_op(b, OP_(MAD), zl, zl, C(0.22f), C(0.78f)); /* pleat shading */
-            V3 cc = v3mov(b, v3c(b, 0.97f, 0.91f, 0.80f));
+            V3 cc = v3mov(b, K3(b, P->cp.curtain));
             c_mul(b, cc, zl);
             c_mixv(b, c, cc, curt);
             v3free(b, cc);
@@ -1990,11 +2005,11 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     int bnc = cg3(b, OP_(SSTEP), C(2.6f), C(0.0f), p.y);
     cg_op(b, OP_(MAD), bnc, isc, C(0.5f), bnc);
     cgi2(b, OP_(MUL), bnc, cg3(b, OP_(SSTEP), C(-2.6f), C(1.5f), p.x));
-    cg_op(b, OP_(MUL), bnc, bnc, C(0.26f), 0);
     cg_op(b, OP_(MUL), bnc, bnc, cg1(b, OP_(NOT), isf), 0);
-    V3 lt = {cg2(b, OP_(MUL), ao, C(0.27f)), cg2(b, OP_(MUL), ao, C(0.27f)), cg2(b, OP_(MUL), ao, C(0.47f))};
-    c_addk(b, lt, 1.0f, 0.60f, 0.42f, bnc);
-    c_addk(b, lt, 2.1f, 1.12f, 0.52f, sv);
+    const cparams *cp = &P->cp;
+    V3 lt = {cg2(b, OP_(MUL), ao, C(cp->ambient[0])), cg2(b, OP_(MUL), ao, C(cp->ambient[1])), cg2(b, OP_(MUL), ao, C(cp->ambient[2]))};
+    c_addk(b, lt, cp->bounce[0], cp->bounce[1], cp->bounce[2], bnc);
+    c_addk(b, lt, cp->sun[0], cp->sun[1], cp->sun[2], sv);
     V3 c = v3mul(b, alb, lt);
     cgi2(b, OP_(ADD), c.x, emis.x);
     cgi2(b, OP_(ADD), c.y, emis.y);
@@ -2003,10 +2018,10 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     FREE(sv, bnc, ndl, ao, isc, isl, isr);
     /* far haze: the end of the hall dissolves into warm glare */
     {
-        int hz = cg2(b, OP_(MUL), dist, C(-0.024f));
+        int hz = cg2(b, OP_(MUL), dist, C(-P->cp.haze[3]));
         cg_op(b, OP_(EXP), hz, hz, 0, 0);
         cg_op(b, OP_(SUB), hz, C(1.0f), hz, 0);
-        c_mix(b, c, 0.98f, 0.70f, 0.60f, hz);
+        c_mix(b, c, P->cp.haze[0], P->cp.haze[1], P->cp.haze[2], hz);
         cg_f(b, hz);
     }
     if (!is_reflection) {
@@ -2041,8 +2056,8 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             int rl = cg3(b, OP_(LEN3), rd.x, rd.y, rd.z);
             cgi2(b, OP_(MUL), acc, dt);
             cgi2(b, OP_(MUL), acc, rl);
-            cgi2(b, OP_(MUL), acc, C(0.045f));
-            c_addk(b, c, 1.0f, 0.54f, 0.26f, acc);
+            cgi2(b, OP_(MUL), acc, C(P->cp.shaft[3]));
+            c_addk(b, c, P->cp.shaft[0], P->cp.shaft[1], P->cp.shaft[2], acc);
             SCOPE_END
         }
         {
@@ -2075,7 +2090,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
                 FREE(cx, cy, h, h2, vis, dr, up, sp);
                 int lv = sun_vis(P, qq, C(0.01f));
                 cgi2(b, OP_(MUL), mote, lv);
-                cgi2(b, OP_(MUL), mote, C(0.9f));
+                cgi2(b, OP_(MUL), mote, C(P->cp.motes));
                 c_addk(b, c, 1.0f, 0.82f, 0.58f, mote);
                 SCOPE_END
             }
@@ -2094,6 +2109,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         cg_op(b, OP_(POW), fr, fr, C(4.0f), 0);
         cg_op(b, OP_(MAD), fr, fr, C(0.6f), C(0.10f));
         cgi2(b, OP_(MUL), fr, gloss);
+        cgi2(b, OP_(MUL), fr, C(P->cp.gloss));
         cg_op(b, OP_(SAT), fr, fr, 0, 0);
         cgi2(b, OP_(MUL), fr, isf);
         cg_op(b, OP_(STP), 4, c.x, 0, 0);
@@ -2136,8 +2152,9 @@ static void gen_post(pctx *P, int letterbox) {
     int u = cg1(b, OP_(ATTR), B1U_ATTR_U), v = cg1(b, OP_(ATTR), B1U_ATTR_V);
     /* chromatic fringe grows toward the frame edge */
     int du = cg2(b, OP_(SUB), u, C(0.5f)), dv = cg2(b, OP_(SUB), v, C(0.5f));
-    int ur = cg3(b, OP_(MAD), du, C(1.0025f), C(0.5f)), vr = cg3(b, OP_(MAD), dv, C(1.0025f), C(0.5f));
-    int ub = cg3(b, OP_(MAD), du, C(0.9975f), C(0.5f)), vb = cg3(b, OP_(MAD), dv, C(0.9975f), C(0.5f));
+    const postp *pp = &P->pp;
+    int ur = cg3(b, OP_(MAD), du, C(1.0f + pp->fringe), C(0.5f)), vr = cg3(b, OP_(MAD), dv, C(1.0f + pp->fringe), C(0.5f));
+    int ub = cg3(b, OP_(MAD), du, C(1.0f - pp->fringe), C(0.5f)), vb = cg3(b, OP_(MAD), dv, C(1.0f - pp->fringe), C(0.5f));
     V3 c = {cg3(b, OP_(SAMPLE), 4, ur, vr), cg1(b, OP_(LDP), 5), cg3(b, OP_(SAMPLE), 6, ub, vb)};
     FREE(ur, vr, ub, vb);
     /* bloom: bright neighbours at three radii */
@@ -2157,7 +2174,7 @@ static void gen_post(pctx *P, int letterbox) {
             }
             FREE(l, w);
         }
-        int k = C(P->s->paint_tmpl == B1U_PT_CORRIDOR ? 0.04f : 0.06f);
+        int k = C(pp->bloom);
         cg_op(b, OP_(MAD), c.x, acc.x, k, c.x);
         cg_op(b, OP_(MAD), c.y, acc.y, k, c.y);
         cg_op(b, OP_(MAD), c.z, acc.z, k, c.z);
@@ -2190,7 +2207,7 @@ static void gen_post(pctx *P, int letterbox) {
         int l2 = cg2(b, OP_(MUL), c.x, C(0.3f));
         cg_op(b, OP_(MAD), l2, c.y, C(0.59f), l2);
         cg_op(b, OP_(MAD), l2, c.z, C(0.11f), l2);
-        int sat = C(1.12f);
+        int sat = C(pp->saturation);
         cg_op(b, OP_(MIX), c.x, l2, c.x, sat);
         cg_op(b, OP_(MIX), c.y, l2, c.y, sat);
         cg_op(b, OP_(MIX), c.z, l2, c.z, sat);
@@ -2212,11 +2229,11 @@ static void gen_post(pctx *P, int letterbox) {
         int rad = cg1(b, OP_(SQRT), inv);
         cgi2(b, OP_(MUL), rad, C(0.42f));
         int dot = cg3(b, OP_(SSTEP), rad, cg2(b, OP_(SUB), rad, C(0.12f)), d);
-        cg_op(b, OP_(MAD), dot, dot, C(-0.07f), C(1.0f));
+        cg_op(b, OP_(MAD), dot, dot, C(-pp->halftone), C(1.0f));
         cgi2(b, OP_(MUL), c.x, dot); cgi2(b, OP_(MUL), c.y, dot); cgi2(b, OP_(MUL), c.z, dot);
         /* paper / film grain */
         int g = cg3(b, OP_(HASH3), px, py, cg_u(B1U_U_FRAME));
-        cg_op(b, OP_(MAD), g, g, C(0.045f), C(-0.0225f));
+        cg_op(b, OP_(MAD), g, g, C(pp->grain), C(-0.5f * pp->grain));
         int pg = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), px, C(0.35f)), cg2(b, OP_(MUL), py, C(0.35f)), C(2.0f));
         cg_op(b, OP_(MAD), g, pg, C(0.035f), g);
         cgi2(b, OP_(ADD), c.x, g); cgi2(b, OP_(ADD), c.y, g); cgi2(b, OP_(ADD), c.z, g);
@@ -2235,7 +2252,7 @@ static void gen_post(pctx *P, int letterbox) {
     /* vignette */
     int r2 = cg2(b, OP_(MUL), du, du);
     cg_op(b, OP_(MAD), r2, dv, dv, r2);
-    int vg = cg3(b, OP_(MAD), r2, C(-0.55f), C(1.0f));
+    int vg = cg3(b, OP_(MAD), r2, C(-pp->vignette), C(1.0f));
     cgi2(b, OP_(MUL), c.x, vg); cgi2(b, OP_(MUL), c.y, vg); cgi2(b, OP_(MUL), c.z, vg);
     cg_op(b, OP_(SAT), c.x, c.x, 0, 0);
     cg_op(b, OP_(SAT), c.y, c.y, 0, 0);
@@ -2249,22 +2266,126 @@ static void gen_post(pctx *P, int letterbox) {
 
 /* ------------------------------------------------------------------ entry points */
 
+/* ------------------------------------------------------------------ parameter registry */
+
+typedef struct { const char *name; int n; float *v; } pspec;
+
+/* every tunable number of the template, by stable name; order is the export order */
+static int param_specs(pctx *P, pspec *o) {
+    int k = 0;
+    palette *p = &P->pal;
+    cparams *c = &P->cp;
+    postp *q = &P->pp;
+#define PS(nm, ptr, cnt) (o[k].name = (nm), o[k].v = (ptr), o[k].n = (cnt), k++)
+    if (P->s->paint_tmpl == B1U_PT_CORRIDOR) {
+        PS("corr.sun", c->sun, 3); PS("corr.sun_slope", c->sun_slope, 2); PS("corr.ambient", c->ambient, 3);
+        PS("corr.bounce", c->bounce, 3); PS("corr.wall", c->wall, 3); PS("corr.wainscot", c->wainscot, 3);
+        PS("corr.window_wall", c->window_wall, 3); PS("corr.floor_a", c->floor_a, 3); PS("corr.floor_b", c->floor_b, 3);
+        PS("corr.floor_gloss", &c->gloss, 1); PS("corr.door", c->door, 3); PS("corr.curtain", c->curtain, 3);
+        PS("corr.sky_horizon", c->sky_hor, 3); PS("corr.sky_zenith", c->sky_top, 3); PS("corr.tree", c->tree, 3);
+        PS("corr.tree_rim", c->tree_rim, 3); PS("corr.shaft", c->shaft, 4); PS("corr.haze", c->haze, 4);
+        PS("corr.motes", &c->motes, 1);
+    } else {
+        PS("pal.sky_top", p->sky_top, 3); PS("pal.sky_horizon", p->sky_hor, 3); PS("pal.sun", p->sun, 3);
+        PS("pal.ambient", p->amb, 3); PS("pal.shadow", p->shadow, 3); PS("pal.haze", p->haze, 3);
+        PS("pal.leaf_dark", p->leaf_dark, 3); PS("pal.leaf_mid", p->leaf_mid, 3); PS("pal.leaf_hi", p->leaf_hi, 3);
+        PS("pal.leaf_far", p->leaf_far, 3); PS("pal.grass_dark", p->grass_dark, 3); PS("pal.grass_mid", p->grass_mid, 3);
+        PS("pal.grass_hi", p->grass_hi, 3); PS("pal.stone", p->stone, 3); PS("pal.stone_dark", p->stone_dark, 3);
+        PS("pal.moss", p->moss, 3); PS("pal.bark", p->bark, 3); PS("pal.bark_dark", p->bark_dark, 3);
+        PS("pal.soil", p->soil, 3); PS("pal.flower0", p->flowers[0], 3); PS("pal.flower1", p->flowers[1], 3);
+        PS("pal.flower2", p->flowers[2], 3); PS("pal.flower3", p->flowers[3], 3);
+    }
+    PS("post.exposure", &p->exposure, 1); PS("post.hi_tint", p->hi_tint, 3); PS("post.lo_tint", p->lo_tint, 3);
+    PS("post.bloom", &q->bloom, 1); PS("post.saturation", &q->saturation, 1); PS("post.grain", &q->grain, 1);
+    PS("post.halftone", &q->halftone, 1); PS("post.vignette", &q->vignette, 1); PS("post.fringe", &q->fringe, 1);
+#undef PS
+    return k;
+}
+#define MAX_SPECS 64
+
+/* template defaults, then the scene's named overrides */
+static void paint_setup(pctx *P, const b1u_scene *s) {
+    memset(P, 0, sizeof *P);
+    P->s = s;
+    P->seed = s->seed;
+    make_palette(&P->pal, s, s->seed);
+    P->pp = (postp){0.06f, 1.12f, 0.045f, 0.07f, 0.55f, 0.0025f};
+    if (s->paint_tmpl == B1U_PT_CORRIDOR) {
+        P->pal.exposure = 1.05f;
+        s3(P->pal.hi_tint, 1.0f, 0.86f, 0.80f);
+        s3(P->pal.lo_tint, 0.20f, 0.18f, 0.42f);
+        P->pp.bloom = 0.04f;
+        cparams *c = &P->cp;
+        s3(c->sun, 2.1f, 1.12f, 0.52f);
+        c->sun_slope[0] = 0.27f;
+        c->sun_slope[1] = 0.58f;
+        s3(c->ambient, 0.27f, 0.27f, 0.47f);
+        s3(c->bounce, 0.26f, 0.156f, 0.109f);
+        s3(c->wall, 0.80f, 0.77f, 0.72f);
+        s3(c->wainscot, 0.54f, 0.58f, 0.64f);
+        s3(c->window_wall, 0.78f, 0.74f, 0.70f);
+        s3(c->floor_a, 0.48f, 0.31f, 0.20f);
+        s3(c->floor_b, 0.68f, 0.47f, 0.30f);
+        s3(c->door, 0.50f, 0.35f, 0.25f);
+        s3(c->curtain, 0.97f, 0.91f, 0.80f);
+        s3(c->sky_hor, 1.0f, 0.56f, 0.36f);
+        s3(c->sky_top, 0.46f, 0.42f, 0.80f);
+        s3(c->tree, 0.06f, 0.09f, 0.12f);
+        s3(c->tree_rim, 0.95f, 0.52f, 0.30f);
+        c->shaft[0] = 1.0f; c->shaft[1] = 0.54f; c->shaft[2] = 0.26f; c->shaft[3] = 0.045f;
+        c->haze[0] = 0.98f; c->haze[1] = 0.70f; c->haze[2] = 0.60f; c->haze[3] = 0.024f;
+        c->motes = 0.9f;
+        c->gloss = 1.0f;
+    }
+    pspec sp[MAX_SPECS];
+    int n = param_specs(P, sp);
+    for (int i = 0; i < n; i++) {
+        const b1u_param *o = b1u_scene_param_find(s, sp[i].name);
+        if (!o) continue;
+        for (int k = 0; k < sp[i].n && k < o->n; k++) sp[i].v[k] = o->v[k];
+    }
+}
+
+int b1u_paint_params(const b1u_scene *s, b1u_param *out, int max) {
+    pctx *P = b1u_xmalloc(sizeof *P);
+    paint_setup(P, s);
+    pspec sp[MAX_SPECS];
+    int n = param_specs(P, sp), k = 0;
+    for (int i = 0; i < n && k < max; i++, k++) {
+        memset(&out[k], 0, sizeof out[k]);
+        snprintf(out[k].name, sizeof out[k].name, "%s", sp[i].name);
+        out[k].n = sp[i].n;
+        for (int j = 0; j < sp[i].n; j++) out[k].v[j] = sp[i].v[j];
+    }
+    free(P);
+    return k;
+}
+
+int b1u_paint_param_known(const b1u_scene *s, const char *name) {
+    pctx *P = b1u_xmalloc(sizeof *P);
+    paint_setup(P, s);
+    pspec sp[MAX_SPECS];
+    int n = param_specs(P, sp), r = 0;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(sp[i].name, name)) r = sp[i].n;
+    free(P);
+    return r;
+}
+
 int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t errn) {
     b1u_program_init(out);
     out->seed = s->seed;
     out->nplanes = 14;
     b1u_pb pb;
     b1u_pb_init(&pb, out);
-    pctx P;
-    memset(&P, 0, sizeof P);
-    P.s = s;
+    pctx *Pp = b1u_xmalloc(sizeof *Pp);
+    pctx P_;
+    paint_setup(Pp, s);
+    P_ = *Pp;
+    free(Pp);
+    pctx P = P_;
     P.b = &pb;
-    P.seed = s->seed;
-    make_palette(&P.pal, s, s->seed);
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
-        P.pal.exposure = 1.05f;
-        s3(P.pal.hi_tint, 1.0f, 0.86f, 0.80f);
-        s3(P.pal.lo_tint, 0.20f, 0.18f, 0.42f);
         gen_corridor(&P);
     } else {
         build_forest(&P);

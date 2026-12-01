@@ -13,6 +13,7 @@ int  b1u_engine_resize(b1u_engine*, int w, int h);
 int  b1u_export_video(b1u_engine*, const char *path, int fmt, float dur, float fps, int audio, ...);
 int  b1u_export_png(b1u_engine*, const char *path, float t, ...);
 int  b1u_export_audio(b1u_engine*, const char *path, float dur, ...);
+int  b1u_engine_snapshot(b1u_engine*, float t, int frame, b1u_tpack *out, ...);  // exact tensors of one frame
 ```
 
 Lower layers are public too:
@@ -24,6 +25,7 @@ Lower layers are public too:
 | `motion.h`, `audio.h`, `quantum.h`, `choreo.h` | the corresponding subsystems |
 | `codec.h` | every encoder and decoder |
 | `game.h` | ORB DRIFT |
+| `tensor.h` | tensors (f32/f16/u8/i32), exact f16 conversion, ULP distance, stats, diff, sealed `.b1w` packs |
 
 ### Scenes from code
 
@@ -62,5 +64,7 @@ The server binds to 127.0.0.1 by default and caps resolution (1920×1080), durat
 
 - one `key value` line per scene field (enums by name);
 - `mat …`, `obj …`, and `fig …` lines of `key=value` pairs.
+
+- `param <name> v[,v,v,v]` lines: named numeric overrides (see [TENSORS.md](TENSORS.md)).
 
 Edit it and render with `--scene file.b1s`. Write → read → write is byte-identical.

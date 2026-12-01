@@ -148,6 +148,59 @@ int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err
     return 0;
 }
 
+int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char *err, size_t errn) {
+    b1u_fabric *f = e->fab;
+    uint32_t sh3[3] = {(uint32_t)f->h, (uint32_t)f->w, 3};
+    b1u_tensor *rgb = b1u_tpack_add(out, "frame.rgb", B1U_DT_U8, 3, sh3);
+    if (b1u_engine_render(e, t, frame, rgb->data, err, errn)) return -1;
+    snprintf(rgb->meta, sizeof rgb->meta, "layout=HWC\ncolor=sRGB8\n");
+    uint32_t sh2[2] = {(uint32_t)f->h, (uint32_t)f->w};
+    for (int k = 0; k < f->nplanes; k++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "plane.%02d", k);
+        b1u_tensor *pt = b1u_tpack_add(out, nm, B1U_DT_F32, 2, sh2);
+        b1u_fabric_read_plane(f, k, pt->data);
+    }
+    uint32_t nu[1] = {B1U_NUNIFORM};
+    b1u_tensor *ut = b1u_tpack_add(out, "uniforms", B1U_DT_F32, 1, nu);
+    memcpy(ut->data, f->uniforms, sizeof(float) * B1U_NUNIFORM);
+    b1u_buf pb;
+    b1u_buf_init(&pb);
+    b1u_program_save(&e->prog, &pb);
+    uint32_t np[1] = {(uint32_t)pb.len};
+    b1u_tensor *prt = b1u_tpack_add(out, "program.b1x", B1U_DT_U8, 1, np);
+    memcpy(prt->data, pb.data, pb.len);
+    b1u_buf_free(&pb);
+    uint8_t d[32];
+    char hx[65], tmp[64];
+    b1u_program_digest(&e->prog, d);
+    b1u_hex(d, 32, hx);
+    if (e->has_scene && e->scene.mode == B1U_MODE_PAINT) {
+        b1u_param ps[96];
+        int n = b1u_paint_params(&e->scene, ps, 96);
+        for (int i = 0; i < n; i++) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "param.%s", ps[i].name);
+            b1u_tpack_add_f32(out, nm, ps[i].v, ps[i].n);
+        }
+    }
+    b1u_tpack_meta(out, "generator", "b1u " B1U_VERSION_STRING);
+    b1u_tpack_meta(out, "kind", "frame-snapshot");
+    if (e->has_scene) {
+        b1u_tpack_meta(out, "prompt", e->scene.prompt);
+        snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)e->scene.seed);
+        b1u_tpack_meta(out, "seed", tmp);
+    }
+    b1u_tpack_meta(out, "program_sha256", hx);
+    snprintf(tmp, sizeof tmp, "%.9g", (double)t);
+    b1u_tpack_meta(out, "t", tmp);
+    snprintf(tmp, sizeof tmp, "%d", frame);
+    b1u_tpack_meta(out, "frame", tmp);
+    snprintf(tmp, sizeof tmp, "%dx%d", f->w, f->h);
+    b1u_tpack_meta(out, "size", tmp);
+    return 0;
+}
+
 const b1u_scene *b1u_engine_scene(const b1u_engine *e) { return e->has_scene ? &e->scene : NULL; }
 const b1u_program *b1u_engine_program(const b1u_engine *e) { return e->has_prog ? &e->prog : NULL; }
 b1u_fabric *b1u_engine_fabric(b1u_engine *e) { return e->fab; }
