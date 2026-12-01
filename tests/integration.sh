@@ -38,6 +38,13 @@ run "run raw program" "$B" run "$OUT/t.b1x" -w 160 -h 90 -o "$OUT/raw.png"
 run "hand-written program" "$B" render --program examples/asm/plasma.b1a -w 160 -h 90 -o "$OUT/plasma.png"
 run "cellular automaton video" "$B" video --program examples/asm/life.b1a -w 160 -h 90 -d 1 --fps 10 -o "$OUT/life.gif"
 run "inspect image" "$B" inspect "$OUT/torus.png"
+echo "[synth: learn a corpus, generate from it]"
+run "learn corpus (png)" "$B" learn "$OUT/pforest.png" --tags "forest ruins path" "$OUT/mtn.png" --tags "mountains snow" -w 320 -h 180 -o "$OUT/c.b1w"
+run "corpus is a sealed tensor pack" "$B" tensor info "$OUT/c.b1w"
+run "render with corpus" "$B" render "a forest glade with ruins" -w 320 -h 180 --corpus "$OUT/c.b1w" --k 2 -o "$OUT/syn1.png" --threads 1
+run "render with corpus (4 threads)" "$B" render "a forest glade with ruins" -w 320 -h 180 --corpus "$OUT/c.b1w" --k 2 -o "$OUT/syn4.png" --threads 4
+if cmp -s "$OUT/syn1.png" "$OUT/syn4.png"; then ok "synth is thread-invariant (byte-identical PNG)"; else bad "synth differs across threads"; fi
+run "video with corpus (field carried)" "$B" video "a forest glade with ruins" -w 160 -h 90 -d 0.5 --fps 8 --corpus "$OUT/c.b1w" --k 2 --no-audio -o "$OUT/syn.gif"
 for q in examples/quantum/*.b1q; do run "quantum $(basename "$q")" "$B" quantum "$q"; done
 
 echo "[determinism]"

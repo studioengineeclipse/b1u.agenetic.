@@ -12,6 +12,8 @@ struct b1u_engine {
     int has_prog;
     int raw_program;
     float input[4];
+    b1u_post_fn post;
+    void *post_user;
 };
 
 const char *b1u_version(void) { return B1U_VERSION_STRING; }
@@ -22,7 +24,7 @@ b1u_engine *b1u_engine_new(int w, int h, int threads) {
     e->w = w;
     e->h = h;
     e->threads = threads;
-    e->fab = b1u_fabric_new(w, h, B1U_3D_PLANES, threads);
+    e->fab = b1u_fabric_new(w, h, B1U_ENGINE_PLANES, threads);
     b1u_program_init(&e->prog);
     return e;
 }
@@ -39,7 +41,7 @@ int b1u_engine_resize(b1u_engine *e, int w, int h) {
     if (w == e->w && h == e->h) return 0;
     uint64_t seed = e->fab->seed;
     b1u_fabric_free(e->fab);
-    e->fab = b1u_fabric_new(w, h, B1U_3D_PLANES, e->threads);
+    e->fab = b1u_fabric_new(w, h, B1U_ENGINE_PLANES, e->threads);
     b1u_fabric_set_seed(e->fab, seed);
     e->w = w;
     e->h = h;
@@ -65,6 +67,8 @@ int b1u_engine_set_scene(b1u_engine *e, const b1u_scene *s, char *err, size_t er
     b1u_program_free(&e->prog);
     e->prog = np;
     e->has_prog = 1;
+    /* a program that places no subjects must not inherit the last scene's mask */
+    memset(e->fab->planes[B1U_PL_SUBJECT], 0, sizeof(float) * (size_t)e->fab->w * e->fab->h);
     e->scene = *s;
     e->has_scene = 1;
     e->raw_program = 0;
@@ -145,8 +149,16 @@ int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err
     f->uniforms[B1U_U_HEIGHT] = (float)f->h;
     f->uniforms[B1U_U_ASPECT] = (float)f->w / (float)f->h;
     if (b1u_fabric_run(f, &e->prog, err, errn) != 0) return -1;
-    if (rgb) b1u_fabric_read_rgb8(f, rgb, (uint32_t)frame);
+    if (rgb) {
+        b1u_fabric_read_rgb8(f, rgb, (uint32_t)frame);
+        if (e->post && e->post(e->post_user, rgb, f->planes[B1U_PL_SUBJECT], f->w, f->h, t, frame, err, errn)) return -1;
+    }
     return 0;
+}
+
+void b1u_engine_set_post(b1u_engine *e, b1u_post_fn fn, void *user) {
+    e->post = fn;
+    e->post_user = user;
 }
 
 int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char *err, size_t errn) {

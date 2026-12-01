@@ -4,6 +4,7 @@
 #include <complex.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "b1u/b1u.h"
 #include "b1u/game.h"
@@ -635,7 +636,7 @@ static void test_paint(void) {
         b1u_program prog;
         char err[256];
         CHECK(b1u_compile_paint(s, &prog, err, sizeof err) == 0, "compile '%s': %s", prompts[k], err);
-        CHECK(b1u_verify(&prog, B1U_3D_PLANES, err, sizeof err) == 0, "verify '%s': %s", prompts[k], err);
+        CHECK(b1u_verify(&prog, B1U_ENGINE_PLANES, err, sizeof err) == 0, "verify '%s': %s", prompts[k], err);
         CHECK(prog.ncode > 500, "'%s' program is substantial (%d instr)", prompts[k], prog.ncode);
         b1u_program_free(&prog);
         uint8_t ref[32];
@@ -1106,6 +1107,134 @@ static void test_game(void) {
     CHECK(!memcmp(d[0], d[1], 32) && scores[0] == scores[1], "replay differs (1 vs 3 threads)");
 }
 
+/* SYNTH: learn a corpus from frames B1U itself rendered, then generate from it */
+static int write_png(const char *path, const uint8_t *rgb, int w, int h) {
+    b1u_buf pb;
+    b1u_buf_init(&pb);
+    b1u_png_encode(rgb, w, h, 3, 6, NULL, 0, &pb);
+    int rc = b1u_write_file(path, pb.data, pb.len);
+    b1u_buf_free(&pb);
+    return rc;
+}
+
+static void test_synth(void) {
+    section("synth: corpus learning + PatchMatch generation on the fabric");
+    char err[256] = {0};
+    const int W = 192, H = 108;
+    /* corpus: two painted worlds (PNG, so no external decoder is involved) */
+    const char *srcp[2] = {"a forest path with stone ruins", "snowy mountains over a lake"};
+    char paths[2][128];
+    uint8_t *rgb = malloc((size_t)W * H * 3);
+    for (int i = 0; i < 2; i++) {
+        b1u_engine *e = b1u_engine_new(W, H, 0);
+        CHECK(b1u_engine_set_prompt(e, srcp[i], 11 + i, err, sizeof err) == 0, "corpus prompt: %s", err);
+        b1u_engine_render(e, 0.5f, 0, rgb, err, sizeof err);
+        snprintf(paths[i], sizeof paths[i], "%s/b1u-synth-%d-%d.png", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(), i);
+        CHECK(write_png(paths[i], rgb, W, H) == 0, "write corpus png");
+        b1u_engine_free(e);
+    }
+    const char *pp[2] = {paths[0], paths[1]};
+    const char *tags[2] = {"forest ruins path stone", "mountains lake snow"};
+    b1u_tpack pk;
+    b1u_tpack_init(&pk);
+    int rc = b1u_corpus_learn(pp, tags, 2, W, H, 0.5f, 0, &pk, err, sizeof err);
+    CHECK(rc == 0, "learn: %s", err);
+    const b1u_tensor *fr = b1u_tpack_find(&pk, "frames"), *sj = b1u_tpack_find(&pk, "subject");
+    CHECK(fr && fr->rank == 4 && fr->shape[0] == 2 && fr->shape[1] == (uint32_t)H && fr->shape[2] == (uint32_t)W, "frames tensor shape");
+    CHECK(sj && sj->rank == 3 && sj->shape[0] == 2, "subject tensor present");
+    char tv[128];
+    CHECK(b1u_meta_get(pk.meta, "tags.0", tv, sizeof tv) && !strcmp(tv, tags[0]), "captions stored");
+    /* sealed round trip */
+    b1u_buf wb;
+    b1u_buf_init(&wb);
+    b1u_tpack_write(&pk, &wb);
+    b1u_tpack pk2;
+    b1u_tpack_init(&pk2);
+    CHECK(b1u_tpack_read(&pk2, wb.data, wb.len, err, sizeof err) == 0, "corpus reload: %s", err);
+    wb.data[wb.len / 2] ^= 1;
+    b1u_tpack pk3;
+    b1u_tpack_init(&pk3);
+    CHECK(b1u_tpack_read(&pk3, wb.data, wb.len, err, sizeof err) != 0, "flipped corpus bit accepted");
+    b1u_tpack_free(&pk3);
+    b1u_buf_free(&wb);
+    /* guide: a different world */
+    b1u_engine *eg = b1u_engine_new(W, H, 0);
+    b1u_engine_set_prompt(eg, "a forest glade with old ruins in autumn", 5, err, sizeof err);
+    uint8_t *guide = malloc((size_t)W * H * 3);
+    b1u_engine_render(eg, 1.0f, 0, guide, err, sizeof err);
+    uint8_t *out[2];
+    b1u_synth_stats st[2];
+    for (int run = 0; run < 2; run++) {
+        b1u_synth_opts o;
+        b1u_synth_defaults(&o);
+        o.k = 2;
+        o.threads = run ? 4 : 1;
+        o.sharp = 1e6f; /* each atom shows its own match: pixels are exact corpus pixels */
+        o.grade = 0.0f;
+        b1u_synth *s = b1u_synth_new(&pk2, &o, err, sizeof err);
+        CHECK(s != NULL, "synth_new: %s", err);
+        if (!s) return;
+        b1u_synth_set_prompt(s, "a forest glade with old ruins in autumn");
+        out[run] = malloc((size_t)W * H * 3);
+        CHECK(b1u_synth_frame(s, guide, NULL, W, H, out[run], 0, err, sizeof err) == 0, "synth_frame: %s", err);
+        b1u_synth_get_stats(s, &st[run]);
+        /* continuing the field (video) works and stays finite */
+        uint8_t *o2 = malloc((size_t)W * H * 3);
+        CHECK(b1u_synth_frame(s, guide, NULL, W, H, o2, 1, err, sizeof err) == 0, "continue: %s", err);
+        free(o2);
+        b1u_synth_free(s);
+    }
+    CHECK(!memcmp(out[0], out[1], (size_t)W * H * 3), "synth output differs between 1 and 4 threads");
+    CHECK(st[0].mean_err == st[0].mean_err && st[0].mean_err >= 0, "match error is finite");
+    CHECK(st[0].coherence > 0.05, "field has coherent regions (%.3f)", st[0].coherence);
+    CHECK(st[0].levels >= 1 && st[0].lane_ops > 0, "ran on the fabric");
+    /* the caption ranked the forest frame first */
+    CHECK(st[0].chosen[0] == 0, "caption ranking chose frame %d", st[0].chosen[0]);
+    /* provenance: every generated pixel is a pixel of the learned corpus (in its own colour space,
+     * before grading) */
+    {
+        uint8_t *seen = calloc(1 << 21, 1); /* 24-bit colour set */
+        const uint8_t *cp = fr->data;
+        for (size_t i = 0; i < (size_t)2 * W * H; i++) {
+            uint32_t c = (uint32_t)cp[i * 3] << 16 | (uint32_t)cp[i * 3 + 1] << 8 | cp[i * 3 + 2];
+            seen[c >> 3] |= (uint8_t)(1u << (c & 7));
+        }
+        size_t miss = 0;
+        for (size_t i = 0; i < (size_t)W * H; i++) {
+            uint32_t c = (uint32_t)out[0][i * 3] << 16 | (uint32_t)out[0][i * 3 + 1] << 8 | out[0][i * 3 + 2];
+            if (!(seen[c >> 3] & (1u << (c & 7)))) miss++;
+        }
+        CHECK(miss == 0, "%zu generated pixels are not corpus pixels", miss);
+        free(seen);
+    }
+    size_t diff = 0;
+    for (size_t i = 0; i < (size_t)W * H * 3; i++) diff += out[0][i] != guide[i];
+    CHECK(diff > (size_t)W * H, "output is not the guide");
+    /* engine post stage */
+    {
+        b1u_synth_opts o;
+        b1u_synth_defaults(&o);
+        o.k = 2;
+        b1u_synth *s = b1u_synth_new(&pk2, &o, err, sizeof err);
+        uint8_t *a = malloc((size_t)W * H * 3);
+        b1u_engine_set_post(eg, b1u_synth_post, s);
+        CHECK(b1u_engine_render(eg, 1.0f, 0, a, err, sizeof err) == 0, "render with post: %s", err);
+        CHECK(memcmp(a, guide, (size_t)W * H * 3) != 0, "post stage changed the frame");
+        b1u_engine_set_post(eg, NULL, NULL);
+        free(a);
+        b1u_synth_free(s);
+    }
+    b1u_engine_free(eg);
+    free(out[0]);
+    free(out[1]);
+    free(guide);
+    free(rgb);
+    b1u_tpack_free(&pk);
+    b1u_tpack_free(&pk2);
+    remove(paths[0]);
+    remove(paths[1]);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -1128,6 +1257,7 @@ int main(void) {
     test_worlds();
     test_characters();
     test_game();
+    test_synth();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;
 }

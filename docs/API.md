@@ -14,6 +14,19 @@ int  b1u_export_video(b1u_engine*, const char *path, int fmt, float dur, float f
 int  b1u_export_png(b1u_engine*, const char *path, float t, ...);
 int  b1u_export_audio(b1u_engine*, const char *path, float dur, ...);
 int  b1u_engine_snapshot(b1u_engine*, float t, int frame, b1u_tpack *out, ...);  // exact tensors of one frame
+void b1u_engine_set_post(b1u_engine*, b1u_post_fn fn, void *user);  // post stage on every frame (+ subject mask)
+```
+
+SYNTH (`synth.h`): learn a corpus, then generate every final pixel from it:
+
+```c
+int  b1u_corpus_learn(const char *const *paths, const char *const *captions, int n, int w, int h,
+                      float every_sec, int max_frames, b1u_tpack *out, char *err, size_t errn);
+b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *o, char *err, size_t errn);
+void b1u_synth_set_prompt(b1u_synth*, const char *prompt);           // caption ranking
+int  b1u_synth_frame(b1u_synth*, const uint8_t *guide, const float *subject, int w, int h,
+                     uint8_t *out, int continue_field, char *err, size_t errn);
+b1u_engine_set_post(e, b1u_synth_post, synth);                        // or attach to an engine
 ```
 
 Lower layers are public too:
@@ -26,6 +39,7 @@ Lower layers are public too:
 | `codec.h` | every encoder and decoder |
 | `game.h` | ORB DRIFT |
 | `tensor.h` | tensors (f32/f16/u8/i32), exact f16 conversion, ULP distance, stats, diff, sealed `.b1w` packs |
+| `synth.h` | corpus learning and PatchMatch/EM pixel synthesis on the fabric |
 
 ### Scenes from code
 

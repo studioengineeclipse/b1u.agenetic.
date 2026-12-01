@@ -238,6 +238,10 @@ enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1
 #define B1U_R3_TRAILSZ (B1U_R3_TRAILPTS * 2 + 2)
 
 #define B1U_3D_PLANES 16
+/* the engine's fabric carries one more plane: the subject mask (coverage of generated
+ * characters), which programs that place subjects write and the post stage (SYNTH) reads */
+#define B1U_PL_SUBJECT 16
+#define B1U_ENGINE_PLANES 17
 
 /* compile a 3D scene to an atom program */
 int b1u_compile_3d(const b1u_scene *s, b1u_program *out, char *err, size_t errn);

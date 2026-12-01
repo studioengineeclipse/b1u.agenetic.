@@ -1,0 +1,87 @@
+/*
+ * B1U SYNTH — non-parametric pixel generation from a learned corpus.
+ *
+ * Learning stores real frames from videos or images as a tensor corpus. Those frames are
+ * the engine's weights: every pixel B1U generates in this mode is a pixel that was really
+ * drawn, painted or filmed, with its linework, shading, grain and compression texture intact.
+ *
+ * Generation runs on the Atom Fabric. The fabric is stacked: the output region on top, then
+ * K corpus frames chosen for the shot, each frame occupying its own band of atoms with its
+ * pixels and structure features in the memory stack. Every output atom keeps a
+ * nearest-neighbour field entry (corpus frame, x, y) and improves it by PatchMatch:
+ * jump-flood propagation from neighbouring atoms at halving distances, plus seeded random
+ * search through the corpus. The patch it points at is the corpus patch that best fits the
+ * guide (B1U's own render of the prompt: world, light, figures) around that atom. Finally
+ * every atom votes the pixels of the overlapping matched patches into the output.
+ *
+ * There is no neural network anywhere: the weights are the corpus, and inference is a
+ * deterministic, seeded search. The output is bit-identical for any thread count.
+ */
+#ifndef B1U_SYNTH_H
+#define B1U_SYNTH_H
+
+#include "b1u/tensor.h"
+
+/* Decode videos and images into a corpus pack. PNG is decoded natively; video containers
+ * and JPEG go through ffmpeg (decode only). Frames are scaled to cover w x h, centre-cropped,
+ * sampled every `every_sec` seconds, and near-duplicates are dropped.
+ *   "frames" u8 [N, h, w, 3]   (qscale 1/255): the corpus pixels
+ *   "source" i32 [N, 2]        source file index, time in ms
+ *   "subject" u8 [N, h, w]     where each frame has drawn subjects (inked characters, creatures)
+ * tags[i] (may be NULL) captions source i ("forest ruins moth creature"); captions are how a
+ * prompt finds its material, the way a captioned dataset is searched. */
+int b1u_corpus_learn(const char *const *paths, const char *const *tags, int npaths, int w, int h, float every_sec,
+                     int max_frames, b1u_tpack *out, char *err, size_t errn);
+
+typedef struct b1u_synth b1u_synth;
+
+typedef struct {
+    int k;           /* corpus frames stacked per shot (default 6) */
+    int rounds;      /* EM rounds (search + vote) for a new shot (default 4) */
+    int rounds_cont; /* EM rounds when continuing from the previous frame (default 2) */
+    int passes;      /* PatchMatch passes per round (default 4, even) */
+    float structure; /* weight of the guide's layout against the corpus texture (default 2) */
+    int blur;        /* guide low-pass radius in pixels (0: height / 60) */
+    float coherence; /* bias toward propagated (coherent) matches, 0..0.6 (default 0.25) */
+    float chroma;    /* weight of colour in the match, relative to luminance (default 0.6) */
+    float guide_mix; /* how much of the guide's colour is kept in the output (default 0) */
+    float sharp;     /* final vote: weight of the atom's own match against its 8 neighbours (default 4) */
+    int levels;      /* pyramid levels, coarse to fine (default 3) */
+    float place;     /* placement prior: cost of copying from far up/down the frame (default 0.04) */
+    float subject;   /* weight of the subject channel: drawn subjects where the guide has them,
+                        scenery elsewhere (default 0.15) */
+    float grade;     /* how far the output's colour moves toward the guide's light (default 0.5) */
+    int threads;
+    uint64_t seed;
+} b1u_synth_opts;
+
+void b1u_synth_defaults(b1u_synth_opts *o);
+/* corpus must hold "frames"; it is copied, so the pack may be freed afterwards */
+b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *o, char *err, size_t errn);
+/* generate one w x h frame guided by guide_rgb into out_rgb (may alias guide_rgb).
+ * subject (w*h, 0..1, may be NULL) marks where the guide has characters: there the corpus's
+ * drawn subjects are copied, elsewhere its scenery. NULL estimates it from the guide's ink.
+ * continue_field carries the field and the chosen corpus frames from the previous call
+ * (temporal coherence for video); it is ignored if the size changed. */
+int b1u_synth_frame(b1u_synth *s, const uint8_t *guide_rgb, const float *subject, int w, int h, uint8_t *out_rgb,
+                    int continue_field, char *err, size_t errn);
+/* rank corpus frames by how many of the prompt's words their captions carry: scenery words
+ * for the world, character words (by B1U's lexicon) for the subject slots */
+void b1u_synth_set_prompt(b1u_synth *s, const char *prompt);
+/* engine post hook: continues the field when frame == previous frame + 1 */
+int b1u_synth_post(void *synth, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err,
+                   size_t errn);
+/* statistics of the last frame */
+typedef struct {
+    int chosen[16], k;   /* corpus frame indices stacked for the shot */
+    double ms;           /* wall time of the last frame */
+    double mean_err;     /* mean patch distance of the final field */
+    double coherence;    /* fraction of atoms whose match continues its right neighbour's */
+    int levels;
+    int nsubj;           /* chosen frames aligned onto the guide's subject */
+    uint64_t lane_ops;
+} b1u_synth_stats;
+void b1u_synth_get_stats(const b1u_synth *s, b1u_synth_stats *st);
+void b1u_synth_free(b1u_synth *s);
+
+#endif

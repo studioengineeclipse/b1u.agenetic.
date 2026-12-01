@@ -33,6 +33,10 @@ typedef struct {
     int nparam_kv;
     const char *dump_tensors;
     int px, py, limit;
+    const char *corpus;     /* SYNTH: learned corpus pack */
+    const char *guide_out;  /* SYNTH: also save the guide frame */
+    int synth_k, synth_iters, synth_blur;
+    float synth_mix, synth_coh, synth_struct, synth_place, synth_sharp, synth_rar, synth_chroma, synth_grade;
 } opts;
 
 static void usage(void) {
@@ -56,11 +60,16 @@ static void usage(void) {
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
             "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
+            "  learn   clip.mp4 [--tags \"caption words\"] img.png ... -o corpus.b1w [-w 960 -h 540] [--every 0.25] [--max N]\n"
+            "                                                     learn a pixel corpus (the weights of SYNTH)\n"
             "  tensor  info|stats f.b1w | diff a.b1w b.b1w | convert in.b1w out.b1w f32|f16|u8\n"
             "          | png f.b1w name out.png                  inspect / convert tensor packs\n"
             "  version\n\n"
             "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
             "params: --params p.b1w  --param name=v[,v,v,v] (repeatable)\n"
+            "synth:  --corpus c.b1w [--k N] [--iters rounds] [--structure v] [--blur px] [--coherence v]\n"
+            "        [--place v] [--subject v] [--chroma v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
+            "        generate the final pixels from a learned corpus (render, video, serve)\n"
             "debug:  --dump-planes prefix | --dump-tensors f.b1w (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
 }
@@ -92,6 +101,19 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--pixel")) {
             if (sscanf(NEXT(), "%d,%d", &o->px, &o->py) != 2) { fprintf(stderr, "--pixel expects X,Y\n"); return -1; }
         } else if (!strcmp(a, "--limit")) o->limit = atoi(NEXT());
+        else if (!strcmp(a, "--corpus")) o->corpus = NEXT();
+        else if (!strcmp(a, "--guide")) o->guide_out = NEXT();
+        else if (!strcmp(a, "--k")) o->synth_k = atoi(NEXT());
+        else if (!strcmp(a, "--iters")) o->synth_iters = atoi(NEXT());
+        else if (!strcmp(a, "--synth-mix")) o->synth_mix = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--coherence")) o->synth_coh = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--structure")) o->synth_struct = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--blur")) o->synth_blur = atoi(NEXT());
+        else if (!strcmp(a, "--place")) o->synth_place = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--sharp")) o->synth_sharp = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--subject")) o->synth_rar = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--chroma")) o->synth_chroma = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--grade")) o->synth_grade = strtof(NEXT(), NULL);
         else if (!strcmp(a, "--param")) {
             const char *kv = NEXT();
             if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;
@@ -170,7 +192,125 @@ static int apply_overrides(const opts *o, b1u_scene *s, char *err, size_t errn) 
     return 0;
 }
 
+/* ------------------------------------------------------------------ SYNTH */
+
+typedef struct {
+    b1u_synth *s;
+    const char *guide_out;
+} cli_synth;
+static cli_synth g_synth;
+
+static int cli_post(void *u, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err, size_t errn) {
+    cli_synth *c = u;
+    if (c->guide_out) {
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(rgb, w, h, 3, 6, NULL, 0, &pb);
+        b1u_write_file(c->guide_out, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        fprintf(stderr, "  guide frame -> %s\n", c->guide_out);
+        c->guide_out = NULL;
+    }
+    return b1u_synth_post(c->s, rgb, subject, w, h, t, frame, err, errn);
+}
+
+static int attach_synth(b1u_engine *e, const opts *o, char *err, size_t errn) {
+    if (!o->corpus) return 0;
+    b1u_tpack pk;
+    if (b1u_tpack_load(&pk, o->corpus, err, errn)) return -1;
+    b1u_synth_opts so;
+    b1u_synth_defaults(&so);
+    if (o->synth_k > 0) so.k = o->synth_k;
+    if (o->synth_iters > 0) so.rounds = o->synth_iters;
+    if (o->synth_struct > 0) so.structure = o->synth_struct;
+    if (o->synth_blur > 0) so.blur = o->synth_blur;
+    if (o->synth_place > 0) so.place = o->synth_place;
+    if (o->synth_sharp > 0) so.sharp = o->synth_sharp;
+    if (o->synth_rar != 0) so.subject = o->synth_rar < 0 ? 0 : o->synth_rar;
+    if (o->synth_chroma > 0) so.chroma = o->synth_chroma;
+    if (o->synth_grade != 0) so.grade = o->synth_grade < 0 ? 0 : o->synth_grade;
+    if (o->synth_mix > 0) so.guide_mix = o->synth_mix;
+    if (o->synth_coh > 0) so.coherence = o->synth_coh;
+    so.threads = o->threads;
+    so.seed = o->seed ? o->seed : 1;
+    g_synth.s = b1u_synth_new(&pk, &so, err, errn);
+    const b1u_tensor *fr = b1u_tpack_find(&pk, "frames");
+    char src[256];
+    if (g_synth.s)
+        fprintf(stderr, "  synth: corpus %s, %u frames %ux%u (%s), k=%d\n", o->corpus, fr->shape[0], fr->shape[2], fr->shape[1],
+                b1u_meta_get(pk.meta, "sources", src, sizeof src) ? src : "?", so.k);
+    b1u_tpack_free(&pk);
+    if (!g_synth.s) return -1;
+    g_synth.guide_out = o->guide_out;
+    const b1u_scene *sc = b1u_engine_scene(e);
+    b1u_synth_set_prompt(g_synth.s, o->prompt ? o->prompt : sc ? sc->prompt : NULL);
+    b1u_engine_set_post(e, cli_post, &g_synth);
+    return 0;
+}
+
+static void report_synth(void) {
+    if (!g_synth.s) return;
+    b1u_synth_stats st;
+    b1u_synth_get_stats(g_synth.s, &st);
+    fprintf(stderr, "  synth: %.1f ms, %.2f G lane-ops, mean patch error %.5f, coherence %.1f%%, corpus frames", st.ms,
+            (double)st.lane_ops / 1e9, st.mean_err, st.coherence * 100.0);
+    for (int i = 0; i < st.k; i++) fprintf(stderr, " %d%s", st.chosen[i], i >= st.k - st.nsubj ? "(subject)" : "");
+    fputc('\n', stderr);
+}
+
+static int cmd_learn(int argc, char **argv) {
+    const char *out = "corpus.b1w";
+    int w = 960, h = 540, mx = 0;
+    float every = 0.25f;
+    const char *paths[256], *tags[256];
+    int np = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "-w") && i + 1 < argc) w = atoi(argv[++i]);
+        else if (!strcmp(a, "-h") && i + 1 < argc) h = atoi(argv[++i]);
+        else if (!strcmp(a, "--every") && i + 1 < argc) every = strtof(argv[++i], NULL);
+        else if (!strcmp(a, "--max") && i + 1 < argc) mx = atoi(argv[++i]);
+        else if (!strcmp(a, "--tags") && i + 1 < argc) {
+            if (!np) { fprintf(stderr, "learn: --tags captions the file before it\n"); return 2; }
+            tags[np - 1] = argv[++i];
+        }
+        else if (a[0] == '-' && a[1]) { fprintf(stderr, "learn: unknown option %s\n", a); return 2; }
+        else if (np < 256) { tags[np] = NULL; paths[np++] = a; }
+    }
+    if (!np) { fprintf(stderr, "b1u learn video.mp4|image.png ... -o corpus.b1w [-w W -h H] [--every s] [--max N]\n"); return 2; }
+    b1u_tpack pk;
+    b1u_tpack_init(&pk);
+    char err[512] = {0};
+    double t0 = b1u_now_ms();
+    if (b1u_corpus_learn(paths, tags, np, w, h, every, mx, &pk, err, sizeof err)) {
+        fprintf(stderr, "b1u: %s\n", err);
+        b1u_tpack_free(&pk);
+        return 1;
+    }
+    if (b1u_tpack_save(&pk, out)) { fprintf(stderr, "b1u: cannot write %s\n", out); b1u_tpack_free(&pk); return 1; }
+    const b1u_tensor *fr = b1u_tpack_find(&pk, "frames");
+    const b1u_tensor *so = b1u_tpack_find(&pk, "source");
+    int per[256] = {0};
+    for (uint32_t i = 0; i < fr->shape[0]; i++) per[((int32_t *)so->data)[i * 2]]++;
+    for (int i = 0; i < np; i++) fprintf(stderr, "  %4d frames  %s%s%s%s\n", per[i], paths[i], tags[i] ? "  [" : "", tags[i] ? tags[i] : "", tags[i] ? "]" : "");
+    fprintf(stderr, "  wrote %s: %u frames at %dx%d (%.1f MB) in %.1f s\n", out, fr->shape[0], w, h,
+            (double)b1u_tensor_nbytes(fr) / 1e6, (b1u_now_ms() - t0) / 1000.0);
+    b1u_tpack_free(&pk);
+    return 0;
+}
+
+static b1u_engine *make_engine_core(opts *o, char *err, size_t errn);
 static b1u_engine *make_engine(opts *o, char *err, size_t errn) {
+    b1u_engine *e = make_engine_core(o, err, errn);
+    if (e && attach_synth(e, o, err, errn)) {
+        b1u_engine_free(e);
+        return NULL;
+    }
+    return e;
+}
+
+static b1u_engine *make_engine_core(opts *o, char *err, size_t errn) {
     b1u_engine *e = b1u_engine_new(o->w, o->h, o->threads);
     if (!e) { snprintf(err, errn, "invalid resolution %dx%d", o->w, o->h); return NULL; }
     if (o->program) {
@@ -652,6 +792,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { usage(); return 0; }
     if (!strcmp(cmd, "tensor")) return cmd_tensor(argc - 2, argv + 2);
+    if (!strcmp(cmd, "learn")) return cmd_learn(argc - 2, argv + 2);
     if (parse(argc, argv, 2, &o)) return 2;
     char err[512] = {0};
 
@@ -665,6 +806,7 @@ int main(int argc, char **argv) {
         b1u_fabric *f = b1u_engine_fabric(e);
         fprintf(stderr, "  wrote %s (%dx%d) in %.1f ms; fabric %.1f ms, %.2f G lane-ops\n", out, o.w, o.h, b1u_now_ms() - t0,
                 f->stat_ms, (double)f->stat_lane_ops / 1e9);
+        report_synth();
         if (o.dump_tensors) {
             b1u_tpack pk;
             b1u_tpack_init(&pk);
@@ -717,6 +859,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         fprintf(stderr, "  wrote %s: %.1fs @ %.0f fps, %dx%d in %.1f s\n", out, dur, o.fps, o.w, o.h, (b1u_now_ms() - t0) / 1000.0);
+        report_synth();
         b1u_engine_free(e);
         return 0;
     }

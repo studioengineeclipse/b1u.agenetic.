@@ -1033,6 +1033,8 @@ static void dlock(fdr *D, int a, float R, float x0, float y0, float x1, float y1
 static void gen_figures_drawn(pctx *P) {
     b1u_pb *b = P->b;
     const b1u_scene *sc = P->s;
+    /* subject mask (plane 16): every atom clears it, figures raise it where they are seen */
+    cg_op(b, OP_(STP), B1U_PL_SUBJECT, C(0.0f), 0, 0);
     for (int f = 0; f < sc->nfigures && f < 2; f++) {
         const b1u_figure_look *L = &sc->figs[f];
         SCOPE_BEGIN
@@ -1388,6 +1390,9 @@ static void gen_figures_drawn(pctx *P) {
         int vis = cg2(b, OP_(LT), zc, zs);
         cgi2(b, OP_(MUL), vis, D.cov);
         acc_over(b, vis, D.out);
+        int sm = cg1(b, OP_(LDP), B1U_PL_SUBJECT);
+        cgi2(b, OP_(MAX), sm, vis);
+        cg_op(b, OP_(STP), B1U_PL_SUBJECT, sm, 0, 0);
         int vz = cg2(b, OP_(GT), vis, C(0.5f));
         cg_op(b, OP_(SEL), zs, vz, zc, zs);
         cg_op(b, OP_(STP), 7, zs, 0, 0);
@@ -3173,7 +3178,7 @@ int b1u_paint_param_known(const b1u_scene *s, const char *name) {
 int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t errn) {
     b1u_program_init(out);
     out->seed = s->seed;
-    out->nplanes = 14;
+    out->nplanes = s->paint_tmpl == B1U_PT_CORRIDOR ? 14 : B1U_ENGINE_PLANES;
     b1u_pb pb;
     b1u_pb_init(&pb, out);
     pctx *Pp = b1u_xmalloc(sizeof *Pp);

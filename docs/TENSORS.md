@@ -7,7 +7,9 @@ ULP distance (how many representable floats apart two values are), and packs are
 with SHA-256.
 
 B1U has no trained weights. Its parameters are authored by people or derived procedurally
-by the compilers, and every pack records where its numbers came from.
+by the compilers. Learned corpora (`b1u learn`, see [SYNTH.md](SYNTH.md)) are data, not fitted
+parameters: real frames with their sources and captions. Every pack records where its numbers
+came from.
 
 ## Tensor
 

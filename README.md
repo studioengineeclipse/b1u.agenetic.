@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 455 unit/property checks + 50 end-to-end checks
+make test            # 480 unit/property checks + 56 end-to-end checks
 ```
 
 ## Use it
@@ -170,6 +170,24 @@ scenes and fights, PAINT scenery, or motion design. It works live as well as off
 Sizes are defined at 540p and scale with the frame, so a program compiled once paints
 identically at any resolution and under dynamic-resolution streaming.
 
+## SYNTH: pixels from a learned corpus
+
+`b1u learn` turns videos and images into a sealed corpus: their frames, where each frame's
+drawn subjects are, and a caption for each source. `--corpus` then generates every final
+pixel from those learned frames on the Atom Fabric. B1U's own render of the prompt is the
+guide that decides the world, the light, and where the characters stand. A PatchMatch search
+over a stacked fabric, refined coarse to fine with EM texture rounds, copies the corpus's real
+linework, cel shading, and painted texture into that layout. There is no neural network: the
+corpus is the weights, and inference is a deterministic search. The tests check that every
+generated pixel is a corpus pixel and that output is identical across thread counts. See
+[docs/SYNTH.md](docs/SYNTH.md).
+
+```sh
+./bin/b1u learn forest.mp4 --tags "forest ruins path stone trees" ref.png --tags "forest ruins" -o anime.b1w
+./bin/b1u render "a forest path with old stone ruins and god rays" --corpus anime.b1w -o still.png
+./bin/b1u video  "a forest glade at dawn" --corpus anime.b1w -d 6 -o glade.avi
+```
+
 ## Tensors and parameters
 
 Every number B1U computes or is driven by can be captured and replayed exactly. `--dump-tensors`
@@ -263,6 +281,7 @@ These numbers come from a 4-vCPU cloud container at 640×360:
 | PAINT corridor (shafts, motes, floor reflection) | ~110 |
 | PAINT forest (layered foliage, ruins, path) | ~310 |
 | STROKE oil finish (3 stroke layers + impasto), added to any of the above | ~+260 |
+| SYNTH from a corpus (k=6, 3 levels; new shot), added to any of the above | ~+900 |
 
 Live streaming adapts resolution to hold the requested frame rate.
 
@@ -270,6 +289,7 @@ Live streaming adapts resolution to hold the requested frame rate.
 
 - **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library. Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
+- **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
 - **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
 
 ## Layout
@@ -282,11 +302,12 @@ src/sem/         lexicon, prompt → scene compiler, .b1s format
 src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
+src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio
 src/game/        ORB DRIFT
 tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
-docs/            architecture, ISA, scene format, quantum, tensors/parameters, API
+docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, API
 ```

@@ -19,6 +19,7 @@
 #include "b1u/audio.h"
 #include "b1u/quantum.h"
 #include "b1u/tensor.h"
+#include "b1u/synth.h"
 
 typedef struct b1u_engine b1u_engine;
 
@@ -39,6 +40,14 @@ int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err
  * bytes ("program.b1x"), the uniforms ("uniforms") and the scene's resolved parameters
  * ("param.<name>"), with provenance metadata. out must be initialised. */
 int b1u_engine_snapshot(b1u_engine *e, float t, int frame, b1u_tpack *out, char *err, size_t errn);
+
+/* post stage: called on every rendered RGB8 frame before it is returned (in place), with
+ * the subject mask the program left in plane B1U_PL_SUBJECT (0 scenery .. 1 character).
+ * B1U SYNTH installs itself here (b1u_synth_post) to generate the final pixels from a
+ * learned corpus, guided by the frame the atom program rendered. */
+typedef int (*b1u_post_fn)(void *user, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err,
+                           size_t errn);
+void b1u_engine_set_post(b1u_engine *e, b1u_post_fn fn, void *user);
 
 /* game / host input channels (uniforms in0..in3) */
 void b1u_engine_set_input(b1u_engine *e, int ch, float v);

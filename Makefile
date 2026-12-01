@@ -14,7 +14,7 @@ CFLAGS  += -Iinclude -D_DEFAULT_SOURCE
 LDLIBS  += -lm -lpthread
 
 SRC_LIB := $(wildcard src/core/*.c src/fabric/*.c src/codec/*.c src/sem/*.c src/render/*.c \
-                      src/motion/*.c src/audio/*.c src/quantum/*.c src/serve/*.c src/game/*.c src/engine/*.c src/paint/*.c)
+                      src/motion/*.c src/audio/*.c src/quantum/*.c src/serve/*.c src/game/*.c src/engine/*.c src/paint/*.c src/synth/*.c)
 OBJ_LIB := $(SRC_LIB:%.c=build/%.o)
 DEPS    := $(OBJ_LIB:.o=.d)
 
