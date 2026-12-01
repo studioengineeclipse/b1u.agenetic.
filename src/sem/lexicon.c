@@ -139,6 +139,8 @@ static const b1u_lex LEX[] = {
     STY("watercolour", B1U_STYLE_PAINT), STY("painterly", B1U_STYLE_PAINT), STY("painting", B1U_STYLE_PAINT),
     STY("oil", B1U_STYLE_PAINT), STY("impressionist", B1U_STYLE_PAINT), STY("gouache", B1U_STYLE_PAINT),
     STY("impasto", B1U_STYLE_PAINT), STY("brushstrokes", B1U_STYLE_PAINT), STY("oil-painting", B1U_STYLE_PAINT),
+    STY("35mm", B1U_STYLE_SOFT), STY("16mm", B1U_STYLE_SOFT), STY("celluloid", B1U_STYLE_SOFT),
+    STY("film-grain", B1U_STYLE_SOFT), STY("filmic", B1U_STYLE_SOFT),
     STY("graphite", B1U_STYLE_INK), STY("hatching", B1U_STYLE_INK), STY("sketched", B1U_STYLE_INK),
     STY("cyberpunk", B1U_STYLE_NEON), STY("synthwave", B1U_STYLE_NEON), STY("vaporwave", B1U_STYLE_NEON),
     STY("outrun", B1U_STYLE_NEON), STY("tron", B1U_STYLE_NEON), STY("blueprint", B1U_STYLE_BLUEPRINT),

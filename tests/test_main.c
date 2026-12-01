@@ -871,6 +871,32 @@ static void test_trace(void) {
     b1u_engine_free(e);
 }
 
+static void test_smears(void) {
+    section("strike smears: fast limbs leave projected trails, idle limbs do not");
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "two fighters duel in a dojo anime", 5);
+    b1u_scene_finalize(s);
+    b1u_fabric *f = b1u_fabric_new(64, 36, 4, 1);
+    int strikes = 0, frames = 0, bad = 0;
+    for (float t = 0.2f; t < 9.5f; t += 0.05f) {
+        b1u_animate_3d(s, f, t, frames++);
+        for (int i = 0; i < B1U_R3_NTRAIL; i++) {
+            const float *T = &f->uniforms[B1U_R3_TRAIL + i * B1U_R3_TRAILSZ];
+            float st = T[B1U_R3_TRAILPTS * 2], w = T[B1U_R3_TRAILPTS * 2 + 1];
+            if (st > 0.5f) {
+                strikes++;
+                if (!(w > 0 && w < 1.0f) || fabsf(T[0]) > 6.0f || fabsf(T[1]) > 6.0f) bad++;
+            }
+            if (!(st >= 0 && st <= 1)) bad++;
+        }
+    }
+    CHECK(strikes > 10, "only %d strong trails over the fight", strikes);
+    CHECK(strikes < frames * B1U_R3_NTRAIL / 2, "trails should be occasional (%d of %d)", strikes, frames * B1U_R3_NTRAIL);
+    CHECK(bad == 0, "%d malformed trails", bad);
+    b1u_fabric_free(f);
+    free(s);
+}
+
 static void test_finish(void) {
     section("STROKE finish: oil strokes and sketch over any compiler, verified, thread-invariant");
     b1u_scene *s = malloc(sizeof *s);
@@ -888,11 +914,13 @@ static void test_finish(void) {
     char err[256];
     CHECK(b1u_scene_read(s2, (char *)o.data, err, sizeof err) == 0 && s2->finish == B1U_FINISH_SKETCH, ".b1s finish round trip");
     b1u_buf_free(&o);
-    const char *prompts[3] = {"two fighters duel in a dojo oil painting", "an anime school hallway at sunset sketch",
-                              "abstract geometric motion graphics oil painting"};
+    b1u_scene_from_prompt(s, "an anime school hallway at sunset 35mm film", 3);
+    CHECK(s->finish == B1U_FINISH_FILM, "35mm film -> film finish");
+    const char *prompts[4] = {"two fighters duel in a dojo oil painting", "an anime school hallway at sunset sketch",
+                              "abstract geometric motion graphics oil painting", "golden torus spinning in a studio film grain"};
     const int W = 96, H = 56;
     uint8_t *rgb = malloc(W * H * 3), *plain = malloc(W * H * 3);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
         uint8_t ref[32];
         for (int ti = 0; ti < 2; ti++) {
             b1u_engine *e = b1u_engine_new(W, H, ti ? 4 : 1);
@@ -915,7 +943,8 @@ static void test_finish(void) {
         b1u_engine_free(e);
         long diff = 0;
         for (int i = 0; i < W * H * 3; i++) diff += abs((int)rgb[i] - (int)plain[i]);
-        CHECK(diff > (long)W * H * 3 * 4, "'%s' finish barely changed the frame (mean |d| %.2f)", prompts[k], (double)diff / (W * H * 3));
+        CHECK(diff > (long)W * H * 3 * (k == 3 ? 1 : 4), "'%s' finish barely changed the frame (mean |d| %.2f)", prompts[k],
+              (double)diff / (W * H * 3));
     }
     free(rgb);
     free(plain);
@@ -970,6 +999,7 @@ int main(void) {
     test_params_snapshot();
     test_trace();
     test_finish();
+    test_smears();
     test_game();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

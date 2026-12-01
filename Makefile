@@ -1,7 +1,15 @@
 # B1U — build with `make`. Requires only a C11 compiler, libc, libm and pthreads.
 CC      ?= cc
+# Native vector width (AVX2/AVX-512 where present) is the default; `make PORTABLE=1` builds
+# for the baseline ISA. Both give bit-identical pixels: floating-point contraction is off,
+# so no compiler may fuse a*b+c into an FMA and change a rounding.
+ifeq ($(PORTABLE),1)
+ARCH    ?=
+else
+ARCH    ?= -march=native
+endif
 OPT     ?= -O3
-CFLAGS  ?= $(OPT) -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-format-truncation -fno-strict-aliasing
+CFLAGS  ?= $(OPT) $(ARCH) -std=c11 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-format-truncation -fno-strict-aliasing
 CFLAGS  += -Iinclude -D_DEFAULT_SOURCE
 LDLIBS  += -lm -lpthread
 

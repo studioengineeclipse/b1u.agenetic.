@@ -168,11 +168,23 @@ static const layer_t LAYERS[3] = {{12.5f, 1.3f, 0.40f, -1.0f, -0.5f, 9},
 /* per-cell stroke record, one plane per field, indexed by cell (cy * W + cx) */
 enum { CP_DX = 3, CP_DY = 7, CP_R = 8, CP_G = 13, CP_B = 14, CP_MAG = 15 };
 
-/* the three hashes that define a stroke in cell (cx, cy) of layer lz */
-static void cell_hash(b1u_pb *b, int cx, int cy, float lz, int *h1, int *h2, int *h3) {
-    *h1 = cg3(b, OP_(HASH3), cx, cy, C(lz + 1.0f));
-    *h2 = cg3(b, OP_(HASH3), cy, cx, C(lz + 2.0f));
-    *h3 = cg3(b, OP_(HASH3), cx, cy, C(lz + 3.0f));
+/* the stroke field is repainted every third frame (painted animation "on threes"): the
+ * paint boils at 8 fps over smooth motion instead of the picture sliding under fixed strokes */
+static int boil_base(b1u_pb *b, float lz) {
+    int k = cg2(b, OP_(MUL), cg_u(B1U_U_FRAME), C(1.0f / 3.0f));
+    cg_op(b, OP_(FLOOR), k, k, 0, 0);
+    cg_op(b, OP_(MAD), k, k, C(7.31f), C(lz));
+    return k;
+}
+/* the three hashes that define a stroke in cell (cx, cy); lzr from boil_base */
+static void cell_hash(b1u_pb *b, int cx, int cy, int lzr, int *h1, int *h2, int *h3) {
+    int z = cg2(b, OP_(ADD), lzr, C(1.0f));
+    *h1 = cg3(b, OP_(HASH3), cx, cy, z);
+    cgi2(b, OP_(ADD), z, C(1.0f));
+    *h2 = cg3(b, OP_(HASH3), cy, cx, z);
+    cgi2(b, OP_(ADD), z, C(1.0f));
+    *h3 = cg3(b, OP_(HASH3), cx, cy, z);
+    cg_f(b, z);
 }
 /* seed position in pixels */
 static void cell_seed(b1u_pb *b, int cx, int cy, int h1, int h2, int ck, int *sx, int *sy) {
@@ -201,8 +213,9 @@ static void pass_cells(b1u_pb *b, int li, uint64_t seed) {
     cg_op(b, OP_(FLOOR), cx, cx, 0, 0);
     cg_op(b, OP_(FLOOR), cy, cy, 0, 0);
     int ck = cg2(b, OP_(MUL), sc.s, C(ly->cell));
+    int lzr = boil_base(b, lz);
     int h1, h2, h3, sx, sy;
-    cell_hash(b, cx, cy, lz, &h1, &h2, &h3);
+    cell_hash(b, cx, cy, lzr, &h1, &h2, &h3);
     cell_seed(b, cx, cy, h1, h2, ck, &sx, &sy);
     int su = cg2(b, OP_(MUL), sx, sc.du), sv = cg2(b, OP_(MUL), sy, sc.dv);
     int jxx = cg3(b, OP_(SAMPLE), PL_J, su, sv), jxy = cg3(b, OP_(SAMPLE), PL_J + 1, su, sv);
@@ -268,6 +281,7 @@ static void pass_layer(b1u_pb *b, int li, uint64_t seed) {
     int mx = cg2(b, OP_(DIV), cg_u(B1U_U_WIDTH), ck), my = cg2(b, OP_(DIV), cg_u(B1U_U_HEIGHT), ck);
     cg_op(b, OP_(FLOOR), mx, mx, 0, 0);
     cg_op(b, OP_(FLOOR), my, my, 0, 0);
+    int lzr = boil_base(b, lz);
     int bpri = cg1(b, OP_(MOV), C(-1.0f));
     V3 bc = v3r(b);
     int ba = cg_r(b), bh = cg_r(b);
@@ -281,7 +295,7 @@ static void pass_layer(b1u_pb *b, int li, uint64_t seed) {
             SCOPE_BEGIN
             int cx = cg2(b, OP_(ADD), gx, C((float)di)), cy = cg2(b, OP_(ADD), gy, C((float)dj));
             int h1, h2, h3, sx, sy;
-            cell_hash(b, cx, cy, lz, &h1, &h2, &h3);
+            cell_hash(b, cx, cy, lzr, &h1, &h2, &h3);
             cell_seed(b, cx, cy, h1, h2, ck, &sx, &sy);
             int idx = cg2(b, OP_(MAX), cy, C(0.0f));
             cg_op(b, OP_(MIN), idx, idx, my, 0);
@@ -337,7 +351,7 @@ static void pass_layer(b1u_pb *b, int li, uint64_t seed) {
             cg_op(b, OP_(MAD), q, q, C(0.5f * (float)ly->nb), C(0.5f * (float)ly->nb));
             int bid = cg1(b, OP_(FLOOR), q);
             cg_op(b, OP_(FRACT), q, q, 0, 0);
-            cg_op(b, OP_(ADD), t0, cy, C(lz + 7.0f), 0);
+            cg_op(b, OP_(ADD), t0, cy, lzr, 0);
             int load = cg3(b, OP_(HASH3), bid, cx, t0);
             cg_op(b, OP_(MAD), load, load, C(0.55f), C(0.62f));
             cg_op(b, OP_(SSTEP), e, C(-0.3f), C(1.0f), t);
@@ -562,6 +576,122 @@ static void pass_sketch(b1u_pb *b, uint64_t seed, float tint, int lb) {
     cg_op(b, OP_(STP), 2, paper.z, 0, 0);
 }
 
+/* ------------------------------------------------------------------ film */
+
+/* Photochemical print: the frame weaves in the gate, highlights bloom red through the
+ * emulsion (halation), grain clumps per dye layer and is strongest in the midtones,
+ * exposure flickers, and the print carries dust and the odd scratch. All of it keyed on
+ * the frame number, so every frame is different and every render identical. */
+static void pass_film(b1u_pb *b, uint64_t seed, int lb) {
+    scl_t sc = scales(b);
+    float sd = (float)(seed % 983);
+    int u = cg1(b, OP_(ATTR), B1U_ATTR_U), v = cg1(b, OP_(ATTR), B1U_ATTR_V);
+    int px = cg1(b, OP_(ATTR), B1U_ATTR_X), py = cg1(b, OP_(ATTR), B1U_ATTR_Y);
+    int fr = cg_u(B1U_U_FRAME);
+    /* gate weave: sub-pixel drift, uniform across the frame */
+    int wx = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), fr, C(0.13f)), C(sd + 0.5f));
+    int wy = cg2(b, OP_(NOISE2), C(sd + 3.5f), cg2(b, OP_(MUL), fr, C(0.11f)));
+    cgi2(b, OP_(MUL), wx, C(0.9f));
+    cgi2(b, OP_(MUL), wy, C(1.3f));
+    cgi2(b, OP_(MUL), wx, sc.s);
+    cgi2(b, OP_(MUL), wy, sc.s);
+    cg_op(b, OP_(MAD), wx, wx, sc.du, u);
+    cg_op(b, OP_(MAD), wy, wy, sc.dv, v);
+    V3 c = {cg3(b, OP_(SAMPLE), PL_SRC, wx, wy), cg3(b, OP_(SAMPLE), PL_SRC + 1, wx, wy), cg3(b, OP_(SAMPLE), PL_SRC + 2, wx, wy)};
+    /* halation: highlights within ~8 px bleed red-orange into their surroundings */
+    {
+        int acc = cg1(b, OP_(MOV), C(0.0f));
+        int r8 = cg2(b, OP_(MUL), sc.s, C(7.0f));
+        for (int k = 0; k < 8; k++) {
+            float a = (float)k * 0.785398f + 0.3f;
+            int l = samp(b, PL_LUM, wx, wy, &sc, cosf(a), sinf(a), r8);
+            cg_op(b, OP_(SSTEP), l, C(0.72f), C(1.0f), l);
+            cgi2(b, OP_(ADD), acc, l);
+            cg_f(b, l);
+        }
+        cgi2(b, OP_(MUL), acc, C(1.0f / 8.0f));
+        cg_op(b, OP_(MAD), c.x, acc, C(0.16f), c.x);
+        cg_op(b, OP_(MAD), c.y, acc, C(0.05f), c.y);
+        cg_op(b, OP_(MAD), c.z, acc, C(0.01f), c.z);
+        FREE(acc, r8);
+    }
+    /* print response: gentle S-curve and flicker */
+    {
+        int fl = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), fr, C(0.7f)), C(sd + 9.0f));
+        cg_op(b, OP_(MAD), fl, fl, C(0.035f), C(1.0f));
+        int cs[3] = {c.x, c.y, c.z};
+        for (int ch = 0; ch < 3; ch++) {
+            int x = cs[ch];
+            cgi2(b, OP_(MUL), x, fl);
+            cg_op(b, OP_(SAT), x, x, 0, 0);
+            int t = cg2(b, OP_(MUL), x, x);
+            cg_op(b, OP_(MUL), t, t, cg3(b, OP_(MAD), x, C(-2.0f), C(3.0f)), 0); /* smoothstep */
+            cg_op(b, OP_(MIX), x, x, t, C(0.35f));
+            cg_f(b, t);
+        }
+        cg_f(b, fl);
+    }
+    /* grain: two clump sizes per dye layer, weighted toward the midtones */
+    {
+        int l = cg2(b, OP_(MUL), c.x, C(0.3f));
+        cg_op(b, OP_(MAD), l, c.y, C(0.59f), l);
+        cg_op(b, OP_(MAD), l, c.z, C(0.11f), l);
+        int mid = cg2(b, OP_(SUB), C(1.0f), l);
+        cgi2(b, OP_(MUL), mid, l);
+        cg_op(b, OP_(MAD), mid, mid, C(0.24f), C(0.02f));
+        int qx = cg2(b, OP_(DIV), px, sc.s), qy = cg2(b, OP_(DIV), py, sc.s);
+        int cs[3] = {c.x, c.y, c.z};
+        for (int ch = 0; ch < 3; ch++) {
+            int g = cg3(b, OP_(HASH3), qx, qy, cg2(b, OP_(ADD), fr, C(sd + 101.0f * ch)));
+            int g2 = cg3(b, OP_(HASH3), cg2(b, OP_(MUL), qx, C(0.5f)), cg2(b, OP_(MUL), qy, C(0.5f)), cg2(b, OP_(ADD), fr, C(sd + 57.0f * ch + 7.0f)));
+            cgi2(b, OP_(ADD), g, g2);
+            cgi2(b, OP_(SUB), g, C(1.0f));
+            cg_op(b, OP_(MAD), cs[ch], g, mid, cs[ch]);
+            FREE(g, g2);
+        }
+        /* dust: a few dark specks per frame; a scratch on some frames */
+        int dcx = cg2(b, OP_(MUL), qx, C(0.25f)), dcy = cg2(b, OP_(MUL), qy, C(0.25f));
+        int dh = cg3(b, OP_(HASH3), dcx, dcy, cg2(b, OP_(ADD), fr, C(sd + 313.0f)));
+        cg_op(b, OP_(GT), dh, dh, C(0.99965f), 0);
+        cg_op(b, OP_(FRACT), dcx, dcx, 0, 0);
+        cg_op(b, OP_(FRACT), dcy, dcy, 0, 0);
+        cgi2(b, OP_(SUB), dcx, C(0.5f));
+        cgi2(b, OP_(SUB), dcy, C(0.5f));
+        cg_op(b, OP_(LEN2), dcx, dcx, dcy, 0);
+        cg_op(b, OP_(SSTEP), dcx, C(0.32f), C(0.12f), dcx); /* round speck */
+        cgi2(b, OP_(MUL), dh, dcx);
+        FREE(dcx, dcy);
+        int sh = cg2(b, OP_(HASH2), fr, C(sd + 17.0f));
+        int sxp = cg2(b, OP_(HASH2), fr, C(sd + 23.0f));
+        cgi2(b, OP_(MUL), sxp, cg_u(B1U_U_WIDTH));
+        cg_op(b, OP_(SUB), sxp, px, sxp, 0);
+        cg_op(b, OP_(ABS), sxp, sxp, 0, 0);
+        int scr = cg3(b, OP_(SSTEP), cg2(b, OP_(MUL), sc.s, C(1.2f)), C(0.0f), sxp);
+        cg_op(b, OP_(GT), sh, sh, C(0.86f), 0);
+        cgi2(b, OP_(MUL), scr, sh);
+        cg_op(b, OP_(NOISE2), sh, cg2(b, OP_(MUL), qy, C(0.03f)), cg2(b, OP_(ADD), fr, C(sd)), 0);
+        cg_op(b, OP_(SSTEP), sh, C(-0.2f), C(0.3f), sh);
+        cgi2(b, OP_(MUL), scr, sh);
+        cgi2(b, OP_(MUL), scr, C(0.35f));
+        cg_op(b, OP_(MAX), dh, dh, scr, 0);
+        cg_op(b, OP_(MAD), dh, dh, C(-0.75f), C(1.0f));
+        for (int ch = 0; ch < 3; ch++) cgi2(b, OP_(MUL), cs[ch], dh);
+        /* vignette of the projector lens */
+        int du = cg2(b, OP_(SUB), u, C(0.5f)), dv = cg2(b, OP_(SUB), v, C(0.5f));
+        int r2 = cg2(b, OP_(MUL), du, du);
+        cg_op(b, OP_(MAD), r2, dv, dv, r2);
+        cg_op(b, OP_(MAD), r2, r2, C(-0.35f), C(1.0f));
+        for (int ch = 0; ch < 3; ch++) {
+            cgi2(b, OP_(MUL), cs[ch], r2);
+            cg_op(b, OP_(SAT), cs[ch], cs[ch], 0, 0);
+        }
+    }
+    if (lb) letterbox(b, c);
+    cg_op(b, OP_(STP), 0, c.x, 0, 0);
+    cg_op(b, OP_(STP), 1, c.y, 0, 0);
+    cg_op(b, OP_(STP), 2, c.z, 0, 0);
+}
+
 /* ------------------------------------------------------------------ entry */
 
 int b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn) {
@@ -573,6 +703,15 @@ int b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn
     barrier(b);
     pass_source(b);
     barrier(b);
+    if (s->finish == B1U_FINISH_FILM) {
+        pass_film(b, s->seed, s->mode == B1U_MODE_PAINT);
+        b1u_pb_op(b, OP_(HALT), 0, 0, 0, 0);
+        int rc = b1u_pb_finish(b);
+        if (rc) snprintf(err, errn, "finish: %s", pb.errmsg);
+        b1u_pb_free(b);
+        b1u_program_meta(p, "finish", "film");
+        return rc;
+    }
     pass_tensor(b);
     barrier(b);
     pass_blur(b, PL_J, PL_JT, 1);

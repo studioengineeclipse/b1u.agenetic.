@@ -1797,6 +1797,72 @@ static void gen_post(cctx *cx) {
             b1u_pb_place(b, skipfx);
             cg_f(b, live);
         }
+        /* strike smears: a tapered crescent along each fast hand / foot path (zero width at
+         * the fist, swelling mid-arc, thinning to the tail), skipped when nothing strikes */
+        {
+            int pix = cg2(b, OP_(DIV), cg_c(b, 2.4f), cg_u(B1U_U_HEIGHT)); /* ~1.2 px in screen units */
+            int npix = cg1(b, OP_(NEG), pix);
+            for (int i = 0; i < B1U_R3_NTRAIL; i++) {
+                int ub = B1U_R3_TRAIL + i * B1U_R3_TRAILSZ;
+                int str = cg_u(ub + B1U_R3_TRAILPTS * 2), wid = cg_u(ub + B1U_R3_TRAILPTS * 2 + 1);
+                int skp = b1u_pb_label(b);
+                int on = cg2(b, OP_(GT), str, cg_c(b, 0.02f));
+                b1u_pb_jmp(b, OP_(JNONE), on, skp);
+                int best = cg1(b, OP_(MOV), cg_c(b, 1e9f)), bs = cg1(b, OP_(MOV), cg_c(b, 0.0f));
+                int ex = cg_r(b), ey = cg_r(b), rx = cg_r(b), ry = cg_r(b), h = cg_r(b), t = cg_r(b), sv = cg_r(b);
+                for (int k = 0; k < B1U_R3_TRAILPTS - 1; k++) {
+                    int ax = cg_u(ub + 2 * k), ay = cg_u(ub + 2 * k + 1), bx = cg_u(ub + 2 * k + 2), by = cg_u(ub + 2 * k + 3);
+                    cg_op(b, OP_(SUB), ex, bx, ax, 0);
+                    cg_op(b, OP_(SUB), ey, by, ay, 0);
+                    cg_op(b, OP_(SUB), rx, sxr, ax, 0);
+                    cg_op(b, OP_(SUB), ry, syr, ay, 0);
+                    cg_op(b, OP_(MUL), h, rx, ex, 0);
+                    cg_op(b, OP_(MAD), h, ry, ey, h);
+                    cg_op(b, OP_(MUL), t, ex, ex, 0);
+                    cg_op(b, OP_(MAD), t, ey, ey, t);
+                    cg_op(b, OP_(MAX), t, t, cg_c(b, 1e-8f), 0);
+                    cgi2(b, OP_(DIV), h, t);
+                    cg_op(b, OP_(SAT), h, h, 0, 0);
+                    cg_op(b, OP_(MUL), t, h, ex, 0);
+                    cgi2(b, OP_(SUB), rx, t);
+                    cg_op(b, OP_(MUL), t, h, ey, 0);
+                    cgi2(b, OP_(SUB), ry, t);
+                    cg_op(b, OP_(LEN2), t, rx, ry, 0);
+                    /* trail parameter s in [0,1]; width profile sin(pi * s^0.7) */
+                    cg_op(b, OP_(ADD), sv, h, cg_c(b, (float)k), 0);
+                    cgi2(b, OP_(MUL), sv, cg_c(b, 1.0f / (float)(B1U_R3_TRAILPTS - 1)));
+                    cg_op(b, OP_(POW), h, sv, cg_c(b, 0.7f), 0);
+                    cgi2(b, OP_(MUL), h, cg_c(b, 3.14159265f));
+                    cg_op(b, OP_(SIN), h, h, 0, 0);
+                    cgi2(b, OP_(MUL), h, wid);
+                    cgi2(b, OP_(SUB), t, h); /* signed distance to the crescent */
+                    cg_op(b, OP_(LT), h, t, best, 0);
+                    cg_op(b, OP_(SEL), best, h, t, best);
+                    cg_op(b, OP_(SEL), bs, h, sv, bs);
+                }
+                int a = cg3(b, OP_(SSTEP), pix, npix, best);
+                cgi2(b, OP_(MUL), a, str);
+                cg_op(b, OP_(MAD), t, bs, cg_c(b, -0.55f), cg_c(b, 1.0f));
+                cgi2(b, OP_(MUL), a, t);
+                /* streak texture along the arc */
+                cg_op(b, OP_(MUL), t, best, cg_c(b, 260.0f), 0);
+                cg_op(b, OP_(SIN), t, t, 0, 0);
+                cg_op(b, OP_(MAD), t, t, cg_c(b, 0.12f), cg_c(b, 0.88f));
+                cgi2(b, OP_(MUL), a, t);
+                float col[3] = {1.0f, 0.97f, 0.92f};
+                if (s->style == B1U_STYLE_INK) { col[0] = ink[0]; col[1] = ink[1]; col[2] = ink[2]; }
+                else if (s->style == B1U_STYLE_FLAT || s->style == B1U_STYLE_NOIR) { col[0] = col[1] = col[2] = 0.96f; }
+                cgi2(b, OP_(MUL), a, cg_c(b, 0.9f));
+                cg_op(b, OP_(MIX), c.x, c.x, cg_c(b, col[0]), a);
+                cg_op(b, OP_(MIX), c.y, c.y, cg_c(b, col[1]), a);
+                cg_op(b, OP_(MIX), c.z, c.z, cg_c(b, col[2]), a);
+                cg_f(b, best); cg_f(b, bs); cg_f(b, ex); cg_f(b, ey); cg_f(b, rx); cg_f(b, ry); cg_f(b, h); cg_f(b, t); cg_f(b, sv);
+                cg_f(b, a);
+                b1u_pb_place(b, skp);
+                cg_f(b, on);
+            }
+            cg_f(b, pix); cg_f(b, npix);
+        }
         cg_f(b, sxr); cg_f(b, syr);
     }
     /* ---- weather layers (screen space, after styling so every style keeps them) ---- */

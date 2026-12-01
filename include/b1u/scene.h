@@ -13,7 +13,7 @@ enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1, B1U_MODE_PAINT = 2 };
 /* PAINT templates (dense 2.5D analytic painter) */
 enum { B1U_PT_FOREST = 0, B1U_PT_CORRIDOR = 1, B1U_PT_COUNT };
 /* finish stage appended after any compiler: paints or draws the frame (src/paint/stroke.c) */
-enum { B1U_FINISH_NONE = 0, B1U_FINISH_OIL = 1, B1U_FINISH_SKETCH = 2, B1U_FINISH_GRAPHITE = 3 };
+enum { B1U_FINISH_NONE = 0, B1U_FINISH_OIL = 1, B1U_FINISH_SKETCH = 2, B1U_FINISH_GRAPHITE = 3, B1U_FINISH_FILM = 4 };
 
 enum {
     B1U_STYLE_SOFT = 0, B1U_STYLE_CEL, B1U_STYLE_FLAT, B1U_STYLE_INK, B1U_STYLE_PIXEL, B1U_STYLE_PAINT,
@@ -172,9 +172,14 @@ enum {
     B1U_R3_FX, B1U_R3_FY, B1U_R3_FZ, B1U_R3_FL,
     B1U_R3_FIG = B1U_U_P0 + 16, /* figures: 2 x 16 joints x 3 floats */
     B1U_R3_FIGEXTRA = B1U_U_P0 + 16 + B1U_MAX_FIGS * B1U_FIG_JOINTS * 3,
-    B1U_R3_IMPACT = B1U_R3_FIGEXTRA + B1U_MAX_FIGS * 5 * 4 /* 3 impact effects x (sx, sy, age, kind) */
+    B1U_R3_IMPACT = B1U_R3_FIGEXTRA + B1U_MAX_FIGS * 5 * 4, /* 3 impact effects x (sx, sy, age, kind) */
+    /* strike smears: 2 figures x 4 effectors x (6 screen points, strength, width) */
+    B1U_R3_TRAIL = B1U_R3_IMPACT + 3 * 4
 };
 #define B1U_R3_NFX 3
+#define B1U_R3_NTRAIL 8
+#define B1U_R3_TRAILPTS 6
+#define B1U_R3_TRAILSZ (B1U_R3_TRAILPTS * 2 + 2)
 
 #define B1U_3D_PLANES 16
 

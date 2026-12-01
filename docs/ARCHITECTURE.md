@@ -27,6 +27,7 @@
 - every random source is seeded;
 - noise permutation tables are derived from the seed;
 - host animation is a pure function of `t`;
+- floating-point contraction is disabled (`-ffp-contract=off`), so builds for the native vector unit (default) and `PORTABLE=1` builds round identically;
 - tests compare 1/2/4/7-thread renders and repeat the game twice bit-for-bit.
 
 ## Choreography (fights)

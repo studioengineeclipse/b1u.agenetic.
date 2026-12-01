@@ -21,8 +21,9 @@ seed ─────────────────────────
 ## Build and test
 
 ```sh
-make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo
-make test            # 406 unit/property checks + 50 end-to-end checks
+make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
+make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
+make test            # 419 unit/property checks + 50 end-to-end checks
 ```
 
 ## Use it
@@ -62,6 +63,7 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 - **Counts, sizes, moods, and arrangements:** "three", "giant", "dramatic", "in a circle", and so on.
 - **People:** "a woman walking in the rain", "a runner on a road", "a dancer at sunset". A single figure walks or runs with a real gait cycle, dances locked to the music's beat, or idles, and the camera tracks it.
 - **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, shock ring, and manga focus lines) and foley synced to every contact.
+  - Fast strikes leave smear arcs. Each hand and foot is sampled over the last 0.15 s, projected with the render camera, and drawn as a tapered crescent while it moves at striking speed.
   - Named colours dress the fighters in order ("red and blue fighters").
   - "ink" makes a brush duel: spot-colour silhouettes on fibrous paper, with pressure-varied outlines, dry-brush wash, and ink focus lines.
 - **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
@@ -110,9 +112,16 @@ scenes and fights, PAINT scenery, or motion design. It works live as well as off
    - Doubled contour lines come from jittered luminance edges.
    - Sketch adds a light wash of the scene's colour; pencil is pure graphite.
 
+- **Film** ("35mm film", "film grain", "celluloid"): a photochemical print.
+  - The frame weaves in the gate, and highlights bloom red through the emulsion (halation).
+  - Grain clumps per dye layer and is strongest in the midtones.
+  - Exposure flickers, and the print carries dust and the odd scratch.
+  - All of it is keyed on the frame number, so every frame differs and every render is identical.
+
 ```sh
 ./bin/b1u render "two fighters duel in a dojo oil painting" -o oil.png
 ./bin/b1u video  "a forest path with stone ruins pencil" -d 8 -o pencil.avi
+./bin/b1u video  "an anime school hallway at sunset 35mm film" -d 8 -o film.avi
 ```
 
 Sizes are defined at 540p and scale with the frame, so a program compiled once paints

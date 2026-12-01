@@ -71,6 +71,9 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     float dist = s->cam_dist > 0 ? s->cam_dist : 8.0f;
     float shake = s->shake;
     int nfx = 0;
+    float trw[B1U_R3_NTRAIL][B1U_R3_TRAILPTS][3], trs[B1U_R3_NTRAIL];
+    int ntrail = 0;
+    for (int k = 0; k < B1U_R3_NTRAIL; k++) U[B1U_R3_TRAIL + k * B1U_R3_TRAILSZ + B1U_R3_TRAILPTS * 2] = 0.0f;
     float fxp[B1U_R3_NFX][3], fxa[B1U_R3_NFX], fxk[B1U_R3_NFX];
     for (int k = 0; k < B1U_R3_NFX; k++) U[B1U_R3_IMPACT + k * 4 + 2] = 9.0f; /* no active impact */
     if (s->nfigures == 1 && s->fig_mode > 0) {
@@ -191,6 +194,32 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             float k = ch.contact[i].kind == B1U_CONTACT_HIT ? 0.06f : (ch.contact[i].kind == B1U_CONTACT_BLOCKED ? 0.02f : 0.0f);
             shake += k * expf(-dt * 10.0f) * 8.0f;
         }
+        /* strike smears: hands and feet over the last 0.15 s, in world space */
+        {
+            static const int eff[4] = {9, 6, 15, 12}; /* right hand, left hand, right foot, left foot */
+            float Jh[B1U_R3_TRAILPTS][2][16][3];
+            for (int k = 0; k < B1U_R3_TRAILPTS; k++) {
+                float cc[3], aa, pp;
+                b1u_choreo_pose(&ch, t - (float)k * 0.03f, Jh[k], cc, &aa, &pp);
+            }
+            for (int fg = 0; fg < 2; fg++) {
+                float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
+                for (int e = 0; e < 4; e++) {
+                    for (int k = 0; k < B1U_R3_TRAILPTS; k++) {
+                        float gx = Jh[k][fg][0][0], gz = Jh[k][fg][0][2];
+                        const float *J0 = Jh[k][fg][eff[e]];
+                        trw[fg * 4 + e][k][0] = gx + (J0[0] - gx) * hs;
+                        trw[fg * 4 + e][k][1] = J0[1] * hs + s->arena_center[1];
+                        trw[fg * 4 + e][k][2] = gz + (J0[2] - gz) * hs;
+                    }
+                    const float *a = trw[fg * 4 + e][0], *b = trw[fg * 4 + e][B1U_R3_TRAILPTS - 1];
+                    float d = sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+                    float speed = d / (0.03f * (B1U_R3_TRAILPTS - 1));
+                    trs[fg * 4 + e] = b1u_smoothstep(2.6f, 6.0f, speed);
+                }
+            }
+            ntrail = B1U_R3_NTRAIL;
+        }
         /* impact effects: the contact point lies between the defender's chest and the attacker */
         for (int i = ch.ncontact - 1; i >= 0 && nfx < B1U_R3_NFX; i--) {
             float dt = t - ch.contact[i].t;
@@ -299,5 +328,21 @@ void b1u_animate_3d(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         U[B1U_R3_IMPACT + k * 4 + 1] = fl * (v[0] * uu[0] + v[1] * uu[1] + v[2] * uu[2]) / zf;
         U[B1U_R3_IMPACT + k * 4 + 2] = fxa[k];
         U[B1U_R3_IMPACT + k * 4 + 3] = fxk[k];
+    }
+    /* project the strike trails the same way */
+    for (int i = 0; i < ntrail; i++) {
+        float *T = &U[B1U_R3_TRAIL + i * B1U_R3_TRAILSZ];
+        float st = trs[i], zmin = 1e9f;
+        for (int k = 0; k < B1U_R3_TRAILPTS; k++) {
+            float v[3] = {trw[i][k][0] - cam[0], trw[i][k][1] - cam[1], trw[i][k][2] - cam[2]};
+            float zf = v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2];
+            if (zf < 0.3f) { st = 0; zf = 0.3f; }
+            zmin = fminf(zmin, zf);
+            float fl = U[B1U_R3_FL];
+            T[k * 2 + 0] = fl * (v[0] * rt[0] + v[1] * rt[1] + v[2] * rt[2]) / zf;
+            T[k * 2 + 1] = fl * (v[0] * uu[0] + v[1] * uu[1] + v[2] * uu[2]) / zf;
+        }
+        T[B1U_R3_TRAILPTS * 2] = st;
+        T[B1U_R3_TRAILPTS * 2 + 1] = U[B1U_R3_FL] * 0.1f / zmin; /* smear half-width in screen units */
     }
 }

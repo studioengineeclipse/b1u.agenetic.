@@ -25,7 +25,7 @@ static const char *const pat_names[] = {"solid", "checker", "stripes", "marble",
 static const char *const cam_names[] = {"static", "orbit", "dolly", "pan", "crane", "fly", "handheld"};
 static const char *const wx_names[] = {"none", "rain", "snow", "embers", "petals"};
 static const char *const mode_names[] = {"3d", "motion", "paint"};
-static const char *const finish_names[] = {"none", "oil", "sketch", "graphite"};
+static const char *const finish_names[] = {"none", "oil", "sketch", "graphite", "film"};
 
 #define NN(a) a, (int)(sizeof a / sizeof a[0])
 #define SF(field, type, n) {#field, type, offsetof(b1u_scene, field), n, NULL, 0}

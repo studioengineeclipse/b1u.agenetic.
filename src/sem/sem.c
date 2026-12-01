@@ -478,12 +478,15 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
                                                "brushstrokes", "oil-painting"};
             static const char *const skw[] = {"sketch", "drawing", "sketched"};
             static const char *const grw[] = {"pencil", "graphite", "hatching"};
+            static const char *const fiw[] = {"film", "35mm", "16mm", "celluloid", "film-grain", "filmic"};
             int fin = 0;
             for (size_t k = 0; k < sizeof oilw / sizeof *oilw; k++) if (!strcmp(norm, oilw[k])) fin = B1U_FINISH_OIL;
             for (size_t k = 0; k < sizeof skw / sizeof *skw; k++) if (!strcmp(norm, skw[k])) fin = B1U_FINISH_SKETCH;
             for (size_t k = 0; k < sizeof grw / sizeof *grw; k++) if (!strcmp(norm, grw[k])) fin = B1U_FINISH_GRAPHITE;
+            for (size_t k = 0; k < sizeof fiw / sizeof *fiw; k++) if (!strcmp(norm, fiw[k])) fin = B1U_FINISH_FILM;
             if (fin) s->finish = fin;
             if (fin == B1U_FINISH_SKETCH || fin == B1U_FINISH_GRAPHITE) break; /* draw over a plainly shaded render */
+            if (fin == B1U_FINISH_FILM && P->style_set) break;            /* film over the chosen look */
             style_preset(s, e->a);
             P->style_set = 1;
             break;
