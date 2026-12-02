@@ -1273,6 +1273,73 @@ static void test_synth(void) {
         free(sm);
         free(fr);
     }
+    /* characters: a corpus character lands on B1U's figure, whole, in its own colours */
+    {
+        const int w = 192, h = 108;
+        b1u_tpack cp;
+        b1u_tpack_init(&cp);
+        uint32_t s4[4] = {2, (uint32_t)h, (uint32_t)w, 3}, s3[3] = {2, (uint32_t)h, (uint32_t)w}, s2[2] = {2, 2};
+        b1u_tensor *fr = b1u_tpack_add(&cp, "frames", B1U_DT_U8, 4, s4);
+        b1u_tensor *sj = b1u_tpack_add(&cp, "subject", B1U_DT_U8, 3, s3);
+        b1u_tensor *so = b1u_tpack_add(&cp, "source", B1U_DT_I32, 2, s2);
+        fr->qscale = sj->qscale = 1.0f / 255.0f;
+        uint8_t *F = fr->data, *S = sj->data;
+        for (int f = 0; f < 2; f++)
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    size_t i = ((size_t)f * h + y) * w + x;
+                    float n = b1u_hash2f(3 + f, (float)(x / 2), (float)(y / 2));
+                    F[i * 3] = (uint8_t)(50 + 40 * n);
+                    F[i * 3 + 1] = (uint8_t)(120 + 60 * n);
+                    F[i * 3 + 2] = (uint8_t)(70 + 40 * n);
+                    S[i] = 0;
+                    if (f == 1 && x >= 80 && x < 110 && y >= 20 && y < 90) { /* a red figure, drawn */
+                        F[i * 3] = 220;
+                        F[i * 3 + 1] = (uint8_t)(30 + 10 * n);
+                        F[i * 3 + 2] = 40;
+                        S[i] = 255;
+                    }
+                }
+        int32_t *SO = so->data;
+        SO[0] = 0; SO[1] = 0; SO[2] = 1; SO[3] = 0;
+        b1u_tpack_meta(&cp, "tags.0", "forest trees");
+        b1u_tpack_meta(&cp, "tags.1", "girl red fighter");
+        b1u_engine *ec = b1u_engine_new(w, h, 0);
+        CHECK(b1u_engine_set_prompt(ec, "a girl in a red kimono standing in a forest", 4, err, sizeof err) == 0, "char prompt: %s", err);
+        uint8_t *g = malloc((size_t)w * h * 3), *o = malloc((size_t)w * h * 3);
+        b1u_engine_render(ec, 1.0f, 0, g, err, sizeof err);
+        const float *sub = b1u_engine_fabric(ec)->planes[B1U_PL_SUBJECT];
+        b1u_synth_opts so2;
+        b1u_synth_defaults(&so2);
+        so2.k = 3;
+        b1u_synth *sy = b1u_synth_new(&cp, &so2, err, sizeof err);
+        CHECK(sy != NULL, "char synth: %s", err);
+        if (sy) {
+            b1u_synth_set_prompt(sy, "a girl in a red kimono standing in a forest");
+            CHECK(b1u_synth_frame(sy, g, sub, w, h, o, 0, err, sizeof err) == 0, "char frame: %s", err);
+            b1u_synth_stats st2;
+            b1u_synth_get_stats(sy, &st2);
+            CHECK(st2.nsubj >= 1, "a subject slot was used (%d)", st2.nsubj);
+            /* on B1U's figure, the output is the corpus character's red */
+            int nf = 0, red = 0;
+            for (int i = 0; i < w * h; i++)
+                if (sub[i] > 0.5f) {
+                    nf++;
+                    red += o[i * 3] > 150 && o[i * 3 + 1] < 110 && o[i * 3 + 2] < 120;
+                }
+            CHECK(nf > 20 && red > nf / 2, "figure region is the corpus character (%d of %d red)", red, nf);
+            /* and it follows the figure through continued frames */
+            for (int f = 1; f < 4; f++) {
+                b1u_engine_render(ec, 1.0f + f / 12.0f, f, g, err, sizeof err);
+                CHECK(b1u_synth_frame(sy, g, sub, w, h, o, 1, err, sizeof err) == 0, "char continue: %s", err);
+            }
+            b1u_synth_free(sy);
+        }
+        free(g);
+        free(o);
+        b1u_engine_free(ec);
+        b1u_tpack_free(&cp);
+    }
     /* fighters write the subject mask that the post stage receives */
     {
         b1u_engine *ef = b1u_engine_new(160, 90, 0);

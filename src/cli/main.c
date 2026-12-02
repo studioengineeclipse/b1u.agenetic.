@@ -36,7 +36,7 @@ typedef struct {
     const char *corpus;     /* SYNTH: learned corpus pack */
     const char *guide_out;  /* SYNTH: also save the guide frame */
     int synth_k, synth_iters, synth_blur;
-    float synth_mix, synth_coh, synth_struct, synth_place, synth_sharp, synth_rar, synth_chroma, synth_grade, synth_energy;
+    float synth_mix, synth_coh, synth_struct, synth_place, synth_sharp, synth_rar, synth_chroma, synth_grade, synth_energy, synth_anchor, synth_plate;
 } opts;
 
 static void usage(void) {
@@ -68,7 +68,7 @@ static void usage(void) {
             "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
             "params: --params p.b1w  --param name=v[,v,v,v] (repeatable)\n"
             "synth:  --corpus c.b1w [--k N] [--iters rounds] [--structure v] [--blur px] [--coherence v]\n"
-            "        [--place v] [--subject v] [--chroma v] [--energy v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
+            "        [--place v] [--subject v] [--chroma v] [--energy v] [--anchor v] [--plate v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
             "        generate the final pixels from a learned corpus (render, video, serve)\n"
             "debug:  --dump-planes prefix | --dump-tensors f.b1w (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
@@ -115,6 +115,8 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--chroma")) o->synth_chroma = strtof(NEXT(), NULL);
         else if (!strcmp(a, "--grade")) o->synth_grade = strtof(NEXT(), NULL);
         else if (!strcmp(a, "--energy")) o->synth_energy = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--anchor")) o->synth_anchor = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--plate")) o->synth_plate = strtof(NEXT(), NULL);
         else if (!strcmp(a, "--param")) {
             const char *kv = NEXT();
             if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;
@@ -231,6 +233,8 @@ static int attach_synth(b1u_engine *e, const opts *o, char *err, size_t errn) {
     if (o->synth_chroma > 0) so.chroma = o->synth_chroma;
     if (o->synth_grade != 0) so.grade = o->synth_grade < 0 ? 0 : o->synth_grade;
     if (o->synth_energy != 0) so.energy = o->synth_energy < 0 ? 0 : o->synth_energy;
+    if (o->synth_anchor != 0) so.anchor = o->synth_anchor < 0 ? 0 : o->synth_anchor;
+    if (o->synth_plate != 0) so.plate = o->synth_plate < 0 ? 0 : o->synth_plate > 1 ? 1 : o->synth_plate;
     if (o->synth_mix > 0) so.guide_mix = o->synth_mix;
     if (o->synth_coh > 0) so.coherence = o->synth_coh;
     so.threads = o->threads;

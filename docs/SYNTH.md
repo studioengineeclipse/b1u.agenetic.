@@ -139,11 +139,42 @@ A match costs the following terms:
 6. **Grade.** The output's mean and spread, in the matching space, move part of the way
    toward the guide's, so the shot keeps the prompt's light.
 
+### Characters
+
+B1U's figure decides where a character stands and how large it is. The corpus character
+brings everything else: its silhouette, drawing, colours and pose.
+
+1. The aligned corpus frame is composited into the guide around each figure, feathered into
+   B1U's world, so the guide asks for that character itself.
+2. The guide's subject mask there becomes the corpus character's own.
+3. The tonal transfer is skipped on composited material: it is already in the corpus's
+   language, so an in-place copy costs nothing.
+4. A strong anchor (`--anchor`) keeps the character in one piece. Search only deforms it
+   where the world meets it.
+
+### Background plate
+
+When the shot has characters, the cleanest of the shot's world frames (by rank and least
+subject coverage, with its own characters masked out) is laid under the guide at strength
+0.8. The world then copies coherently from a real background instead of being rebuilt from
+B1U's flat guide geometry. In video the plate pans with B1U's camera, following the guide's
+measured shift between frames. Use `--plate v` to set the strength, or a negative value to
+turn the plate off.
+
 ### Video
 
-Frame *n+1* continues the field from frame *n*. The chosen corpus frames stay, and the
-previous frame's pixels are the texture target of the first round, which holds the drawing
-steady from frame to frame.
+- **Continuing a shot.** Frame *n+1* continues the field from frame *n*. The chosen corpus
+  frames stay. The previous frame's pixels are the texture target of the first round, which
+  holds the drawing steady from frame to frame.
+- **Moving characters.** Characters move as they were drawn. Each subject slot steps through
+  the following frames of its own source clip at the corpus's sampling rate (0.25 s, which at
+  12 fps is animating on threes), ping-ponging at the clip's ends. Each step tracks the
+  character by silhouette and box, and re-places it on B1U's moving figure. On those atoms the
+  new pose replaces the old one as the texture target.
+- **Cuts.** A cut in the guide (a mean change above `--cut`, by default 0.06) starts a new
+  shot with the full pyramid. Inside one video, a cut keeps the world bands and the plate (the
+  same place, seen anew) and picks the characters again for the new framing, so a close-up
+  gets a close-up drawing rather than a magnified small one.
 
 ## Options
 
@@ -160,6 +191,8 @@ steady from frame to frame.
 | `--energy v` | 0 (off) | texture-energy channel (busy against flat), for guides whose surfaces are textured like the corpus's |
 | `--grade v` | 0.5 | how far the output's colour moves toward the guide's light |
 | `--sharp v` | 4 | final vote: weight of the atom's own match against its 8 neighbours |
+| `--anchor v` | 20 | how rigidly an aligned corpus character keeps its shape on its figure |
+| `--plate v` | auto | background plate strength (0.8 with characters, off for scenery; negative turns it off) |
 | `--synth-mix v` | 0 | blend of the guide's own colour |
 
 `--sharp 1e6` makes every atom show exactly its own match. The test suite uses this to
@@ -178,6 +211,10 @@ On a 4-vCPU container with k = 6, three levels, and the default rounds:
 A 960×540 video changes by about 1.2/255 per frame on average, so the drawing holds steady.
 
 ## Limits, precisely
+
+Characters are real drawn characters from the corpus, re-placed and re-timed by B1U's
+staging. Their poses are the poses the corpus drew; B1U chooses which, where, how large, and
+when.
 
 SYNTH can only show what its corpus contains. A prompt whose world or characters the
 corpus has never seen is rebuilt from the nearest material it does have. The result

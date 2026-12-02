@@ -188,7 +188,7 @@ static void pass_init(b1u_pb *b, const sgeo *g) {
 }
 
 /* one PatchMatch pass: jump-flood propagation at distance s, then random search */
-static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi, float coh, int tex, float place, float rar, float energy) {
+static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi, float coh, int tex, float place, float rar, float energy, float anchor) {
     int end = region(b, g);
     int px, py;
     atom_xy(b, &px, &py);
@@ -199,7 +199,7 @@ static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi,
         ge = cg_r(b);
         cg_op(b, OP_(LDP), ge, PL_ENE, 0, 0);
     }
-    place_t PL = {px, py, gs, ge, place / (hh * hh), 0.25f * place / (hh * hh), rar, 1.5f, hh};
+    place_t PL = {px, py, gs, ge, place / (hh * hh), 0.25f * place / (hh * hh), rar, anchor, hh};
     int gp[NGT * 3], tp[NTT * 3];
     for (int j = 0; j < NGT; j++)
         for (int c = 0; c < 3; c++) {
@@ -337,11 +337,11 @@ static void pass_vote(b1u_pb *b, const sgeo *g, int src, float guide_mix, float 
 }
 
 /* PatchMatch passes from field A back to field A (n even) with a jump-flood schedule */
-static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, int tex, float place, float rar, float energy) {
+static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, int tex, float place, float rar, float energy, float anchor) {
     int s = s0;
     for (int i = 0; i < n; i++) {
         int src = (i & 1) ? PL_NB : PL_NA, dst = (i & 1) ? PL_NA : PL_NB;
-        pass_iter(b, g, src, dst, s, (*pi)++, coh, tex, place, rar, energy);
+        pass_iter(b, g, src, dst, s, (*pi)++, coh, tex, place, rar, energy, anchor);
         barrier(b);
         s = s > 1 ? s / 2 : 1;
     }
@@ -352,7 +352,7 @@ static void search(b1u_pb *b, const sgeo *g, int n, int s0, int *pi, float coh, 
  * converges to a real corpus patch. The continue program skips straight to EM rounds from
  * the previous frame's field and pixels. */
 static int build_program(const sgeo *g, int init, int rounds, int passes, float coh, float guide_mix, float sharp,
-                         float place, float rar, float energy, uint64_t seed, b1u_program *p, char *err, size_t errn) {
+                         float place, float rar, float energy, float anchor, uint64_t seed, b1u_program *p, char *err, size_t errn) {
     b1u_program_init(p);
     p->seed = seed;
     p->nplanes = SYN_PLANES;
@@ -365,12 +365,12 @@ static int build_program(const sgeo *g, int init, int rounds, int passes, float 
     if (init) {
         pass_init(b, g);
         barrier(b);
-        search(b, g, 8, maxs, &pi, coh, 0, place, rar, energy);
+        search(b, g, 8, maxs, &pi, coh, 0, place, rar, energy, anchor);
         pass_vote(b, g, PL_NA, 0.0f, 2.0f);
         barrier(b);
     }
     for (int r = 0; r < rounds; r++) {
-        search(b, g, passes, r == 0 && !init ? 8 : 16, &pi, coh, 1, place, rar, energy);
+        search(b, g, passes, r == 0 && !init ? 8 : 16, &pi, coh, 1, place, rar, energy, anchor);
         pass_vote(b, g, PL_NA, r == rounds - 1 ? guide_mix : 0.0f, r == rounds - 1 ? sharp : 2.0f);
         if (r < rounds - 1) barrier(b);
     }
@@ -508,7 +508,7 @@ typedef struct {
 /* connected components of a subject map (> 0.5), at quarter resolution; components covering
  * at least min_cover of the image, largest first */
 static int components(const float *sm, const uint8_t *rgb, int w, int h, float chroma, float min_cover, int frame,
-                      scomp *out, int maxn) {
+                      scomp *out, int maxn, int open) {
     const int q = 4, qw = w / q, qh = h / q;
     if (qw < 4 || qh < 4) return 0;
     uint8_t *on = b1u_xcalloc((size_t)qw * qh, 1);
@@ -520,6 +520,27 @@ static int components(const float *sm, const uint8_t *rgb, int w, int h, float c
                 for (int i = 0; i < q; i++) a += sm[(size_t)(y * q + j) * w + x * q + i];
             on[(size_t)y * qw + x] = a > 0.5f * q * q;
         }
+    /* opening (erode, then dilate, 3x3), for estimated corpus maps: thin bridges such as a
+     * floor line or a blade no longer weld separate subjects into one */
+    if (open) {
+        uint8_t *t = b1u_xmalloc((size_t)qw * qh);
+        for (int pass = 0; pass < 2; pass++) {
+            for (int y = 0; y < qh; y++)
+                for (int x = 0; x < qw; x++) {
+                    int all = 1, any = 0;
+                    for (int j = -1; j <= 1; j++)
+                        for (int i = -1; i <= 1; i++) {
+                            int xx = x + i, yy = y + j;
+                            int v = (xx < 0 || yy < 0 || xx >= qw || yy >= qh) ? (pass == 0) : on[(size_t)yy * qw + xx];
+                            all &= v;
+                            any |= v;
+                        }
+                    t[(size_t)y * qw + x] = (uint8_t)(pass == 0 ? all : any);
+                }
+            memcpy(on, t, (size_t)qw * qh);
+        }
+        free(t);
+    }
     int n = 0, nl = 0;
     scomp tmp[64];
     for (int y0 = 0; y0 < qh; y0++)
@@ -590,6 +611,43 @@ static int components(const float *sm, const uint8_t *rgb, int w, int h, float c
     return n;
 }
 
+/* figures that stand together (boxes overlapping or nearly touching) become one group, so a
+ * corpus pair of fighters can land on a guide pair; the group's silhouette is re-read from
+ * the mask over the union box */
+static int group_figures(scomp *c, int n, const float *sm, int w, int h) {
+    for (int merged = 1; merged && n > 1;) {
+        merged = 0;
+        for (int i = 0; i < n && !merged; i++)
+            for (int j = i + 1; j < n && !merged; j++) {
+                float hmax = fmaxf(c[i].y1 - c[i].y0, c[j].y1 - c[j].y0);
+                float gapx = fmaxf(c[i].x0, c[j].x0) - fminf(c[i].x1, c[j].x1);
+                float gapy = fmaxf(c[i].y0, c[j].y0) - fminf(c[i].y1, c[j].y1);
+                if (gapx > 0.25f * hmax || gapy > 0) continue;
+                scomp u = c[i];
+                float wi = c[i].cover, wj = c[j].cover;
+                u.x0 = fminf(c[i].x0, c[j].x0);
+                u.y0 = fminf(c[i].y0, c[j].y0);
+                u.x1 = fmaxf(c[i].x1, c[j].x1);
+                u.y1 = fmaxf(c[i].y1, c[j].y1);
+                u.cover = wi + wj;
+                for (int k = 0; k < 3; k++) u.f[k] = (c[i].f[k] * wi + c[j].f[k] * wj) / (wi + wj);
+                u.border = fmaxf(c[i].border, c[j].border);
+                for (int my = 0; my < CM; my++)
+                    for (int mx = 0; mx < CM; mx++) {
+                        int x = (int)(u.x0 + (mx + 0.5f) * (u.x1 - u.x0) / CM), y = (int)(u.y0 + (my + 0.5f) * (u.y1 - u.y0) / CM);
+                        x = x >= w ? w - 1 : x;
+                        y = y >= h ? h - 1 : y;
+                        u.m[my * CM + mx] = sm[(size_t)y * w + x] > 0.5f;
+                    }
+                c[i] = u;
+                c[j] = c[n - 1];
+                n--;
+                merged = 1;
+            }
+    }
+    return n;
+}
+
 static float sil_iou(const scomp *a, const scomp *b) {
     int i = 0, u = 0;
     for (int k = 0; k < CM * CM; k++) {
@@ -632,6 +690,19 @@ struct b1u_synth {
     scomp gc[MAXGC];      /* the guide's subjects (figures) */
     int ngc;
     int slot_cand[MAXK], slot_gc[MAXK]; /* per subject slot: corpus subject and guide figure */
+    uint8_t *al_img[MAXK];               /* aligned corpus characters (full resolution) */
+    int slot_cand0[MAXK];                /* the candidate each subject slot started the shot with */
+    float every;                         /* corpus sampling interval (s) */
+    float t_now, t_shot;                 /* time of the frame being made, and of the shot's first */
+    float gthumb[64 * 36];               /* the last guide, tiny: a large change is a cut */
+    int have_thumb;
+    uint8_t *plate;                      /* background plate: the best world band, full resolution */
+    float *plate_subj;                   /* its own subjects (kept out of the plate) */
+    float pox, poy;                      /* the plate's pan, following B1U's camera */
+    int plate_frame;
+    float plate_w;                       /* the plate's strength for this shot */
+    uint8_t *prev_guide;                 /* last guide, for the camera's shift */
+    float *al_map[MAXK];
     b1u_synth_stats st;
 };
 
@@ -651,6 +722,9 @@ void b1u_synth_defaults(b1u_synth_opts *o) {
     o->place = 0.04f;
     o->subject = 0.4f;
     o->energy = 0.0f;
+    o->anchor = 20.0f;
+    o->cut = 0.06f;
+    o->plate = -1.0f;
     o->grade = 0.5f;
     o->threads = 0;
     o->seed = 1;
@@ -700,6 +774,11 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *opt, cha
             if (s->src[i] + 1 > s->nsrc) s->nsrc = s->src[i] + 1;
         }
     if (s->nsrc > 4096) s->nsrc = 4096;
+    {
+        char ev[32];
+        s->every = b1u_meta_get(corpus->meta, "every_sec", ev, sizeof ev) ? strtof(ev, NULL) : 0.25f;
+        if (!(s->every > 0)) s->every = 0.25f;
+    }
     s->tags = b1u_xcalloc((size_t)(s->nsrc ? s->nsrc : 1), sizeof(char *));
     for (int i = 0; i < s->nsrc; i++) {
         char key[32], val[512];
@@ -719,7 +798,7 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *opt, cha
         } else
             for (size_t j = 0; j < per; j++) sm[j] = s->subj[(size_t)i * per + j] * (1.0f / 255.0f);
         scomp cs[4];
-        int nc = components(sm, fr, s->cw, s->ch, s->o.chroma, 0.02f, i, cs, 4);
+        int nc = components(sm, fr, s->cw, s->ch, s->o.chroma, 0.02f, i, cs, 4, 1);
         for (int c = 0; c < nc; c++) {
             if (s->ncand == capc) {
                 capc *= 2;
@@ -736,6 +815,18 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *opt, cha
 }
 
 static void unbuild(b1u_synth *s) {
+    free(s->plate);
+    free(s->plate_subj);
+    free(s->prev_guide);
+    s->plate = NULL;
+    s->plate_subj = NULL;
+    s->prev_guide = NULL;
+    for (int k = 0; k < MAXK; k++) {
+        free(s->al_img[k]);
+        free(s->al_map[k]);
+        s->al_img[k] = NULL;
+        s->al_map[k] = NULL;
+    }
     if (!s->built) return;
     for (int l = 0; l < s->nlv; l++) {
         b1u_fabric_free(s->lv[l].f);
@@ -778,9 +869,9 @@ static int build(b1u_synth *s, int w, int h, char *err, size_t errn) {
         if (L->blur < 1) L->blur = 1;
         int rc = build_program(&L->g, l == 0, l == 0 ? s->o.rounds : 2, s->o.passes, s->o.coherence,
                                l == nlv - 1 ? s->o.guide_mix : 0.0f, l == nlv - 1 ? s->o.sharp : 2.0f, s->o.place, s->o.subject,
-                               s->o.energy, s->o.seed, &L->p_main, err, errn);
+                               s->o.energy, s->o.anchor, s->o.seed, &L->p_main, err, errn);
         if (!rc && l == nlv - 1)
-            rc = build_program(&L->g, 0, s->o.rounds_cont, s->o.passes, s->o.coherence, s->o.guide_mix, s->o.sharp, s->o.place, s->o.subject, s->o.energy, s->o.seed,
+            rc = build_program(&L->g, 0, s->o.rounds_cont, s->o.passes, s->o.coherence, s->o.guide_mix, s->o.sharp, s->o.place, s->o.subject, s->o.energy, s->o.anchor, s->o.seed,
                                &L->p_cont, err, errn);
         L->f = b1u_fabric_new(L->g.W, L->g.Hp * (L->g.K + 1), SYN_PLANES, s->o.threads);
         b1u_fabric_set_seed(L->f, s->o.seed + (uint64_t)l * 0x9E3779B97F4A7C15ull);
@@ -826,7 +917,7 @@ static void choose(b1u_synth *s, const float *gdesc) {
      * caption, silhouette, completeness, colour and scale (aligned onto it in stack_corpus) */
     s->nsubj = 0;
     int per_fig = s->ngc == 1 ? (K >= 6 ? 2 : 1) : 1;
-    if (K < 3) s->ngc = 0;
+    if (K < 2) s->ngc = 0;
     float tsmax = 0;
     for (int c = 0; c < s->ncand; c++)
         if (s->tsubj[s->cand[c].frame] > tsmax) tsmax = s->tsubj[s->cand[c].frame];
@@ -845,12 +936,19 @@ static void choose(b1u_synth *s, const float *gdesc) {
                 if (used) continue;
                 double d = 10.0 * (tsmax - s->tsubj[cd->frame]);
                 for (int k = 0; k < 3; k++) d += (double)(cd->f[k] - g->f[k]) * (cd->f[k] - g->f[k]) * (k ? 3.0 : 1.0);
-                d += 1.5 * (1.0 - sil_iou(cd, g));
-                d += 0.6 * cd->border;
+                d += 4.0 * (1.0 - sil_iou(cd, g));
+                d += 1.5 * cd->border;
+                {
+                    double ac = (cd->y1 - cd->y0) / fmax(1.0, cd->x1 - cd->x0), ag = (g->y1 - g->y0) / fmax(1.0, g->x1 - g->x0);
+                    d += 1.0 * fabs(log(ac / ag));
+                }
                 /* scale: magnifying a small corpus subject blurs it */
                 float ch_px = (cd->y1 - cd->y0) * ((float)s->H / (float)s->ch);
                 if (ch_px < gh) d += 0.3 * log2f(gh / fmaxf(ch_px, 1.0f));
                 if (d < best) { best = d; bc = c; }
+                if (getenv("B1U_SYNTH_DEBUG"))
+                    fprintf(stderr, "    figure %d cand %d (frame %d) cost %.3f iou %.2f border %.2f caption %.2f box %.0fx%.0f\n", gi, c,
+                            cd->frame, d, sil_iou(cd, g), cd->border, s->tsubj[cd->frame], cd->x1 - cd->x0, cd->y1 - cd->y0);
             }
             if (bc < 0) break;
             sub[s->nsubj] = bc;
@@ -875,7 +973,7 @@ static void choose(b1u_synth *s, const float *gdesc) {
             if (!dup) s->chosen[n++] = c;
         }
     for (int q = 0; q < s->nsubj; q++) {
-        s->slot_cand[n] = sub[q];
+        s->slot_cand[n] = s->slot_cand0[n] = sub[q];
         s->slot_gc[n] = s->slot_gc[q];
         s->chosen[n++] = s->cand[sub[q]].frame;
     }
@@ -1197,94 +1295,327 @@ static void down_map(const float *src, int w, int h, int sh, float *dst, int dw,
         }
 }
 
+/* write corpus band k at levels [lfrom, nlv) from a full-resolution image and subject map,
+ * raw (unscaled); optional statistics accumulation */
+typedef struct { double sum[MAXLV][3], sq[MAXLV][3], cnt[MAXLV], esum[MAXLV], esq[MAXLV]; } bstats;
+static void write_slot(b1u_synth *s, int k, const uint8_t *full, const float *sfull, int lfrom, bstats *bs) {
+    uint8_t *img = b1u_xmalloc((size_t)s->W * s->H * 3);
+    float *f3 = b1u_xmalloc(sizeof(float) * 3 * (size_t)s->W * s->H), *smap = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H);
+    for (int l = lfrom; l < s->nlv; l++) {
+        slevel *L = &s->lv[l];
+        const sgeo *g = &L->g;
+        down_rgb(full, s->W, s->H, s->nlv - 1 - l, img, g->W, g->H);
+        down_map(sfull, s->W, s->H, s->nlv - 1 - l, smap, g->W, g->H);
+        for (int y = 0; y < g->H; y++)
+            memcpy(L->f->planes[PL_SUBJ] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
+        energy(img, g->W, g->H, L->blur, smap);
+        for (int y = 0; y < g->H; y++) {
+            memcpy(L->f->planes[PL_ENE] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
+            if (bs)
+                for (int x = 0; x < g->W; x++) {
+                    bs->esum[l] += smap[(size_t)y * g->W + x];
+                    bs->esq[l] += (double)smap[(size_t)y * g->W + x] * smap[(size_t)y * g->W + x];
+                }
+        }
+        features(img, g->W, g->H, s->o.chroma, f3);
+        lowpass(f3, g->W, g->H, L->blur);
+        for (int y = 0; y < g->H; y++) {
+            size_t row = ((size_t)(k + 1) * g->Hp + y) * g->W;
+            for (int x = 0; x < g->W; x++) {
+                size_t i = (size_t)y * g->W + x;
+                for (int c = 0; c < 3; c++) {
+                    L->f->planes[PL_COL + c][row + x] = img[i * 3 + c] * (1.0f / 255.0f);
+                    L->f->planes[PL_FEA + c][row + x] = f3[i * 3 + c];
+                    if (bs) {
+                        bs->sum[l][c] += f3[i * 3 + c];
+                        bs->sq[l][c] += (double)f3[i * 3 + c] * f3[i * 3 + c];
+                    }
+                }
+            }
+        }
+        if (bs) bs->cnt[l] += (double)g->W * g->H;
+    }
+    free(img);
+    free(f3);
+    free(smap);
+}
+
+/* weight band k's features at level l with the stacked statistics (the guide is scaled to match) */
+static void scale_slot(b1u_synth *s, int l, int k) {
+    slevel *L = &s->lv[l];
+    const float sw = sqrtf(s->o.structure);
+    const size_t n = (size_t)L->g.W * L->g.H, off = (size_t)(k + 1) * L->g.Hp * L->g.W;
+    for (int c = 0; c < 3; c++) {
+        float *P = L->f->planes[PL_FEA + c] + off;
+        for (size_t i = 0; i < n; i++) P[i] *= sw;
+    }
+    const float ew = sqrtf(s->o.energy) / L->ees;
+    float *P = L->f->planes[PL_ENE] + off;
+    for (size_t i = 0; i < n; i++) P[i] = (P[i] - L->eem) * ew;
+}
+
+/* the aligned corpus characters: band images and maps at full resolution, kept so the guide
+ * can be composited with them */
+static void align_slots(b1u_synth *s) {
+    const size_t n = (size_t)s->W * s->H;
+    for (int k = s->o.k - s->nsubj; k < s->o.k; k++) {
+        if (!s->al_img[k]) {
+            s->al_img[k] = b1u_xmalloc(n * 3);
+            s->al_map[k] = b1u_xmalloc(sizeof(float) * n);
+        }
+        align_subject(s, &s->cand[s->slot_cand[k]], &s->gc[s->slot_gc[k]], s->al_img[k], s->al_map[k], s->W, s->H);
+    }
+}
+
 static void stack_corpus(b1u_synth *s) {
     uint8_t *full = b1u_xmalloc((size_t)s->W * s->H * 3);
-    uint8_t *img = b1u_xmalloc((size_t)s->W * s->H * 3);
-    float *f3 = b1u_xmalloc(sizeof(float) * 3 * (size_t)s->W * s->H);
-    float *sfull = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H), *smap = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H);
-    double sum[MAXLV][3] = {{0}}, sq[MAXLV][3] = {{0}}, cnt[MAXLV] = {0}, esum[MAXLV] = {0}, esq[MAXLV] = {0};
+    float *sfull = b1u_xmalloc(sizeof(float) * (size_t)s->W * s->H);
+    bstats *bs = b1u_xcalloc(1, sizeof *bs);
+    align_slots(s);
     for (int k = 0; k < s->o.k; k++) {
         const int fi = s->chosen[k];
         const uint8_t *src = s->frames + (size_t)fi * s->cw * s->ch * 3;
         const size_t per = (size_t)s->cw * s->ch;
-        if (k >= s->o.k - s->nsubj) align_subject(s, &s->cand[s->slot_cand[k]], &s->gc[s->slot_gc[k]], full, sfull, s->W, s->H);
-        else {
-            if (s->cw == s->W && s->ch == s->H) memcpy(full, src, (size_t)s->W * s->H * 3);
-            else cover_resize(src, s->cw, s->ch, 3, full, s->W, s->H);
-            /* subject map through the same cover resize */
-            uint8_t *m3 = b1u_xmalloc(per * 3), *o3 = b1u_xmalloc((size_t)s->W * s->H * 3);
-            for (size_t j = 0; j < per; j++) m3[j * 3] = m3[j * 3 + 1] = m3[j * 3 + 2] = s->subj[(size_t)fi * per + j];
-            cover_resize(m3, s->cw, s->ch, 3, o3, s->W, s->H);
-            for (size_t j = 0; j < (size_t)s->W * s->H; j++) sfull[j] = o3[j * 3] * (1.0f / 255.0f);
-            free(m3);
-            free(o3);
+        if (k >= s->o.k - s->nsubj) {
+            write_slot(s, k, s->al_img[k], s->al_map[k], 0, bs);
+            continue;
         }
-        for (int l = 0; l < s->nlv; l++) {
-            slevel *L = &s->lv[l];
-            const sgeo *g = &L->g;
-            down_rgb(full, s->W, s->H, s->nlv - 1 - l, img, g->W, g->H);
-            down_map(sfull, s->W, s->H, s->nlv - 1 - l, smap, g->W, g->H);
-            for (int y = 0; y < g->H; y++)
-                memcpy(L->f->planes[PL_SUBJ] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
-            energy(img, g->W, g->H, L->blur, smap);
-            for (int y = 0; y < g->H; y++) {
-                memcpy(L->f->planes[PL_ENE] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
-                for (int x = 0; x < g->W; x++) {
-                    esum[l] += smap[(size_t)y * g->W + x];
-                    esq[l] += (double)smap[(size_t)y * g->W + x] * smap[(size_t)y * g->W + x];
-                }
-            }
-            features(img, g->W, g->H, s->o.chroma, f3);
-            lowpass(f3, g->W, g->H, L->blur);
-            for (int y = 0; y < g->H; y++) {
-                size_t row = ((size_t)(k + 1) * g->Hp + y) * g->W;
-                for (int x = 0; x < g->W; x++) {
-                    size_t i = (size_t)y * g->W + x;
-                    for (int c = 0; c < 3; c++) {
-                        L->f->planes[PL_COL + c][row + x] = img[i * 3 + c] * (1.0f / 255.0f);
-                        L->f->planes[PL_FEA + c][row + x] = f3[i * 3 + c];
-                        sum[l][c] += f3[i * 3 + c];
-                        sq[l][c] += (double)f3[i * 3 + c] * f3[i * 3 + c];
-                    }
-                }
-            }
-            cnt[l] += (double)g->W * g->H;
-        }
+        if (s->cw == s->W && s->ch == s->H) memcpy(full, src, (size_t)s->W * s->H * 3);
+        else cover_resize(src, s->cw, s->ch, 3, full, s->W, s->H);
+        /* subject map through the same cover resize */
+        uint8_t *m3 = b1u_xmalloc(per * 3), *o3 = b1u_xmalloc((size_t)s->W * s->H * 3);
+        for (size_t j = 0; j < per; j++) m3[j * 3] = m3[j * 3 + 1] = m3[j * 3 + 2] = s->subj[(size_t)fi * per + j];
+        cover_resize(m3, s->cw, s->ch, 3, o3, s->W, s->H);
+        for (size_t j = 0; j < (size_t)s->W * s->H; j++) sfull[j] = o3[j * 3] * (1.0f / 255.0f);
+        free(m3);
+        free(o3);
+        write_slot(s, k, full, sfull, 0, bs);
     }
-    const float sw = sqrtf(s->o.structure);
     for (int l = 0; l < s->nlv; l++) {
         slevel *L = &s->lv[l];
         for (int c = 0; c < 3; c++) {
-            double m = sum[l][c] / cnt[l];
+            double m = bs->sum[l][c] / bs->cnt[l];
             L->em[c] = (float)m;
-            L->es[c] = (float)sqrt(fmax(1e-8, sq[l][c] / cnt[l] - m * m));
+            L->es[c] = (float)sqrt(fmax(1e-8, bs->sq[l][c] / bs->cnt[l] - m * m));
         }
-        /* weight the guide term: scale the stacked features (the guide is scaled to match) */
-        for (int k = 0; k < s->o.k; k++)
-            for (int c = 0; c < 3; c++) {
-                float *P = L->f->planes[PL_FEA + c] + (size_t)(k + 1) * L->g.Hp * L->g.W;
-                for (size_t i = 0; i < (size_t)L->g.W * L->g.H; i++) P[i] *= sw;
-            }
-        /* energy: standardised, then weighted */
-        double em = esum[l] / cnt[l];
+        double em = bs->esum[l] / bs->cnt[l];
         L->eem = (float)em;
-        L->ees = (float)sqrt(fmax(1e-10, esq[l] / cnt[l] - em * em));
-        const float ew = sqrtf(s->o.energy) / L->ees;
-        for (int k = 0; k < s->o.k; k++) {
-            float *P = L->f->planes[PL_ENE] + (size_t)(k + 1) * L->g.Hp * L->g.W;
-            for (size_t i = 0; i < (size_t)L->g.W * L->g.H; i++) P[i] = (P[i] - L->eem) * ew;
+        L->ees = (float)sqrt(fmax(1e-10, bs->esq[l] / bs->cnt[l] - em * em));
+        for (int k = 0; k < s->o.k; k++) scale_slot(s, l, k);
+    }
+    free(bs);
+    free(full);
+    free(sfull);
+}
+
+/* how far the picture moved between two frames (pixels, b relative to a): quarter-resolution
+ * search, refined to the pixel */
+static void image_shift(const uint8_t *A, const uint8_t *B, int w, int h, int *sx, int *sy) {
+    const int q = 4, qw = w / q, qh = h / q;
+    int M = 8;
+    if (M > (qh - 4) / 4) M = (qh - 4) / 4;
+    if (M > (qw - 4) / 4) M = (qw - 4) / 4;
+    *sx = *sy = 0;
+    if (M < 1) return;
+    float *a = b1u_xmalloc(sizeof(float) * (size_t)qw * qh), *b = b1u_xmalloc(sizeof(float) * (size_t)qw * qh);
+    for (int y = 0; y < qh; y++)
+        for (int x = 0; x < qw; x++) {
+            float sa = 0, sb = 0;
+            for (int j = 0; j < q; j++)
+                for (int i = 0; i < q; i++) {
+                    size_t o = ((size_t)(y * q + j) * w + x * q + i) * 3;
+                    sa += A[o] + 2 * A[o + 1] + A[o + 2];
+                    sb += B[o] + 2 * B[o + 1] + B[o + 2];
+                }
+            a[(size_t)y * qw + x] = sa;
+            b[(size_t)y * qw + x] = sb;
+        }
+    double best = 1e30;
+    int bx = 0, by = 0;
+    for (int dy = -M; dy <= M; dy++)
+        for (int dx = -M; dx <= M; dx++) {
+            double d = 0;
+            for (int y = M; y < qh - M; y += 2)
+                for (int x = M; x < qw - M; x += 2) d += fabsf(a[(size_t)y * qw + x] - b[(size_t)(y + dy) * qw + x + dx]);
+            if (d < best || (d == best && abs(dx) + abs(dy) < abs(bx) + abs(by))) { best = d; bx = dx; by = dy; }
+        }
+    free(a);
+    free(b);
+    int cx0 = bx * q, cy0 = by * q, rx = cx0, ry = cy0, mg = (M + 1) * q;
+    double rb = 1e30;
+    for (int dy = cy0 - q + 1; dy <= cy0 + q - 1; dy++)
+        for (int dx = cx0 - q + 1; dx <= cx0 + q - 1; dx++) {
+            double d = 0;
+            for (int y = mg; y < h - mg; y += 3)
+                for (int x = mg; x < w - mg; x += 3) {
+                    size_t o = ((size_t)y * w + x) * 3, o2 = ((size_t)(y + dy) * w + x + dx) * 3;
+                    d += abs((int)A[o + 1] - (int)B[o2 + 1]) + abs((int)A[o] - (int)B[o2]);
+                }
+            if (d < rb || (d == rb && abs(dx - cx0) + abs(dy - cy0) < abs(rx - cx0) + abs(ry - cy0))) { rb = d; rx = dx; ry = dy; }
+        }
+    *sx = rx;
+    *sy = ry;
+}
+
+/* background plate: the world band the shot ranked first, without its own characters, laid
+ * under the guide so the world copies coherently from a real background. It pans with the
+ * guide's camera. */
+static void make_plate(b1u_synth *s) {
+    const size_t n = (size_t)s->W * s->H, per = (size_t)s->cw * s->ch;
+    if (!s->plate) {
+        s->plate = b1u_xmalloc(n * 3);
+        s->plate_subj = b1u_xmalloc(sizeof(float) * n);
+    }
+    /* the cleanest of the shot's world bands: rank order, and as little subject as possible */
+    int fi = s->chosen[0];
+    double best = 1e30;
+    for (int k = 0; k < s->o.k - s->nsubj; k++) {
+        const uint8_t *m = s->subj + (size_t)s->chosen[k] * per;
+        double cov = 0;
+        for (size_t j = 0; j < per; j += 7) cov += m[j];
+        cov /= 255.0 * (double)((per + 6) / 7);
+        double sc = 0.05 * k + 3.0 * cov;
+        if (sc < best) { best = sc; fi = s->chosen[k]; }
+    }
+    s->plate_frame = fi;
+    const uint8_t *src = s->frames + (size_t)fi * per * 3;
+    if (s->cw == s->W && s->ch == s->H) memcpy(s->plate, src, n * 3);
+    else cover_resize(src, s->cw, s->ch, 3, s->plate, s->W, s->H);
+    uint8_t *m3 = b1u_xmalloc(per * 3), *o3 = b1u_xmalloc(n * 3);
+    for (size_t j = 0; j < per; j++) m3[j * 3] = m3[j * 3 + 1] = m3[j * 3 + 2] = s->subj[(size_t)fi * per + j];
+    cover_resize(m3, s->cw, s->ch, 3, o3, s->W, s->H);
+    for (size_t j = 0; j < n; j++) s->plate_subj[j] = o3[j * 3] * (1.0f / 255.0f);
+    free(m3);
+    free(o3);
+    box1(s->plate_subj, s->W, s->H, (s->H + 45) / 90, 2); /* keep a margin around its characters */
+    s->pox = s->poy = 0;
+}
+
+static void plate_under(const b1u_synth *s, uint8_t *g, float *wout) {
+    const int w = s->W, h = s->H;
+    const float pw = s->plate_w;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int px = x + (int)lrintf(s->pox), py = y + (int)lrintf(s->poy);
+            px = px < 0 ? 0 : px >= w ? w - 1 : px;
+            py = py < 0 ? 0 : py >= h ? h - 1 : py;
+            size_t i = (size_t)y * w + x, j = (size_t)py * w + px;
+            float sj = s->plate_subj[j] * 3.0f;
+            float a = pw * (1.0f - (sj > 1 ? 1 : sj));
+            if (a <= 0) continue;
+            for (int c = 0; c < 3; c++) g[i * 3 + c] = (uint8_t)(g[i * 3 + c] + (s->plate[j * 3 + c] - g[i * 3 + c]) * a + 0.5f);
+            if (a > wout[i]) wout[i] = a;
+        }
+}
+
+/* Composite the aligned corpus characters into the guide. B1U's figure decides where a
+ * character stands and how large it is; the corpus character brings its own silhouette,
+ * drawing and pose. Around each figure the guide becomes the aligned corpus frame (the
+ * character and what was around it), feathered into B1U's world; the subject mask there is
+ * the corpus character's own. */
+static void composite_guide(const b1u_synth *s, const uint8_t *guide, const float *gsubj, uint8_t *gout, float *sout,
+                            float *wout) {
+    const int w = s->W, h = s->H;
+    const size_t n = (size_t)w * h;
+    memcpy(gout, guide, n * 3);
+    memcpy(sout, gsubj, sizeof(float) * n);
+    memset(wout, 0, sizeof(float) * n);
+    for (int gi = 0; gi < s->ngc; gi++) {
+        int k = -1;
+        for (int q = s->o.k - s->nsubj; q < s->o.k; q++)
+            if (s->slot_gc[q] == gi) { k = q; break; }
+        if (k < 0) continue;
+        const scomp *g = &s->gc[gi];
+        float bw = g->x1 - g->x0, bh = g->y1 - g->y0;
+        float ex = 0.35f * fmaxf(bw, 0.5f * bh), ey = 0.2f * bh;
+        int x0 = (int)fmaxf(0, g->x0 - ex), x1 = (int)fminf((float)w, g->x1 + ex);
+        int y0 = (int)fmaxf(0, g->y0 - ey), y1 = (int)fminf((float)h, g->y1 + ey);
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                size_t i = (size_t)y * w + x;
+                float m = s->al_map[k][i];
+                if (m > 1.5f) continue; /* outside the aligned source */
+                /* feather: 1 over the figure's box, falling to 0 at the expanded edge */
+                float fx = x < g->x0 ? (x - x0) / fmaxf(1, g->x0 - x0) : x >= g->x1 ? (x1 - 1 - x) / fmaxf(1, x1 - g->x1) : 1;
+                float fy = y < g->y0 ? (y - y0) / fmaxf(1, g->y0 - y0) : y >= g->y1 ? (y1 - 1 - y) / fmaxf(1, y1 - g->y1) : 1;
+                float fw = fminf(fx, fy);
+                fw = fw < 0 ? 0 : fw > 1 ? 1 : fw;
+                fw = fw * fw * (3 - 2 * fw);
+                float wgt = fmaxf(m > 1 ? 1 : m, fw);
+                for (int c = 0; c < 3; c++)
+                    gout[i * 3 + c] = (uint8_t)(guide[i * 3 + c] + (s->al_img[k][i * 3 + c] - guide[i * 3 + c]) * wgt + 0.5f);
+                sout[i] = sout[i] * (1 - fw) + (m > 1 ? 1 : m) * fw;
+                if (wgt > wout[i]) wout[i] = wgt;
+            }
+    }
+}
+
+/* continuing a shot: B1U's figures have moved; find them again and re-place the corpus
+ * characters on them (finest level only) */
+static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsubj) {
+    if (!s->nsubj) return;
+    scomp gc4[4];
+    int ng = components(gsubj, guide, s->W, s->H, s->o.chroma, 0.003f, -1, gc4, 4, 0);
+    ng = group_figures(gc4, ng, gsubj, s->W, s->H);
+    if (ng > MAXGC) ng = MAXGC;
+    /* match each known figure to the nearest found one */
+    for (int i = 0; i < s->ngc; i++) {
+        float cx = 0.5f * (s->gc[i].x0 + s->gc[i].x1), cy = 0.5f * (s->gc[i].y0 + s->gc[i].y1), best = 1e30f;
+        int bj = -1;
+        for (int j = 0; j < ng; j++) {
+            float dx = 0.5f * (gc4[j].x0 + gc4[j].x1) - cx, dy = 0.5f * (gc4[j].y0 + gc4[j].y1) - cy;
+            if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; bj = j; }
+        }
+        if (bj < 0) continue;
+        /* move and rescale the box smoothly; keep the silhouette and colour of the shot */
+        float a = 0.6f;
+        s->gc[i].x0 += (gc4[bj].x0 - s->gc[i].x0) * a;
+        s->gc[i].x1 += (gc4[bj].x1 - s->gc[i].x1) * a;
+        s->gc[i].y0 += (gc4[bj].y0 - s->gc[i].y0) * a;
+        s->gc[i].y1 += (gc4[bj].y1 - s->gc[i].y1) * a;
+    }
+    /* the corpus characters keep moving as they were drawn: each slot steps through the
+     * following frames of its own clip at the corpus's sampling rate (ping-pong at the clip's
+     * ends), tracking its character by silhouette and box */
+    int step = (int)floorf((s->t_now - s->t_shot) / s->every + 1e-4f);
+    for (int k = s->o.k - s->nsubj; k < s->o.k; k++) {
+        const scomp *c0 = &s->cand[s->slot_cand0[k]];
+        int f0 = c0->frame, src = s->src[f0], lo = f0, hi = f0;
+        while (lo > 0 && s->src[lo - 1] == src) lo--;
+        while (hi + 1 < s->N && s->src[hi + 1] == src) hi++;
+        int span = hi - lo, target = f0;
+        if (span > 0) {
+            int ph = (f0 - lo + step) % (2 * span);
+            if (ph < 0) ph += 2 * span;
+            target = lo + (ph <= span ? ph : 2 * span - ph);
+        }
+        const scomp *cur = &s->cand[s->slot_cand[k]];
+        if (cur->frame == target) continue;
+        double best = 1e30;
+        int bc = -1;
+        for (int c = 0; c < s->ncand; c++) {
+            const scomp *cd = &s->cand[c];
+            if (cd->frame != target) continue;
+            float dx = 0.5f * (cd->x0 + cd->x1 - cur->x0 - cur->x1), dy = 0.5f * (cd->y0 + cd->y1 - cur->y0 - cur->y1);
+            double d = 2.0 * (1.0 - sil_iou(cd, cur)) + (dx * dx + dy * dy) / (double)(s->ch * s->ch) * 8.0 +
+                       fabs(log((cd->y1 - cd->y0 + 1) / (cur->y1 - cur->y0 + 1)));
+            if (d < best) { best = d; bc = c; }
+        }
+        if (bc >= 0 && best < 2.5) {
+            s->slot_cand[k] = bc;
+            s->chosen[k] = target;
         }
     }
-    free(full);
-    free(img);
-    free(f3);
-    free(sfull);
-    free(smap);
+    align_slots(s);
+    for (int k = s->o.k - s->nsubj; k < s->o.k; k++) {
+        write_slot(s, k, s->al_img[k], s->al_map[k], s->nlv - 1, NULL);
+        scale_slot(s, s->nlv - 1, k);
+    }
 }
 
 /* the guide at one level, in the corpus's tonal language: luminance matched in mean and
  * spread, colour moved halfway (the shot's own light comes back in the final grade) */
-static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *gsubj, int shot) {
+static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *gsubj, const float *cwgt, int shot) {
     slevel *L = &s->lv[l];
     const sgeo *g = &L->g;
     const size_t n = (size_t)g->W * g->H;
@@ -1310,15 +1641,28 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
         tm[c] = c == 0 ? L->em[c] : (float)(0.5 * (m + L->em[c]));
     }
     const float sw = sqrtf(s->o.structure);
+    float *cw = NULL;
+    if (cwgt) {
+        cw = b1u_xmalloc(sizeof(float) * n);
+        down_map(cwgt, s->W, s->H, s->nlv - 1 - l, cw, g->W, g->H);
+    }
     for (int y = 0; y < g->Hp; y++) {
         int sy = y < g->H ? y : g->H - 1;
         size_t row = (size_t)y * g->W;
         for (int x = 0; x < g->W; x++) {
             size_t i = (size_t)sy * g->W + x;
             for (int c = 0; c < 3; c++) {
-                L->f->planes[PL_FEA + c][row + x] = ((gf[i * 3 + c] - gm[c]) * gk[c] + tm[c]) * sw;
+                float tv = (gf[i * 3 + c] - gm[c]) * gk[c] + tm[c];
+                /* composited corpus material is already in the corpus's language */
+                if (cw) tv += (gf[i * 3 + c] - tv) * cw[i];
+                L->f->planes[PL_FEA + c][row + x] = tv * sw;
                 L->f->planes[PL_COL + c][row + x] = img[i * 3 + c] * (1.0f / 255.0f);
                 if (shot && l == 0) L->f->planes[PL_OUT + c][row + x] = img[i * 3 + c] * (1.0f / 255.0f);
+                else if (!shot && cw && cw[i] > 0) {
+                    /* the character has moved to its next drawn pose: that is the target now */
+                    float *po = &L->f->planes[PL_OUT + c][row + x];
+                    *po += (img[i * 3 + c] * (1.0f / 255.0f) - *po) * cw[i];
+                }
             }
         }
     }
@@ -1361,6 +1705,7 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
     free(sm);
     free(img);
     free(gf);
+    free(cw);
 }
 
 /* carry a level's field and pixels up to the next finer level */
@@ -1458,24 +1803,99 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     double t0 = b1u_now_ms();
     if (build(s, w, h, err, errn)) return -1;
     const size_t n = (size_t)w * h;
-    int shot = !(cont && s->have_field);
+    int shot = !(cont && s->have_field), recut = 0;
+    /* a cut in the guide (B1U's camera jumped) starts a new shot */
+    {
+        float th[64 * 36];
+        for (int y = 0; y < 36; y++)
+            for (int x = 0; x < 64; x++) {
+                const uint8_t *p = guide + ((size_t)(y * h / 36) * w + (size_t)(x * w / 64)) * 3;
+                th[y * 64 + x] = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) / 255.0f;
+            }
+        if (!shot && s->have_thumb) {
+            double d = 0;
+            for (int i = 0; i < 64 * 36; i++) d += fabsf(th[i] - s->gthumb[i]);
+            if (d / (64 * 36) > s->o.cut) shot = recut = 1;
+        }
+        memcpy(s->gthumb, th, sizeof th);
+        s->have_thumb = 1;
+        if (shot && !recut) s->t_shot = s->t_now;
+    }
     float *gsubj = b1u_xmalloc(sizeof(float) * n);
     if (subject) memcpy(gsubj, subject, sizeof(float) * n);
     else subject_map(guide, w, h, gsubj, 0);
     float *gf = b1u_xmalloc(sizeof(float) * 3 * n);
     features(guide, w, h, s->o.chroma, gf);
+    uint8_t *gcomp = NULL;
+    float *cwgt = NULL; /* where the guide already is corpus material (composited characters) */
     if (shot) {
         float gd[DESC_N];
         descriptor(gf, w, h, gd);
-        s->ngc = components(gsubj, guide, w, h, s->o.chroma, 0.003f, -1, s->gc, MAXGC);
-        choose(s, gd);
-        stack_corpus(s);
+        scomp gc4[4];
+        int ng = components(gsubj, guide, w, h, s->o.chroma, 0.003f, -1, gc4, 4, 0);
+        ng = group_figures(gc4, ng, gsubj, w, h);
+        if (ng > MAXGC) ng = MAXGC;
+        if (recut) {
+            /* a cut inside the same video: the same place, seen anew. Keep the world bands
+             * and the plate; pick the characters again for the new framing (a close-up wants
+             * a close-up drawing, not a magnified small one). */
+            int keep[MAXK], nk = s->o.k - s->nsubj;
+            memcpy(keep, s->chosen, sizeof keep);
+            s->ngc = ng;
+            memcpy(s->gc, gc4, sizeof(scomp) * (size_t)s->ngc);
+            choose(s, gd);
+            for (int k = 0; k < s->o.k - s->nsubj && k < nk; k++) s->chosen[k] = keep[k];
+            stack_corpus(s);
+            s->pox = s->poy = 0;
+        } else {
+            s->ngc = ng;
+            memcpy(s->gc, gc4, sizeof(scomp) * (size_t)s->ngc);
+            choose(s, gd);
+            stack_corpus(s);
+            /* auto (-1): a plate when the shot has characters, none for pure scenery */
+            s->plate_w = s->o.plate >= 0 ? s->o.plate : (s->nsubj ? 0.8f : 0.0f);
+            if (s->plate_w > 0) make_plate(s);
+        }
+    } else {
+        follow_figures(s, guide, gsubj);
+        if (s->plate_w > 0 && s->plate && s->prev_guide) {
+            int dx, dy;
+            image_shift(s->prev_guide, guide, w, h, &dx, &dy);
+            s->pox += (float)dx;
+            s->poy += (float)dy;
+        }
+    }
+    if (s->plate_w > 0) {
+        if (!s->prev_guide) s->prev_guide = b1u_xmalloc(n * 3);
+        memcpy(s->prev_guide, guide, n * 3);
+    }
+    if (s->nsubj || (s->plate_w > 0 && s->plate)) {
+        /* the guide asks for the corpus characters themselves */
+        gcomp = b1u_xmalloc(n * 3);
+        float *sc2 = b1u_xmalloc(sizeof(float) * n);
+        cwgt = b1u_xmalloc(sizeof(float) * n);
+        composite_guide(s, guide, gsubj, gcomp, sc2, cwgt);
+        if (s->plate_w > 0 && s->plate) {
+            /* the plate goes under the characters: composite again over the plated guide */
+            float *w2 = b1u_xcalloc(n, sizeof(float));
+            uint8_t *pg = b1u_xmalloc(n * 3);
+            memcpy(pg, guide, n * 3);
+            plate_under(s, pg, w2);
+            composite_guide(s, pg, gsubj, gcomp, sc2, cwgt);
+            for (size_t i = 0; i < n; i++) cwgt[i] = fmaxf(cwgt[i], w2[i]);
+            free(pg);
+            free(w2);
+        }
+        memcpy(gsubj, sc2, sizeof(float) * n);
+        free(sc2);
+        guide = gcomp;
+        features(guide, w, h, s->o.chroma, gf);
     }
     uint64_t ops = 0;
     int first = shot ? 0 : s->nlv - 1;
     for (int l = first; l < s->nlv; l++) {
         slevel *L = &s->lv[l];
-        load_guide(s, l, guide, gsubj, shot);
+        load_guide(s, l, guide, gsubj, cwgt, shot);
         L->f->uniforms[B1U_U_FRAME] = (float)(shot ? 0 : s->last_frame + 1);
         L->f->uniforms[U_SUBJ_SLOT] = s->nsubj ? (float)(s->o.k - s->nsubj) : 1e6f;
         L->f->uniforms[B1U_U_WIDTH] = (float)L->g.W;
@@ -1484,6 +1904,8 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
         if (b1u_fabric_run(L->f, p, err, errn)) {
             free(gsubj);
             free(gf);
+            free(gcomp);
+            free(cwgt);
             return -1;
         }
         ops += L->f->stat_lane_ops;
@@ -1545,6 +1967,8 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     s->st.nsubj = s->nsubj;
     s->st.ms = b1u_now_ms() - t0;
     free(gf);
+    free(gcomp);
+    free(cwgt);
     const char *dbg = getenv("B1U_SYNTH_DEBUG");
     if (dbg && *dbg) debug_dump(s, dbg);
     return 0;
@@ -1553,6 +1977,8 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
 int b1u_synth_post(void *user, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err, size_t errn) {
     b1u_synth *s = user;
     int cont = s->have_field && frame == s->last_frame + 1;
+    s->t_now = t;
+    if (!cont) s->t_shot = t;
     int rc = b1u_synth_frame(s, rgb, subject, w, h, rgb, cont, err, errn);
     s->last_frame = frame;
     return rc;
@@ -1565,6 +1991,11 @@ b1u_synth *b1u_synth_share(const b1u_synth *proto) {
     *s = *proto;
     s->shared = 1;
     s->built = 0;
+    memset(s->al_img, 0, sizeof s->al_img);
+    memset(s->al_map, 0, sizeof s->al_map);
+    s->plate = NULL;
+    s->plate_subj = NULL;
+    s->prev_guide = NULL;
     s->have_field = 0;
     s->last_frame = -2;
     memset(s->lv, 0, sizeof s->lv);

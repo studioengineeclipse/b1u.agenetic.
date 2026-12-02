@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 483 unit/property checks + 58 end-to-end checks
+make test            # 491 unit/property checks + 58 end-to-end checks
 ```
 
 ## Use it

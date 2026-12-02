@@ -52,6 +52,11 @@ typedef struct {
                         scenery elsewhere (default 0.4) */
     float grade;     /* how far the output's colour moves toward the guide's light (default 0.5) */
     float energy;    /* weight of texture energy (busy vs flat) in the match (default 0: off) */
+    float anchor;    /* how rigidly an aligned corpus character stays in place on its figure (default 20) */
+    float cut;       /* mean guide change (0..1) that starts a new shot in video (default 0.06) */
+    float plate;     /* lay the cleanest world frame (minus its characters) under the guide, 0..1,
+                        panning with the camera (default -1: auto, 0.8 when the shot has
+                        characters, off for pure scenery) */
     int threads;
     uint64_t seed;
 } b1u_synth_opts;
