@@ -21,6 +21,10 @@ What is measured (and why):
   patch_error    the synthesiser's final mean patch distance -- fit of output to corpus
   coherence      share of atoms continuing their neighbour's copy -- intact drawn structure
   coherence_detail   the same among atoms with drawn detail (output gradient above median)
+  layout         correlation (x100) of the output's and the guide's luminance at 1/16 scale,
+                 frame 0 -- the prompt's composition kept. patch_error and coherence reward
+                 copying the corpus; this is what stops "copy a corpus frame whole" from
+                 scoring as an improvement
   detail         mean luminance gradient -- reported, not gated (sharper is not always better)
   wall_s, peak_rss_mb   cost; warnings unless --strict-perf
 A regression in a deterministic metric fails the check; an unchanged digest passes outright.
@@ -47,7 +51,7 @@ except ImportError as e:  # the gate needs both; say so plainly
 
 # tolerances for deterministic metrics (values may only get worse by this much)
 TOL = {"flicker_median": 0.05, "flicker_mean": 0.05, "flicker_max": 0.5, "jumps": 0,
-       "patch_error_rel": 0.02, "coherence_pts": 0.5}
+       "patch_error_rel": 0.02, "coherence_pts": 0.5, "layout_pts": 2.0}
 PERF = {"wall_s": 1.5, "peak_rss_mb": 1.25}
 
 
@@ -125,6 +129,19 @@ def measure_frames(frames):
     return m
 
 
+def layout_score(out_png, guide_png):
+    """how much of the guide's composition the output keeps: the correlation (x100) of their
+    luminance, box-averaged to 1/16 of the size (masses of light and dark, not texture)"""
+    def low(p):
+        im = Image.open(p).convert("L")
+        w, h = im.size
+        return np.asarray(im.resize((max(1, w // 16), max(1, h // 16)), Image.BOX), dtype=np.float64).ravel()
+    a, b = low(out_png), low(guide_png)
+    if a.std() < 1e-9 or b.std() < 1e-9:
+        return 0.0
+    return round(100.0 * float(np.corrcoef(a, b)[0, 1]), 2)
+
+
 SYNTH_RE = re.compile(r"synth: ([\d.]+) ms, ([\d.]+) G lane-ops, mean patch error ([\d.]+), coherence ([\d.]+)%(?: \(detail ([\d.]+)%\))?")
 
 
@@ -181,6 +198,8 @@ def run_case(case, b1u, work):
     os.makedirs(d, exist_ok=True)
     base = [b1u, case["kind"], case["prompt"], "-w", str(case["w"]), "-h", str(case["h"]), "--corpus", corpus]
     base += case.get("args", [])
+    guide = os.path.join(d, "guide.png")  # the first guide frame; does not change the output
+    base += ["--guide", guide]
     if case["kind"] == "render":
         out = os.path.join(d, "out.png")
         cmd = base + ["-t", str(case.get("t", 0)), "-o", out]
@@ -200,6 +219,8 @@ def run_case(case, b1u, work):
         with open(p, "rb") as f:
             h.update(f.read())
     m = measure_frames(load_frames(files))
+    if os.path.exists(guide):
+        m["layout"] = layout_score(files[0], guide)
     stats = SYNTH_RE.findall(open(log).read())
     if stats:
         last = stats[-1]
@@ -237,6 +258,9 @@ def compare(name, cur, ref, strict_perf):
     if "coherence_detail" in ref and "coherence_detail" in cur and cur["coherence_detail"] < ref["coherence_detail"] - TOL["coherence_pts"]:
         bad = True
         notes.append("detail coherence %.1f%% < baseline %.1f%%" % (cur["coherence_detail"], ref["coherence_detail"]))
+    if "layout" in ref and "layout" in cur and cur["layout"] < ref["layout"] - TOL["layout_pts"]:
+        bad = True
+        notes.append("layout %.2f < baseline %.2f (composition lost)" % (cur["layout"], ref["layout"]))
     for k, f in PERF.items():
         if k in ref and ref[k] > 0 and cur[k] > ref[k] * f:
             warn = True
@@ -274,7 +298,7 @@ def main():
         results[c["name"]] = r
         v, notes = compare(c["name"], r, base["cases"].get(c["name"]), a.strict_perf)
         verdicts[c["name"]] = v
-        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "coherence_detail", "detail", "wall_s", "peak_rss_mb") if k in r}
+        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "coherence_detail", "layout", "detail", "wall_s", "peak_rss_mb") if k in r}
         print("%-16s %-11s %s%s" % (c["name"], v, json.dumps(shown), ("  " + "; ".join(notes)) if notes else ""))
     if a.json:
         json.dump(results, open(a.json, "w"), indent=1, sort_keys=True)

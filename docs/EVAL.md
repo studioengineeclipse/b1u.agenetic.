@@ -41,8 +41,16 @@ A case whose corpus is missing or different is reported **SKIPPED**, never passe
 | patch_error | the synthesiser's final mean patch distance | may not grow by more than 2% |
 | coherence | share of atoms continuing their neighbour's copy | may not drop by more than 0.5 points |
 | coherence_detail | the same, among atoms where the output has drawn detail (gradient above median) | may not drop by more than 0.5 points |
+| layout | correlation ×100 of the output's and the guide's luminance, box-averaged to 1/16 scale, frame 0 | may not drop by more than 2 points |
 | detail | mean luminance gradient | reported only (sharper is not always better) |
 | wall_s, peak_rss_mb | time and peak memory of that render's process | warn beyond 1.5× / 1.25×; fail with `--strict-perf` |
+
+**Why `layout` exists.** `patch_error` and `coherence` reward closeness to the corpus. On
+their own they would score "copy one corpus frame whole and ignore the prompt" as the best
+possible output. `layout` measures what the prompt contributes: B1U's guide frame (written
+with `--guide`) sets where the masses of light and dark sit. A change that lets the corpus
+override that composition fails the gate even when its patch metrics improve. The guide is
+written alongside the output and does not change it, so digests are unaffected.
 
 ## Why it exists
 
