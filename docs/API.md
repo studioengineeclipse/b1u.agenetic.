@@ -53,6 +53,32 @@ and `mat`. Optional object features:
 - **Sparse presence:** `sparse` and `density`. Use `b1u_hash2f` with the same seed on the host to know which cells exist.
 - **Host-driven position:** `dyn` makes the object's offset come from `@p[dyn..dyn+2]`.
 
+## C++ (`include/b1u/b1u.hpp`, header-only)
+
+Every public C header carries `extern "C"` guards, so C++ hosts such as game engines link
+against `build/libb1u.a` directly. The SDK adds exclusive, movable ownership, and turns
+failures into `b1u::error` exceptions:
+
+```cpp
+b1u::engine e(1280, 720);
+e.prompt("a girl with a sword fights a robot in a city arena anime", 7);
+b1u::synth s(b1u::pack("anime.b1w"));
+s.prompt("a girl with a sword fights a robot in a city arena anime");
+e.attach(std::move(s));                      // the engine owns the synthesiser now
+std::vector<uint8_t> rgb = e.render(t, frame);
+std::string id = b1u::sha256(rgb);           // determinism check
+```
+
+The SDK adds no arithmetic, so its output is the C engine's, bit for bit. `make cpp-test`
+checks:
+
+- 1-thread and 4-thread renders are identical;
+- failures throw;
+- moved-from objects are empty;
+- a corpus can be learned, saved, reloaded and generated from.
+
+The tests are clean under ASan and UBSan.
+
 ## HTTP (`b1u serve --port 8080 [--host 127.0.0.1]`)
 
 | endpoint | returns |

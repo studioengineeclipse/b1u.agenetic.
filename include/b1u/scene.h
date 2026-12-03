@@ -7,6 +7,9 @@
 
 #include "b1u/core.h"
 #include "b1u/fabric.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum { B1U_MODE_3D = 0, B1U_MODE_MOTION = 1, B1U_MODE_PAINT = 2 };
 
@@ -260,5 +263,9 @@ int  b1u_paint_param_known(const b1u_scene *s, const char *name);
 /* append the finish passes (oil strokes / sketch) for s->finish to a compiled program */
 int  b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn);
 void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

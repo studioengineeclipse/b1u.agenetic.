@@ -14,6 +14,9 @@
 #define B1U_QUANTUM_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define B1U_Q_MAX_QUBITS 22
 
@@ -31,5 +34,9 @@ long b1u_qsim_gate_count(const b1u_qsim *q);
 
 /* run a .b1q circuit program; writes a human-readable + JSON report */
 int b1u_quantum_run(const char *src, uint64_t seed, int threads, b1u_buf *report, int json, char *err, size_t errn);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

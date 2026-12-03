@@ -28,6 +28,9 @@
 #define B1U_FABRIC_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define B1U_TILE_W 16
 #define B1U_TILE_H 16
@@ -296,5 +299,9 @@ void b1u_pb_loop(b1u_pb *b, int k, int label);
 int b1u_e1(b1u_pb *b, int op, int a);
 int b1u_e2(b1u_pb *b, int op, int a, int c2);
 int b1u_e3(b1u_pb *b, int op, int a, int c2, int c3);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

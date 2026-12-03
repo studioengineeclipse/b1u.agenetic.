@@ -16,6 +16,9 @@
 #define B1U_TENSOR_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum { B1U_DT_F32 = 0, B1U_DT_F16 = 1, B1U_DT_U8 = 2, B1U_DT_I32 = 3, B1U_DT_COUNT };
 #define B1U_TENSOR_MAXRANK 4
@@ -89,5 +92,9 @@ int         b1u_tpack_write(const b1u_tpack *p, b1u_buf *o);
 int         b1u_tpack_read(b1u_tpack *p, const uint8_t *data, size_t n, char *err, size_t errn);
 int         b1u_tpack_save(const b1u_tpack *p, const char *path);
 int         b1u_tpack_load(b1u_tpack *p, const char *path, char *err, size_t errn);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -8,6 +8,9 @@
 #define B1U_GAME_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum { B1U_KEY_LEFT = 1, B1U_KEY_RIGHT = 2, B1U_KEY_JUMP = 3, B1U_KEY_RESTART = 4 };
 
@@ -27,5 +30,9 @@ int  b1u_game_render(b1u_game *g, uint8_t *rgb, char *err, size_t errn);
 void b1u_game_status_get(const b1u_game *g, b1u_game_status *st);
 int  b1u_game_width(const b1u_game *g);
 int  b1u_game_height(const b1u_game *g);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

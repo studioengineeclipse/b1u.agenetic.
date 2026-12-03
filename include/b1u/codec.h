@@ -5,6 +5,9 @@
 #define B1U_CODEC_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* DEFLATE / zlib (RFC 1951 / 1950). level 0 = stored, 1..9 = LZ77 effort. */
 int b1u_deflate(const uint8_t *in, size_t n, b1u_buf *out, int level);
@@ -43,5 +46,9 @@ b1u_y4m *b1u_y4m_open(const char *path, int w, int h, int fps);
 int b1u_y4m_frame(b1u_y4m *y, const uint8_t *rgb);
 int b1u_y4m_close(b1u_y4m *y);
 int b1u_ppm_encode(const uint8_t *rgb, int w, int h, b1u_buf *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <math.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define B1U_VERSION_MAJOR 1
 #define B1U_VERSION_MINOR 0
@@ -94,5 +97,9 @@ static inline float b1u_smoothstep(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 static inline float b1u_fract(float x) { return x - floorf(x); }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

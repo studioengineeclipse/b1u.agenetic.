@@ -12,6 +12,9 @@
 #define B1U_MOTION_H
 
 #include "b1u/scene.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define B1U_MOTION_SLOTS 40
 #define B1U_MOTION_STRIDE 16
@@ -30,5 +33,9 @@ enum {
 
 int  b1u_compile_motion(const b1u_scene *s, b1u_program *out, char *err, size_t errn);
 void b1u_animate_motion(const b1u_scene *s, b1u_fabric *f, float t, int frame);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

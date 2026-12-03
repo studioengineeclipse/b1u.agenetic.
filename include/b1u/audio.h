@@ -9,6 +9,9 @@
 #define B1U_AUDIO_H
 
 #include "b1u/scene.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct {
     int16_t *pcm;   /* interleaved */
@@ -27,5 +30,9 @@ void b1u_music_state_at(const b1u_scene *s, float t, b1u_music_state *ms);
 
 /* mono float voice, appended to *out (caller frees). Returns sample count. */
 size_t b1u_voice_render(const char *romaji, float base_hz, int rate, uint64_t seed, float **out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

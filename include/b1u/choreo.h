@@ -10,6 +10,9 @@
 #define B1U_CHOREO_H
 
 #include "b1u/core.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum {
     B1U_ACT_JAB = 0, B1U_ACT_CROSS, B1U_ACT_HOOK, B1U_ACT_UPPER, B1U_ACT_FRONTKICK, B1U_ACT_ROUNDKICK,
@@ -63,5 +66,9 @@ enum { B1U_SOLO_IDLE = 1, B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE };
 void b1u_pose_at(int mode, float t, float bpm, uint64_t seed, const float root[3], float heading, float joints[16][3]);
 void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root[3],
                    float *heading);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -20,6 +20,9 @@
 #include "b1u/quantum.h"
 #include "b1u/tensor.h"
 #include "b1u/synth.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct b1u_engine b1u_engine;
 
@@ -73,5 +76,9 @@ int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err,
 void b1u_resize_rgb(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh);
 
 const char *b1u_version(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -21,6 +21,9 @@
 #define B1U_SYNTH_H
 
 #include "b1u/tensor.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* Decode videos and images into a corpus pack. PNG is decoded natively; video containers
  * and JPEG go through ffmpeg (decode only). Frames are scaled to cover w x h, centre-cropped,
@@ -101,5 +104,9 @@ void b1u_synth_free_void(void *s); /* for b1u_engine_set_post_owned */
 /* a synthesiser of its own (field, fabrics, prompt ranking) over proto's corpus, which is
  * shared read-only: proto must outlive it. For many concurrent sessions over one corpus. */
 b1u_synth *b1u_synth_share(const b1u_synth *proto);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

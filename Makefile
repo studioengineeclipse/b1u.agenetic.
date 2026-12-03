@@ -40,9 +40,19 @@ bin/b1u-game-demo: build/examples/game/game_demo.o build/libb1u.a
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
+# C++ SDK (include/b1u/b1u.hpp) and its tests; `make test` runs them when a C++ compiler exists
+CXXFLAGS ?= $(OPT) $(ARCH) -std=c++17 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter
+bin/b1u-cpp-test: tests/cpp/test_sdk.cpp include/b1u/b1u.hpp build/libb1u.a
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) -Iinclude $< build/libb1u.a -o $@ $(LDLIBS)
+
+cpp-test: bin/b1u-cpp-test
+	./bin/b1u-cpp-test
+
 test: bin/b1u-test bin/b1u
 	./bin/b1u-test
 	./tests/integration.sh
+	@if command -v $(CXX) >/dev/null 2>&1; then $(MAKE) --no-print-directory cpp-test; else echo "(no C++ compiler: C++ SDK test skipped)"; fi
 
 # evaluation gate: renders measured against tools/eval/baseline.json (needs python3, numpy,
 # Pillow). Cases on private corpora run when B1U_EVAL_CORPORA points at them, else SKIPPED.
@@ -52,5 +62,5 @@ eval: bin/b1u
 clean:
 	rm -rf build bin
 
-.PHONY: all test clean eval
+.PHONY: all test clean eval cpp-test
 -include $(DEPS) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d
