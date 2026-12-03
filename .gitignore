@@ -11,3 +11,4 @@ bin/
 /showcase/
 tools/b1w-rs/target/
 tools/farm/b1u-farm
+tools/api/dist/

@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "commonjs",
+    "lib": ["es2022", "dom"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "outDir": "dist",
+    "rootDir": "."
+  },
+  "files": ["b1u-api.ts", "contract.test.ts"]
+}

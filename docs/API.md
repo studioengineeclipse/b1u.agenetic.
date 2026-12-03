@@ -82,6 +82,13 @@ The tests are clean under ASan and UBSan.
 
 ## HTTP (`b1u serve --port 8080 [--host 127.0.0.1]`)
 
+The typed contract is `tools/api/b1u-api.ts` (TypeScript). It describes every endpoint's
+parameters and response, and its `B1UClient` checks each response against that description:
+status, content type, PNG and JPEG markers, the multipart MJPEG framing, and the JSON shape.
+A client built on it fails loudly on drift instead of misreading a response. The integration
+suite runs `tools/api/contract.test.ts` against a live server; the checks include
+byte-identical PNGs for identical requests.
+
 | endpoint | returns |
 |---|---|
 | `GET /` | web studio |
