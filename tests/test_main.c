@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "b1u/b1u.h"
+#include "b1u/ffi.h"
 #include "b1u/game.h"
 
 static int g_fail = 0, g_pass = 0;
@@ -1490,6 +1491,156 @@ static void *conc_worker(void *u) {
     return NULL;
 }
 
+/* the flat ABI (b1u/ffi.h) every foreign binding uses: it must give the pixels of the C
+ * pipeline the CLI runs, and keep its corpus alive for as long as any engine uses it */
+static void test_ffi(void) {
+    section("ffi: the flat C ABI of the C#, Dart and Swift bindings");
+    char err[256] = "";
+    const int W = 160, H = 90;
+    const size_t N = (size_t)W * H * 3;
+
+    /* options as the CLI spells them, parsed by the library for the CLI and the bindings alike */
+    b1u_synth_opts d, o;
+    b1u_synth_defaults(&d);
+    o = d;
+    CHECK(b1u_synth_opts_parse(&o, NULL, err, sizeof err) == 0 && b1u_synth_opts_parse(&o, " \n", err, sizeof err) == 0 &&
+              !memcmp(&o, &d, sizeof o), "no options leave the defaults");
+    CHECK(b1u_synth_opts_parse(&o, "--k 2 --grade 0 --coherence 0.45\t--fill-holes --plate 0.6 --iters 2.9", err, sizeof err) == 0 &&
+              o.k == 2 && o.grade == 0 && o.coherence == 0.45f && o.fill_holes == 1 && o.plate == 0.6f && o.rounds == 2,
+          "options parse as the CLI reads them (integers truncate): %s", err);
+    CHECK(b1u_synth_opts_parse(&o, "--plate auto", err, sizeof err) == 0 && o.plate == -1.0f, "--plate auto");
+    CHECK(b1u_synth_opts_parse(&o, "--k 0", err, sizeof err) && !strcmp(err, "--k expects a number in [1, 16], got '0'"),
+          "out-of-range message: %s", err);
+    CHECK(b1u_synth_opts_parse(&o, "--coherence", err, sizeof err) && strstr(err, "missing value"), "missing value: %s", err);
+    CHECK(b1u_synth_opts_parse(&o, "--k 2 -w 3", err, sizeof err) && strstr(err, "-w"), "unknown option: %s", err);
+    CHECK(b1u_synth_opt_arity("--k") == 1 && b1u_synth_opt_arity("--fill-holes") == 0 && b1u_synth_opt_arity("--seed") == -1,
+          "option arity");
+
+    CHECK(b1u_ffi_abi() == B1U_FFI_ABI && !strcmp(b1u_ffi_version(), B1U_VERSION_STRING), "abi and version");
+    CHECK(b1u_ffi_engine_new(0, 90, 1, err, sizeof err) == NULL && strstr(err, "0x90"), "invalid size refused: %s", err);
+    CHECK(b1u_ffi_engine_new(-1, 90, 1, NULL, 0) == NULL, "a NULL error buffer is allowed");
+
+    /* a prompt renders what b1u_engine renders, and a scene what its prompt renders */
+    const char *pr = "a forest glade with old ruins in autumn";
+    uint8_t *a = malloc(N), *b = malloc(N), *c = malloc(N);
+    b1u_engine *ref = b1u_engine_new(W, H, 2);
+    b1u_engine_set_prompt(ref, pr, 5, err, sizeof err);
+    b1u_engine_render(ref, 1.0f, b1u_engine_frame_at(ref, 1.0f), a, err, sizeof err);
+    b1u_ffi_engine *fe = b1u_ffi_engine_new(W, H, 3, err, sizeof err);
+    CHECK(fe && b1u_ffi_engine_width(fe) == W && b1u_ffi_engine_height(fe) == H, "engine: %s", err);
+    CHECK(b1u_ffi_engine_prompt(fe, pr, 5, err, sizeof err) == 0, "prompt: %s", err);
+    CHECK(b1u_ffi_engine_frame_at(fe, 1.0f) == b1u_engine_frame_at(ref, 1.0f), "frame_at");
+    CHECK(b1u_ffi_engine_render(fe, 1.0f, b1u_ffi_engine_frame_at(fe, 1.0f), b, N, err, sizeof err) == 0 && !memcmp(a, b, N),
+          "ffi render = engine render");
+    CHECK(b1u_ffi_engine_render(fe, 1.0f, 0, b, N - 1, err, sizeof err) && strstr(err, "buffer"), "short buffer refused: %s", err);
+    char *b1s = b1u_ffi_engine_scene_text(fe);
+    b1u_ffi_engine *fs = b1u_ffi_engine_new(W, H, 1, err, sizeof err);
+    CHECK(b1s && b1u_ffi_engine_scene(fs, b1s, err, sizeof err) == 0, "scene: %s", err);
+    char *b1s2 = b1u_ffi_engine_scene_text(fs);
+    CHECK(b1s2 && !strcmp(b1s, b1s2), "scene text round-trips");
+    b1u_ffi_engine_render(fs, 1.0f, b1u_ffi_engine_frame_at(fs, 1.0f), c, N, err, sizeof err);
+    CHECK(!memcmp(a, c, N), "a scene renders as the prompt it came from");
+    CHECK(b1u_ffi_engine_scene(fs, "b1u-scene 1\nno_such_field 3\n", err, sizeof err) && err[0], "a bad scene is an error");
+    b1u_ffi_free(b1s);
+    b1u_ffi_free(b1s2);
+
+    /* a corpus file, learned from two renders */
+    char dir[200], paths[2][256], cpath[256];
+    snprintf(dir, sizeof dir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    const char *srcp[2] = {"a forest path with stone ruins", "snowy mountains over a lake"};
+    for (int i = 0; i < 2; i++) {
+        b1u_engine *e = b1u_engine_new(W, H, 0);
+        b1u_engine_set_prompt(e, srcp[i], 11 + i, err, sizeof err);
+        b1u_engine_render(e, 0.5f, 0, c, err, sizeof err);
+        snprintf(paths[i], sizeof paths[i], "%s/b1u-ffi-%d-%d.png", dir, (int)getpid(), i);
+        write_png(paths[i], c, W, H);
+        b1u_engine_free(e);
+    }
+    const char *pp[2] = {paths[0], paths[1]}, *tags[2] = {"forest ruins path stone", "mountains lake snow"};
+    b1u_tpack pk;
+    b1u_tpack_init(&pk);
+    CHECK(b1u_corpus_learn(pp, tags, 2, W, H, 0.5f, 0, &pk, err, sizeof err) == 0, "learn: %s", err);
+    b1u_buf wb;
+    b1u_buf_init(&wb);
+    b1u_tpack_write(&pk, &wb);
+    snprintf(cpath, sizeof cpath, "%s/b1u-ffi-%d.b1w", dir, (int)getpid());
+    b1u_write_file(cpath, wb.data, wb.len);
+    b1u_buf_free(&wb);
+
+    /* the CLI's pipeline for `render pr --seed 5 --corpus c --k 2 --grade 0`: a synthesiser
+     * built with the request's seed, ranked by the prompt, as the engine's post stage */
+    b1u_synth_defaults(&o);
+    o.k = 2;
+    o.grade = 0;
+    o.seed = b1u_synth_seed_for(5);
+    b1u_synth *cs = b1u_synth_new(&pk, &o, err, sizeof err);
+    b1u_synth_set_prompt(cs, pr);
+    b1u_engine_set_post_owned(ref, b1u_synth_post, cs, b1u_synth_free_void);
+    b1u_engine_render(ref, 1.0f, b1u_engine_frame_at(ref, 1.0f), a, err, sizeof err);
+    b1u_tpack_free(&pk);
+
+    CHECK(b1u_ffi_corpus_load(cpath, "--k 2 --bogus", err, sizeof err) == NULL && strstr(err, "--bogus"), "bad options: %s", err);
+    char missing[300];
+    snprintf(missing, sizeof missing, "%s/b1u-ffi-missing.b1w", dir);
+    CHECK(b1u_ffi_corpus_load(missing, NULL, err, sizeof err) == NULL && strstr(err, "b1u-ffi-missing"), "missing corpus: %s", err);
+    b1u_ffi_corpus *corp = b1u_ffi_corpus_load(cpath, "--k 2 --grade 0 --threads 2", err, sizeof err);
+    CHECK(corp != NULL, "corpus: %s", err);
+    double st[4];
+    CHECK(b1u_ffi_engine_synth_stats(fe, st) == -1, "no statistics without a corpus");
+    CHECK(b1u_ffi_engine_attach(fe, corp, err, sizeof err) == 0, "attach: %s", err);
+    b1u_ffi_engine_render(fe, 1.0f, b1u_ffi_engine_frame_at(fe, 1.0f), b, N, err, sizeof err);
+    CHECK(!memcmp(a, b, N), "ffi synth render = the CLI's synth pipeline");
+    CHECK(b1u_ffi_engine_synth_stats(fe, st) == 0 && st[0] >= 0 && st[1] > 0 && st[3] > 0, "statistics");
+
+    /* re-targeting: a new prompt and seed on an attached engine = a fresh engine */
+    b1u_ffi_engine *f2 = b1u_ffi_engine_new(W, H, 2, err, sizeof err);
+    b1u_ffi_engine_prompt(f2, "neon city at night", 2, err, sizeof err);
+    b1u_ffi_engine_attach(f2, corp, err, sizeof err);
+    b1u_ffi_engine_render(f2, 0.5f, b1u_ffi_engine_frame_at(f2, 0.5f), c, N, err, sizeof err);
+    b1u_ffi_engine_prompt(f2, pr, 5, err, sizeof err);
+    b1u_ffi_engine_render(f2, 1.0f, b1u_ffi_engine_frame_at(f2, 1.0f), c, N, err, sizeof err);
+    CHECK(!memcmp(a, c, N), "re-targeted engine = fresh engine");
+
+    /* lifetimes: re-attaching the same corpus keeps it; released, it lives while engines use it */
+    CHECK(b1u_ffi_engine_attach(f2, corp, err, sizeof err) == 0, "re-attach the same corpus");
+    b1u_ffi_corpus_release(corp);
+    b1u_ffi_engine_render(f2, 1.0f, b1u_ffi_engine_frame_at(f2, 1.0f), c, N, err, sizeof err);
+    CHECK(!memcmp(a, c, N), "a released corpus still serves its engines");
+    b1u_ffi_engine_free(f2);
+    b1u_ffi_engine_render(fe, 1.0f, b1u_ffi_engine_frame_at(fe, 1.0f), b, N, err, sizeof err);
+    CHECK(!memcmp(a, b, N), "the corpus outlives one of its engines");
+    b1u_ffi_engine_detach(fe);
+    CHECK(b1u_ffi_engine_synth_stats(fe, st) == -1, "detached");
+    b1u_engine_set_post_owned(ref, NULL, NULL, NULL);
+    b1u_engine_render(ref, 1.0f, b1u_engine_frame_at(ref, 1.0f), a, err, sizeof err);
+    b1u_ffi_engine_render(fe, 1.0f, b1u_ffi_engine_frame_at(fe, 1.0f), b, N, err, sizeof err);
+    CHECK(!memcmp(a, b, N), "a detached engine renders without the corpus");
+
+    /* PNG in memory decodes back to the same pixels */
+    uint8_t *png = NULL, *rgba = NULL;
+    size_t plen = 0;
+    int pw = 0, ph = 0;
+    CHECK(b1u_ffi_png(b, W, H, &png, &plen, err, sizeof err) == 0 && b1u_png_decode(png, plen, &rgba, &pw, &ph) == 0 && pw == W && ph == H,
+          "png: %s", err);
+    int same = rgba != NULL;
+    for (size_t i = 0; same && i < (size_t)W * H; i++) same = !memcmp(b + i * 3, rgba + i * 4, 3);
+    CHECK(same, "png round trip");
+    b1u_ffi_free(png);
+    free(rgba);
+
+    b1u_ffi_engine_free(fe);
+    b1u_ffi_engine_free(fs);
+    b1u_ffi_engine_free(NULL);
+    b1u_ffi_corpus_release(NULL);
+    b1u_engine_free(ref);
+    unlink(paths[0]);
+    unlink(paths[1]);
+    unlink(cpath);
+    free(a);
+    free(b);
+    free(c);
+}
+
 static void test_concurrency(void) {
     fprintf(stderr, "[concurrency: %d threads compiling prompts and encoding GIFs = the serial results]\n", CONC_THREADS);
     char err[256];
@@ -1545,6 +1696,7 @@ int main(void) {
     test_characters();
     test_game();
     test_synth();
+    test_ffi();
     test_concurrency();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

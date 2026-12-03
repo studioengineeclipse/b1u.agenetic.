@@ -114,26 +114,13 @@ static int parse(int argc, char **argv, int start, opts *o) {
         } else if (!strcmp(a, "--limit")) o->limit = atoi(NEXT());
         else if (!strcmp(a, "--corpus")) o->corpus = NEXT();
         else if (!strcmp(a, "--guide")) o->guide_out = NEXT();
-        else if (!strcmp(a, "--k")) o->so.k = (int)num(a, NEXT(), 1, 16);
-        else if (!strcmp(a, "--iters")) o->so.rounds = (int)num(a, NEXT(), 1, 64);
-        else if (!strcmp(a, "--synth-mix")) o->so.guide_mix = num(a, NEXT(), 0, 1);
-        else if (!strcmp(a, "--coherence")) o->so.coherence = num(a, NEXT(), 0, 0.9f);
-        else if (!strcmp(a, "--structure")) o->so.structure = num(a, NEXT(), 0.001f, 100);
-        else if (!strcmp(a, "--blur")) o->so.blur = (int)num(a, NEXT(), 0, 256);
-        else if (!strcmp(a, "--place")) o->so.place = num(a, NEXT(), 0, 100);
-        else if (!strcmp(a, "--sharp")) o->so.sharp = num(a, NEXT(), 0.001f, 1e9f);
-        else if (!strcmp(a, "--subject")) o->so.subject = num(a, NEXT(), 0, 100);
-        else if (!strcmp(a, "--chroma")) o->so.chroma = num(a, NEXT(), 0.001f, 10);
-        else if (!strcmp(a, "--grade")) o->so.grade = num(a, NEXT(), 0, 1);
-        else if (!strcmp(a, "--energy")) o->so.energy = num(a, NEXT(), 0, 100);
-        else if (!strcmp(a, "--anchor")) o->so.anchor = num(a, NEXT(), 0, 1e6f);
-        else if (!strcmp(a, "--fill-holes")) o->so.fill_holes = 1;
+        else if (b1u_synth_opt_arity(a) >= 0) { /* synth options: the library's parser, as every binding's */
+            const char *v = b1u_synth_opt_arity(a) ? NEXT() : NULL;
+            char e[192];
+            if (b1u_synth_opt_set(&o->so, a, v, e, sizeof e)) { fprintf(stderr, "b1u: %s\n", e); exit(2); }
+        }
         else if (!strcmp(a, "--from")) o->from = (int)num(a, NEXT(), 0, 1e7f);
         else if (!strcmp(a, "--to")) o->to = (int)num(a, NEXT(), 1, 1e7f);
-        else if (!strcmp(a, "--plate")) {
-            const char *v = NEXT();
-            o->so.plate = !strcmp(v, "auto") ? -1.0f : num(a, v, 0, 1);
-        }
         else if (!strcmp(a, "--param")) {
             const char *kv = NEXT();
             if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;

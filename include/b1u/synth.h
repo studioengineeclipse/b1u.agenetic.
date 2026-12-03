@@ -67,6 +67,14 @@ typedef struct {
 } b1u_synth_opts;
 
 void b1u_synth_defaults(b1u_synth_opts *o);
+/* options as the CLI spells them, shared by the CLI and every binding so that one option
+ * string means one synthesiser everywhere: "--k 2 --grade 0 --plate auto --fill-holes".
+ * Values are read as floats (integer options truncate) and checked against the CLI's ranges.
+ * opt_arity: 1 if the flag takes a value, 0 for a switch, -1 if it is not a synth option.
+ * opt_set: value is NULL for a switch. Both setters return 0, or -1 with the reason in err. */
+int b1u_synth_opt_arity(const char *flag);
+int b1u_synth_opt_set(b1u_synth_opts *o, const char *flag, const char *value, char *err, size_t errn);
+int b1u_synth_opts_parse(b1u_synth_opts *o, const char *text, char *err, size_t errn);
 /* corpus must hold "frames"; it is copied, so the pack may be freed afterwards */
 b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *o, char *err, size_t errn);
 /* generate one w x h frame guided by guide_rgb into out_rgb (may alias guide_rgb).
