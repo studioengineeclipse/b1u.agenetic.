@@ -3,17 +3,17 @@
   "fight-360": {
    "coherence": 43.3,
    "corpus_seal": "247ba170d1096448f97ee2f42cf1abb87017ce9b06fd24fef0826878c92ab476",
-   "detail": 3.3834,
-   "digest": "9f4cb3e9475fae58dc697e81e39f3ba98fc72bf1bfd9021437137986fb68c548",
+   "detail": 3.3842,
+   "digest": "991c4a3327f029775679db33e10b9c150f045a61d39c736e50568999ddcb84c6",
    "flicker_max": 25.0559,
-   "flicker_mean": 13.3281,
+   "flicker_mean": 13.2813,
    "flicker_median": 12.3901,
    "frames": 96,
    "jumps": 10,
    "patch_error": 0.02504,
    "peak_rss_mb": 363.2,
    "status": "MEASURED",
-   "wall_s": 159.39
+   "wall_s": 152.36
   },
   "forest-540": {
    "coherence": 52.5,

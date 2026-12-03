@@ -504,6 +504,7 @@ typedef struct {
     float cover;          /* fraction of the image */
     float f[3];           /* mean features over the component */
     float border;         /* how much of the box touches the image edge (0..1): cut-off subjects */
+    int lost;             /* guide figures only: not found in the current frame */
     uint8_t m[CM * CM];   /* silhouette inside its box */
 } scomp;
 
@@ -1499,7 +1500,7 @@ static void composite_guide(const b1u_synth *s, const uint8_t *guide, const floa
         int k = -1;
         for (int q = s->o.k - s->nsubj; q < s->o.k; q++)
             if (s->slot_gc[q] == gi) { k = q; break; }
-        if (k < 0) continue;
+        if (k < 0 || s->gc[gi].lost) continue;
         const scomp *g = &s->gc[gi];
         float bw = g->x1 - g->x0, bh = g->y1 - g->y0;
         float ex = 0.35f * fmaxf(bw, 0.5f * bh), ey = 0.2f * bh;
@@ -1541,9 +1542,17 @@ static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsub
             float dx = 0.5f * (gc4[j].x0 + gc4[j].x1) - cx, dy = 0.5f * (gc4[j].y0 + gc4[j].y1) - cy;
             if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; bj = j; }
         }
-        if (bj < 0) continue;
-        /* move and rescale the box smoothly; keep the silhouette and colour of the shot */
-        float a = 0.6f;
+        /* a figure that is gone, or only "found" implausibly far away, is lost: its corpus
+         * character is not composited (no ghost) until the figure is found again */
+        float reach = 1.5f * fmaxf(s->gc[i].y1 - s->gc[i].y0, s->gc[i].x1 - s->gc[i].x0);
+        if (bj < 0 || best > reach * reach) {
+            s->gc[i].lost = 1;
+            continue;
+        }
+        /* move and rescale the box smoothly (snap when the figure is found again); keep the
+         * silhouette and colour of the shot */
+        float a = s->gc[i].lost ? 1.0f : 0.6f;
+        s->gc[i].lost = 0;
         s->gc[i].x0 += (gc4[bj].x0 - s->gc[i].x0) * a;
         s->gc[i].x1 += (gc4[bj].x1 - s->gc[i].x1) * a;
         s->gc[i].y0 += (gc4[bj].y0 - s->gc[i].y0) * a;
@@ -1669,6 +1678,7 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
             float pref = -1.0f, bestd = 1e30f;
             for (int k = s->o.k - s->nsubj; k < s->o.k; k++) {
                 const scomp *gc = &s->gc[s->slot_gc[k]];
+                if (gc->lost) continue;
                 float cx = 0.5f * (gc->x0 + gc->x1) * scl, cy = 0.5f * (gc->y0 + gc->y1) * scl;
                 float hw = 0.5f * (gc->x1 - gc->x0) * scl + 2, hh = 0.5f * (gc->y1 - gc->y0) * scl + 2;
                 float dx = fabsf(x + 0.5f - cx) / hw, dy = fabsf(y + 0.5f - cy) / hh;

@@ -1346,6 +1346,29 @@ static void test_synth(void) {
                 moved |= st3.chosen[st3.k - 1] != first;
             }
             CHECK(moved, "the character steps through its clip as time advances (stayed on frame %d)", first);
+            /* when B1U's figure leaves the frame, its corpus character leaves too (no ghost) */
+            {
+                float *none = calloc((size_t)w * h, sizeof(float));
+                int fx0 = w, fy0 = h, fx1 = 0, fy1 = 0;
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                        if (sub[y * w + x] > 0.5f) {
+                            if (x < fx0) fx0 = x;
+                            if (x > fx1) fx1 = x;
+                            if (y < fy0) fy0 = y;
+                            if (y > fy1) fy1 = y;
+                        }
+                b1u_synth_set_time(sy, 1.2f);
+                CHECK(b1u_synth_frame(sy, g, none, w, h, o, 1, err, sizeof err) == 0, "figure gone: %s", err);
+                int nb = 0, rb = 0;
+                for (int y = fy0; y <= fy1; y++)
+                    for (int x = fx0; x <= fx1; x++) {
+                        nb++;
+                        rb += o[(y * w + x) * 3] > 150 && o[(y * w + x) * 3 + 1] < 110 && o[(y * w + x) * 3 + 2] < 120;
+                    }
+                CHECK(nb > 0 && rb * 5 < nb, "a figure that left the frame leaves no ghost (%d of %d red)", rb, nb);
+                free(none);
+            }
             b1u_synth_free(sy);
         }
         free(g);

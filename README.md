@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 492 unit/property checks + 60 end-to-end checks
+make test            # 494 unit/property checks + 60 end-to-end checks
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
