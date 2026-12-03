@@ -85,6 +85,16 @@ if "$B" tensor info "$OUT/trace.b1w" | grep -q "trace.result"; then ok "trace ex
 printf 'x' | dd of="$OUT/s1.b1w" bs=1 seek=4000 conv=notrunc 2>/dev/null
 if ! "$B" tensor info "$OUT/s1.b1w" >/dev/null 2>&1; then ok "tampered pack rejected"; else bad "tampered pack accepted"; fi
 
+echo "[evaluation gate: synthetic cases against the blessed baseline]"
+if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy, PIL" >/dev/null 2>&1; then
+    if python3 tools/eval/b1u_eval.py check --bin "$B" --cases syn-still,syn-video --keep "$OUT/eval" >"$OUT/eval.log" 2>&1; then
+        ok "eval gate: synthetic cases match the baseline"
+    else
+        bad "eval gate"; sed 's/^/       /' "$OUT/eval.log" | tail -4
+    fi
+else
+    echo "  (python3+numpy+PIL not found: gate skipped)"
+fi
 echo "[independent validation of B1U-written files]"
 if command -v ffprobe >/dev/null 2>&1; then
     if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/city.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: AVI = MJPEG + PCM"; else bad "ffprobe AVI"; fi

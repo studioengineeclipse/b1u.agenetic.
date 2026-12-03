@@ -44,8 +44,13 @@ test: bin/b1u-test bin/b1u
 	./bin/b1u-test
 	./tests/integration.sh
 
+# evaluation gate: renders measured against tools/eval/baseline.json (needs python3, numpy,
+# Pillow). Cases on private corpora run when B1U_EVAL_CORPORA points at them, else SKIPPED.
+eval: bin/b1u
+	python3 tools/eval/b1u_eval.py check
+
 clean:
 	rm -rf build bin
 
-.PHONY: all test clean
+.PHONY: all test clean eval
 -include $(DEPS) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d

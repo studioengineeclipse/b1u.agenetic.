@@ -23,7 +23,8 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 491 unit/property checks + 58 end-to-end checks
+make test            # 491 unit/property checks + 59 end-to-end checks
+make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
 ## Use it
@@ -310,5 +311,6 @@ src/serve/       HTTP live studio
 src/game/        ORB DRIFT
 tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
-docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, API
+tools/eval/      evaluation gate (Python): metrics, baseline, regression check
+docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, eval, API
 ```

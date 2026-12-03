@@ -508,7 +508,7 @@ typedef struct {
 /* connected components of a subject map (> 0.5), at quarter resolution; components covering
  * at least min_cover of the image, largest first */
 static int components(const float *sm, const uint8_t *rgb, int w, int h, float chroma, float min_cover, int frame,
-                      scomp *out, int maxn, int open) {
+                      scomp *out, int maxn) {
     const int q = 4, qw = w / q, qh = h / q;
     if (qw < 4 || qh < 4) return 0;
     uint8_t *on = b1u_xcalloc((size_t)qw * qh, 1);
@@ -520,9 +520,11 @@ static int components(const float *sm, const uint8_t *rgb, int w, int h, float c
                 for (int i = 0; i < q; i++) a += sm[(size_t)(y * q + j) * w + x * q + i];
             on[(size_t)y * qw + x] = a > 0.5f * q * q;
         }
-    /* opening (erode, then dilate, 3x3), for estimated corpus maps: thin bridges such as a
-     * floor line or a blade no longer weld separate subjects into one */
-    if (open) {
+    /* opening (erode, then dilate, 3x3): thin bridges such as a floor line or a blade no longer
+     * weld separate subjects into one, and thin limbs do not reshape a figure's box. Guide masks
+     * need it as much as corpus maps: without it B1U's fighters regroup from frame to frame and
+     * the clip flickers (median |dF| 12.45 -> 14.13 on the fight benchmark). */
+    {
         uint8_t *t = b1u_xmalloc((size_t)qw * qh);
         for (int pass = 0; pass < 2; pass++) {
             for (int y = 0; y < qh; y++)
@@ -798,7 +800,7 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *opt, cha
         } else
             for (size_t j = 0; j < per; j++) sm[j] = s->subj[(size_t)i * per + j] * (1.0f / 255.0f);
         scomp cs[4];
-        int nc = components(sm, fr, s->cw, s->ch, s->o.chroma, 0.02f, i, cs, 4, 1);
+        int nc = components(sm, fr, s->cw, s->ch, s->o.chroma, 0.02f, i, cs, 4);
         for (int c = 0; c < nc; c++) {
             if (s->ncand == capc) {
                 capc *= 2;
@@ -1555,7 +1557,7 @@ static void composite_guide(const b1u_synth *s, const uint8_t *guide, const floa
 static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsubj) {
     if (!s->nsubj) return;
     scomp gc4[4];
-    int ng = components(gsubj, guide, s->W, s->H, s->o.chroma, 0.003f, -1, gc4, 4, 0);
+    int ng = components(gsubj, guide, s->W, s->H, s->o.chroma, 0.003f, -1, gc4, 4);
     ng = group_figures(gc4, ng, gsubj, s->W, s->H);
     if (ng > MAXGC) ng = MAXGC;
     /* match each known figure to the nearest found one */
@@ -1832,7 +1834,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
         float gd[DESC_N];
         descriptor(gf, w, h, gd);
         scomp gc4[4];
-        int ng = components(gsubj, guide, w, h, s->o.chroma, 0.003f, -1, gc4, 4, 0);
+        int ng = components(gsubj, guide, w, h, s->o.chroma, 0.003f, -1, gc4, 4);
         ng = group_figures(gc4, ng, gsubj, w, h);
         if (ng > MAXGC) ng = MAXGC;
         if (recut) {

@@ -1,0 +1,57 @@
+{
+ "cases": {
+  "fight-360": {
+   "coherence": 43.3,
+   "corpus_seal": "247ba170d1096448f97ee2f42cf1abb87017ce9b06fd24fef0826878c92ab476",
+   "detail": 3.3834,
+   "digest": "9f4cb3e9475fae58dc697e81e39f3ba98fc72bf1bfd9021437137986fb68c548",
+   "flicker_max": 25.0559,
+   "flicker_mean": 13.3281,
+   "flicker_median": 12.3901,
+   "frames": 96,
+   "jumps": 10,
+   "patch_error": 0.02504,
+   "peak_rss_mb": 363.2,
+   "status": "MEASURED",
+   "wall_s": 159.39
+  },
+  "forest-540": {
+   "coherence": 52.5,
+   "corpus_seal": "353aa5ac2f5b15da8071a98db5a4d10bbd54974d3515d0d59c657805bc96236b",
+   "detail": 4.082,
+   "digest": "e8cbfffcdc4de5e672d0cf47ee71d3e9c8b6585eb2ea5bd52dcff156bb3c06a0",
+   "frames": 1,
+   "patch_error": 0.02103,
+   "peak_rss_mb": 350.3,
+   "status": "MEASURED",
+   "wall_s": 5.08
+  },
+  "syn-still": {
+   "coherence": 33.6,
+   "corpus_seal": "f518bff3e9fc0f79a16efebb5906ca27213b4c261ecd68b4bba96278c61e7313",
+   "detail": 17.5264,
+   "digest": "57b0b5300e4c29787f3746ac930dfa53b96ea48be6ec704d4425bc3ff77dc8a0",
+   "frames": 1,
+   "patch_error": 0.0959,
+   "peak_rss_mb": 33.0,
+   "status": "MEASURED",
+   "wall_s": 0.43
+  },
+  "syn-video": {
+   "coherence": 53.4,
+   "corpus_seal": "f518bff3e9fc0f79a16efebb5906ca27213b4c261ecd68b4bba96278c61e7313",
+   "detail": 21.3915,
+   "digest": "e51eaa41fc9e35fcbce3aca703078a235620ecf7387a626d19bc4a80d208a2e1",
+   "flicker_max": 4.7739,
+   "flicker_mean": 2.6649,
+   "flicker_median": 2.2305,
+   "frames": 8,
+   "jumps": 0,
+   "patch_error": 0.0999,
+   "peak_rss_mb": 35.8,
+   "status": "MEASURED",
+   "wall_s": 0.95
+  }
+ },
+ "note": "blessed with tools/eval/b1u_eval.py bless; a case gates only against the corpus it was measured on"
+}
