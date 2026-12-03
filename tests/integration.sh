@@ -119,6 +119,21 @@ if command -v cargo >/dev/null 2>&1 && (cd tools/b1w-rs && cargo build --release
 else
     echo "  (cargo not found or build failed: Rust conformance skipped)"
 fi
+echo "[render farm (Go): a video split across processes equals a single run]"
+if command -v go >/dev/null 2>&1 && (cd tools/farm && go build -o "$OUT/b1u-farm" .) >"$OUT/go.log" 2>&1; then
+    mkdir -p "$OUT/farm" "$OUT/single"
+    if "$OUT/b1u-farm" -b1u "$B" -prompt "neon city at night" -w 160 -h 90 -d 1.5 -fps 8 -workers 3 -check 2 -o "$OUT/farm/f" >"$OUT/farm.log" 2>&1 &&
+       "$B" video "neon city at night" -w 160 -h 90 -d 1.5 --fps 8 --no-audio -o "$OUT/single/f" >/dev/null 2>&1; then
+        same=0; tot=0
+        for f in "$OUT"/single/f_*.png; do tot=$((tot + 1)); cmp -s "$f" "$OUT/farm/$(basename "$f")" && same=$((same + 1)); done
+        if [ "$tot" -gt 0 ] && [ "$same" = "$tot" ]; then ok "farm: $tot frames from 3 processes byte-identical to one run"; else bad "farm frames differ ($same/$tot)"; fi
+    else
+        bad "farm run"; tail -3 "$OUT/farm.log" | sed 's/^/       /'
+    fi
+    if ! "$OUT/b1u-farm" -prompt x -o "$OUT/x" -args "--corpus c.b1w" >/dev/null 2>&1; then ok "farm refuses stateful corpus synthesis without -allow-shots"; else bad "farm accepted --corpus"; fi
+else
+    echo "  (go not found: farm skipped)"
+fi
 echo "[evaluation gate: synthetic cases against the blessed baseline]"
 if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy, PIL" >/dev/null 2>&1; then
     if python3 tools/eval/b1u_eval.py check --bin "$B" --cases syn-still,syn-video --keep "$OUT/eval" >"$OUT/eval.log" 2>&1; then

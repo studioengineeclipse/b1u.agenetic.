@@ -12,6 +12,7 @@ void b1u_engine_set_input(b1u_engine*, int channel, float value);   // @in0..@in
 int  b1u_engine_resize(b1u_engine*, int w, int h);
 int  b1u_export_video(b1u_engine*, const char *path, int fmt, float dur, float fps, int audio, ...);
 int  b1u_export_png(b1u_engine*, const char *path, float t, ...);
+int  b1u_export_frames(b1u_engine*, const char *prefix, float dur, float fps, int from, int to, ...); // a range, as PNGs
 int  b1u_export_audio(b1u_engine*, const char *path, float dur, ...);
 int  b1u_engine_snapshot(b1u_engine*, float t, int frame, b1u_tpack *out, ...);  // exact tensors of one frame
 void b1u_engine_set_post(b1u_engine*, b1u_post_fn fn, void *user);  // post stage on every frame (+ subject mask)

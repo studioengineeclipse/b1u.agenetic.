@@ -311,6 +311,40 @@ int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err,
     return rc;
 }
 
+int b1u_export_frames(b1u_engine *e, const char *prefix, float duration, float fps, int from, int to, b1u_progress_fn cb,
+                      void *user, char *err, size_t errn) {
+    if (fps <= 0) fps = 30;
+    int nframes = (int)(duration * fps + 0.5f);
+    if (nframes < 1) nframes = 1;
+    if (from < 0) from = 0;
+    if (to < 0 || to > nframes) to = nframes;
+    if (from >= to) {
+        snprintf(err, errn, "empty frame range [%d, %d) of %d frames", from, to, nframes);
+        return -1;
+    }
+    uint8_t *rgb = b1u_xmalloc((size_t)e->w * e->h * 3);
+    int rc = 0;
+    for (int fr = from; fr < to && rc == 0; fr++) {
+        /* the same instant and frame number a full run gives this frame */
+        float t = (float)fr / fps;
+        double t0 = b1u_now_ms();
+        if (b1u_engine_render(e, t, fr, rgb, err, errn)) { rc = -1; break; }
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(rgb, e->w, e->h, 3, 6, NULL, 0, &pb);
+        char fn[1100];
+        snprintf(fn, sizeof fn, "%s_%05d.png", prefix, fr);
+        if (b1u_write_file(fn, pb.data, pb.len)) {
+            snprintf(err, errn, "cannot write %s", fn);
+            rc = -1;
+        }
+        b1u_buf_free(&pb);
+        if (cb) cb(user, fr - from, to - from, b1u_now_ms() - t0);
+    }
+    free(rgb);
+    return rc;
+}
+
 int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, float fps, int with_audio,
                      b1u_progress_fn cb, void *user, char *err, size_t errn) {
     if (fps <= 0) fps = 30;

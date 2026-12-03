@@ -36,6 +36,7 @@ typedef struct {
     const char *corpus;     /* SYNTH: learned corpus pack */
     const char *guide_out;  /* SYNTH: also save the guide frame */
     b1u_synth_opts so;      /* SYNTH options, from the library defaults; flags set them as given */
+    int from, to;           /* video: render only frames [from, to) (PNG sequences) */
 } opts;
 
 static void usage(void) {
@@ -127,6 +128,8 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--energy")) o->so.energy = num(a, NEXT(), 0, 100);
         else if (!strcmp(a, "--anchor")) o->so.anchor = num(a, NEXT(), 0, 1e6f);
         else if (!strcmp(a, "--fill-holes")) o->so.fill_holes = 1;
+        else if (!strcmp(a, "--from")) o->from = (int)num(a, NEXT(), 0, 1e7f);
+        else if (!strcmp(a, "--to")) o->to = (int)num(a, NEXT(), 1, 1e7f);
         else if (!strcmp(a, "--plate")) {
             const char *v = NEXT();
             o->so.plate = !strcmp(v, "auto") ? -1.0f : num(a, v, 0, 1);
@@ -783,6 +786,7 @@ int main(int argc, char **argv) {
     opts o;
     memset(&o, 0, sizeof o);
     b1u_synth_defaults(&o.so);
+    o.to = -1;
     o.w = 960;
     o.h = 540;
     o.fps = 30;
@@ -860,6 +864,19 @@ int main(int argc, char **argv) {
         int fmt = ends_with(out, ".gif") ? B1U_FMT_GIF : ends_with(out, ".y4m") ? B1U_FMT_Y4M : ends_with(out, ".avi") ? B1U_FMT_AVI : B1U_FMT_PNGSEQ;
         float dur = o.dur > 0 ? o.dur : b1u_engine_scene(e)->duration;
         double t0 = b1u_now_ms();
+        if (o.from > 0 || o.to >= 0) {
+            if (fmt != B1U_FMT_PNGSEQ) { fprintf(stderr, "b1u: --from/--to need a PNG sequence output (-o dir/prefix)\n"); return 2; }
+            if (g_synth.s)
+                fprintf(stderr, "  note: with --corpus a range starts a new shot at frame %d; its frames match a full run only from a cut on\n", o.from);
+            if (b1u_export_frames(e, out, dur, o.fps, o.from, o.to, progress, NULL, err, sizeof err)) {
+                fprintf(stderr, "b1u: %s\n", err);
+                return 1;
+            }
+            fprintf(stderr, "  wrote frames [%d, %d) of %s\n", o.from, o.to < 0 ? (int)(dur * o.fps + 0.5f) : o.to, out);
+            report_synth();
+            b1u_engine_free(e);
+            return 0;
+        }
         if (b1u_export_video(e, out, fmt, dur, o.fps, o.audio, progress, NULL, err, sizeof err)) {
             fprintf(stderr, "b1u: %s\n", err);
             return 1;

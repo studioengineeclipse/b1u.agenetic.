@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 494 unit/property + 64 end-to-end + 14 C++ SDK checks
+make test            # 494 unit/property + 66 end-to-end + 14 C++ SDK checks
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
@@ -40,6 +40,21 @@ make eval            # evaluation gate: renders vs the blessed baseline (docs/EV
 
 The same prompt and seed always produce the same pixels and samples, whatever the thread
 count. Add `--seed N` for variations, `-w/-h` for size, and `--quality 0|1|2`.
+
+### Rendering across processes
+
+Frames are a pure function of prompt, seed, size, time and frame number, so a timeline can be
+split up. `b1u video … --from F --to T -o dir/f` renders only that range. The Go farm shards
+a video across worker processes, or across machines through a wrapper, and writes a manifest
+of every frame's SHA-256. It then re-renders sample frames under a different sharding and
+checks them; the integration suite checks the farm against a single run. With `--corpus`,
+synthesis carries state from frame to frame, so the farm refuses it unless `-allow-shots` is
+given.
+
+```sh
+(cd tools/farm && go build -o b1u-farm .)
+tools/farm/b1u-farm -b1u bin/b1u -prompt "neon city at night" -w 1280 -h 720 -d 30 -fps 24 -workers 8 -o out/f
+```
 
 ### Live generation
 
@@ -313,6 +328,7 @@ tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
 tools/eval/      evaluation gate (Python): metrics, baseline, regression check
 tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
+tools/farm/      render farm (Go, stdlib only): shards a video across processes, bit-identical
 include/b1u/b1u.hpp  C++ SDK (header-only RAII; tests in tests/cpp)
 tests/js/        browser test of the live studio's JavaScript (Playwright, headless Chromium)
 docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, eval, API

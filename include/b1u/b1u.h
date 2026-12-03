@@ -70,6 +70,10 @@ typedef void (*b1u_progress_fn)(void *user, int frame, int nframes, double ms);
 int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, float fps, int with_audio,
                      b1u_progress_fn cb, void *user, char *err, size_t errn);
 int b1u_export_png(b1u_engine *e, const char *path, float t, char *err, size_t errn);
+/* frames [from, to) of a duration x fps timeline as prefix_NNNNN.png (frame numbers and times
+ * as in a full run), for splitting a render across processes or machines. to < 0: to the end */
+int b1u_export_frames(b1u_engine *e, const char *prefix, float duration, float fps, int from, int to, b1u_progress_fn cb,
+                      void *user, char *err, size_t errn);
 int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err, size_t errn);
 
 /* bilinear RGB8 resample (used for dynamic-resolution live streaming) */
