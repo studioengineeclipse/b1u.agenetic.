@@ -423,7 +423,7 @@ int b1u_audio_render(const b1u_scene *s, float duration, int rate, b1u_audio *ou
     mixbuf rv = {reverb_L, reverb_R, N, rate};
     b1u_rng r;
     b1u_rng_seed(&r, s->seed ^ 0x50D0ULL);
-    int fight = s->nfigures > 0;
+    int fight = s->nfigures == 2 && s->fig_mode == 0; /* the fight choreography, not a lone character */
     float music_gain = fight ? 0.55f : 1.0f;
     int total_steps = (int)(duration / g.step_len) + 1;
     for (int st = 0; st < total_steps; st++) {

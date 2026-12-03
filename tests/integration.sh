@@ -175,7 +175,7 @@ fi
 echo "[scene DSL (Ruby): scenes composed in code render as composed]"
 if command -v ruby >/dev/null 2>&1; then
     if B1U_BIN="$B" TMPDIR="$OUT" ruby tools/scene-dsl/test_scene_dsl.rb >"$OUT/dsl.log" 2>&1; then
-        ok "Ruby scene DSL ($(grep -c '  ok ' "$OUT/dsl.log") checks: exact round trip, overrides, named materials)"
+        ok "Ruby scene DSL ($(grep -c '  ok ' "$OUT/dsl.log") checks: exact round trip, overrides, painted world fields)"
     else
         bad "Ruby scene DSL"; grep FAIL "$OUT/dsl.log" | sed 's/^/       /' | head -5
     fi

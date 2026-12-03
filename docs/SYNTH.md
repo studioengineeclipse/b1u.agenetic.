@@ -110,8 +110,8 @@ Frames are chosen in this order:
    - scale (magnifying a small subject blurs it).
 
    The frame is resampled so that this character's box lands on that figure's box. Atoms on a
-   figure start their search on it, in place. Figures come from PAINT's drawn characters and
-   from the fight compiler's fighters: both write their coverage to plane 16.
+   figure start their search on it, in place. Figures are PAINT's drawn characters, fighters
+   included; they write their coverage to plane 16.
 
 ### Matching
 

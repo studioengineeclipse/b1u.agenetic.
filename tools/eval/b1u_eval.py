@@ -153,6 +153,9 @@ def file_sha(path):
     return h.hexdigest()
 
 
+LEARNED = {}  # corpus identity -> pack learned in this run
+
+
 def learned_corpus(b1u, work, spec, name):
     """learn a corpus from source files (paths may use $VARS and globs). Its identity is the
     sources (their bytes and captions) and the learn settings, not the resulting pack, so a
@@ -169,10 +172,14 @@ def learned_corpus(b1u, work, spec, name):
         ident.update(file_sha(hits[0]).encode() + b"|" + src.get("tags", "").encode() + b"\n")
     opts = ["-w", str(spec["w"]), "-h", str(spec["h"]), "--every", str(spec.get("every", 0.25))]
     ident.update(" ".join(opts).encode())
+    # cases with the same sources and settings share one corpus, learned once in this run
+    if ident.hexdigest() in LEARNED:
+        return LEARNED[ident.hexdigest()], "src:" + ident.hexdigest()
     out = os.path.join(work, name + "-learned.b1w")
     rc, _, _ = run_child(args + opts + ["-o", out], os.path.join(work, name + "-learn.log"))
     if rc != 0:
         return None, "learning failed (see %s)" % os.path.join(work, name + "-learn.log")
+    LEARNED[ident.hexdigest()] = out
     return out, "src:" + ident.hexdigest()
 
 

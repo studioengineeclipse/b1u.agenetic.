@@ -65,9 +65,16 @@ The contract also holds across paths and across concurrent callers:
 
 `src/render/choreo.c` plans attack → defence → counter events. Every counter starts before
 the previous action finishes, and the first frame is already mid-exchange. The resulting
-contact list feeds both the impact camera shake and the audio foley. Poses are guard pose
-plus action envelopes (anticipation, strike, hold, recovery) solved with 2-bone IK. Tests
-check bone-length preservation, fighter separation, and the overlap rule.
+contact list feeds the audio foley. Poses are guard pose plus action envelopes (anticipation,
+strike, hold, recovery) solved with 2-bone IK. Tests check bone-length preservation, fighter
+separation, and the overlap rule.
+
+The painter stages a fight for its camera (`stage_fight` in `src/paint/paint.c`). It turns the
+pair about its centre so the camera sees it from the side at three-quarters, keeps the pair
+centred as the camera tracks it, and scales each fighter to its height. The two characters
+are then drawn like any other: projected joints, tapered strokes, cel shadow, ink. The visuals
+and the audio plan the same exchange (same seed, energy and arena), and the plan is
+prefix-stable: a clip shorter than the scene has the same contacts at the same times.
 
 ## Motion director (abstract MV)
 

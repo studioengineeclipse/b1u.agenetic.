@@ -70,31 +70,30 @@ assembly, runs quantum circuits, and hosts the game.
 The lexicon binds about 800 words across 27 concept classes. You can list them with
 `b1u lexicon`:
 
-- **Subjects:** primitives such as spheres, cubes, tori, gems, rocks, and domes. Composites include trees, pines, palms, houses, towers, castles, torii, pagodas, lighthouses, cities, forests, roads, cars, boats, robots, snowmen, mushrooms, planets, moons, crystals, pillars, spirals, flowers, windmills, bridges, and stairs.
-- **Worlds:** hills, mountains with snow lines, dunes, islands, oceans and lakes with animated water, studio, and space with nebulae.
-- **Light and sky:** day, dawn, sunset, night (stars and moon), aurora, overcast, storm, fog and mist, and clouds.
-- **Weather:** rain, snow, embers, and petals.
-- **Materials:** gold, chrome, glass, ice, marble, wood, stone, jade, lava, neon, glowing, checkered, striped, and more.
-- **Styles:** cinematic, anime/cel (ink outlines with 2–3-tone shadows), flat, ink/sumi-e, pixel art, watercolor/painterly, neon, blueprint, noir, and pastel.
-- **Camera and motion:** orbit, dolly, pan, crane, flyover, handheld, close-up, aerial, low-angle; spinning, floating, bouncing, pulsing, swaying.
-- **Counts, sizes, moods, and arrangements:** "three", "giant", "dramatic", "in a circle", and so on.
+- **Scenery:** forests, trees and pines; pillars, torii and rocks (ruins); roads and paths; flowers and mushrooms. They shape the painted world.
+- **Worlds:** glade, forest, meadow, lakeshore, mountains; spring, summer, autumn, winter and snow; interiors (hallway, classroom, school).
+- **Light and sky:** day, dawn, sunset, night, overcast, storm.
+- **Finishes:** oil painting, painterly, impasto; sketch, pencil, drawing (see STROKE below).
+- **Pace:** fast, slow, and similar words set the camera's and the action's speed.
+- The lexicon also binds words for materials, render styles, weather and camera moves. The painter does not draw them; like every word, they change the seed.
 - **People:** "a woman walking in the rain", "a runner on a road", "a dancer at sunset". A single figure walks or runs with a real gait cycle, dances locked to the music's beat, or idles, and the camera tracks it.
-- **Fights:** "two fighters duel…" generates a procedural, overlapping attack/defence/counter choreography, solved with IK and rendered cel-shaded. It adds anime impact frames (flash, starburst, shock ring, and manga focus lines) and foley synced to every contact.
-  - Fast strikes leave smear arcs. Each hand and foot is sampled over the last 0.15 s, projected with the render camera, and drawn as a tapered crescent while it moves at striking speed.
-  - Named colours dress the fighters in order ("red and blue fighters").
-  - "ink" makes a brush duel: spot-colour silhouettes on fibrous paper, with pressure-varied outlines, dry-brush wash, and ink focus lines.
-- **Abstract motion design:** "abstract / motion graphics / music video" switches to the KAGENASHI JMV renderer. One evolving graphic system (circles, bars, grids, stairs, rings, checkerboards, lines) is driven by the music clock, with 2.5D extrusion, flips, staggered easing, and colour-information curves. It never shows characters or text.
+- **Fights:** "a girl in red fights a man in a navy vest", "two ninjas fighting on a rooftop". Two characters are generated and drawn into the painted scene, outdoors or in a hall, and animated by a procedural, overlapping attack/defence/counter choreography. The camera frames the pair from the side at three-quarters and tracks them.
+  - Each person's words dress that person: traits and garments after "fights", "vs" or "against", or after the second person's noun, belong to the second fighter. A colour named after a person ("a girl in red") dresses that person.
+  - Named colours with no garment dress the fighters in order ("red and blue fighters").
+  - Foley is synced to every contact.
+- **Painted scenes:** every prompt renders as an animated painted scene. Interior words ("hallway", "classroom", "school") choose the hall; everything else is the outdoor world described below.
 
-- **Painted scenery (PAINT mode):** "a forest path with stone ruins", "anime forest glade at sunset", or "an anime school hallway at sunset" switches to the dense 2.5D painter described below.
+Prompts never produce 3D primitives, capsule figures or motion-graphics shapes. Words for
+objects B1U cannot paint ("golden torus", "robot") are recorded and perturb the seed of the
+scene, like unbound words.
 
 Words B1U has no model for are reported as *unbound*. They still perturb the seed and
 compose a world, never a sculpture. B1U does not claim to understand words it doesn't.
 
 ### Worlds, not shapes
 
-Unless a prompt asks for specific objects ("golden torus"), fighters, outer space, or
-motion design, B1U generates a whole painted world with the dense painter. The empty
-prompt and unknown words do the same. A world grammar composes it.
+Every prompt generates a whole painted world with the dense painter, the empty prompt and
+unknown words included. A world grammar composes it.
 
 - **Biome:** glade, forest, meadow, or lakeshore.
 - **Season:** summer; spring, with cherry canopies and falling petals; autumn, with fire-coloured foliage and blowing leaves; or winter, with frost, snow, snowfall, and blue skylight.
@@ -136,7 +135,7 @@ different world. The world can be painted, drawn, or printed with the STROKE fin
 
 ## PAINT: dense painted frames
 
-PAINT mode (`mode paint` in a `.b1s`, chosen automatically for scenery prompts) spends the
+PAINT mode (`mode paint` in a `.b1s`, chosen for every prompt) spends the
 fabric's budget on pixel density instead of geometry. Every atom shoots one exact ray against
 analytic primitives (ground, cylinders, boxes, interior planes), so all texture sits in true
 perspective. It then layers procedural micro-detail on the hit, with anti-aliasing widths
@@ -158,8 +157,8 @@ chromatic fringe, split-tone grading, screen-tone halftone, film grain, and lett
 
 Add "oil painting", "painterly", or "impasto" to a prompt, or "sketch", "pencil", or
 "drawing". B1U then repaints or redraws the rendered frame, stroke by stroke, on the
-fabric. The finish is a stack of extra passes appended to any compiled program: 3D
-scenes and fights, PAINT scenery, or motion design. It works live as well as offline.
+fabric. The finish is a stack of extra passes appended to any compiled program: painted
+scenery, painted fights, or a hand-written atom program. It works live as well as offline.
 
 1. **Flow field:** each frame's luminance becomes a Sobel structure tensor, smoothed into a coherent flow field.
 2. **Oil:** three layers of brush strokes go down, coarse to fine.
@@ -254,7 +253,7 @@ Write programs by hand:
 ```sh
 ./bin/b1u video --program examples/asm/plasma.b1a -d 6 -o plasma.avi
 ./bin/b1u video --program examples/asm/life.b1a -w 320 -h 180 -d 8 -o life.gif   # Conway's Life, one atom per cell
-./bin/b1u compile "golden torus" -o torus.b1x --asm torus.b1a                    # see what a prompt compiles to
+./bin/b1u compile "a forest path at dusk" -o forest.b1x --asm forest.b1a         # see what a prompt compiles to
 ```
 
 ## Quantum circuits
@@ -288,16 +287,15 @@ b1u_engine_render(e, t, frame, rgb, err, sizeof err);
 
 ## Measured performance
 
-These numbers come from a 4-vCPU cloud container at 640×360:
+These numbers come from a 4-vCPU cloud container at 640×360 (one `render` call each, compile
+included):
 
 | content | ms / frame |
 |---|---|
-| motion design (40 animated shape slots) | 15 |
-| studio object (golden torus) | ~15 |
-| two-fighter cel-shaded combat | ~220 |
-| terrain + water + 5 objects, soft shadows, AO | ~370 |
-| PAINT corridor (shafts, motes, floor reflection) | ~110 |
-| PAINT forest (layered foliage, ruins, path) | ~310 |
+| PAINT corridor (shafts, motes, floor reflection) | ~140 |
+| PAINT forest (layered foliage, ruins, path) | ~320 |
+| painted fight in the forest (two drawn characters, choreography) | ~340 |
+| painted fight in a corridor | ~140 |
 | STROKE oil finish (3 stroke layers + impasto), added to any of the above | ~+260 |
 | SYNTH from a corpus (k=6, 3 levels; new shot), added to any of the above | ~+900 |
 

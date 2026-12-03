@@ -368,7 +368,8 @@ static void test_scene(void) {
     b1u_scene_write(a, &ta);
     b1u_scene_write(b, &tb);
     CHECK(ta.len == tb.len && !memcmp(ta.data, tb.data, ta.len), "same prompt+seed produced different scenes");
-    CHECK(a->sky == B1U_SKY_SUNSET && a->fog_density > 0 && a->nobjs > 0, "sunset/fog/objects bound");
+    CHECK(a->mode == B1U_MODE_PAINT && a->sky == B1U_SKY_SUNSET && a->fog_density > 0 && a->nobjs == 0,
+          "sunset and mist bound in a painted scene (mode %d, sky %d, fog %g, %d objects)", a->mode, a->sky, a->fog_density, a->nobjs);
     b1u_buf_u8(&ta, 0);
     char err[256];
     CHECK(b1u_scene_read(c, (char *)ta.data, err, sizeof err) == 0, "read b1s: %s", err);
@@ -379,17 +380,21 @@ static void test_scene(void) {
     b1u_scene_from_prompt(b, "three red marble pillars in a misty forest at sunset", 12);
     CHECK(b->seed != a->seed, "different seeds should give different scenes");
     b1u_scene_from_prompt(a, "abstract geometric motion graphics", 1);
-    CHECK(a->mode == B1U_MODE_MOTION, "motion mode binding");
+    CHECK(a->mode == B1U_MODE_PAINT, "motion-graphics words still give a painted, animated scene (mode %d)", a->mode);
     b1u_scene_from_prompt(a, "two ninjas fighting on a rooftop", 1);
-    CHECK(a->nfigures == 2 && a->style == B1U_STYLE_CEL, "fight binding (figures %d, style %d)", a->nfigures, a->style);
+    CHECK(a->mode == B1U_MODE_PAINT && a->nfigures == 2 && a->fig_mode == 0,
+          "a fight is two drawn fighters animated by the choreography (mode %d, figures %d, fig_mode %d)", a->mode, a->nfigures, a->fig_mode);
     b1u_scene_from_prompt(a, "red and blue fighters duel", 1);
     CHECK(a->nfigures == 2 && a->figs[0].cloth[0] > 0.6f && a->figs[0].cloth[2] < 0.3f && a->figs[1].cloth[2] > 0.6f &&
               a->figs[1].cloth[0] < 0.3f,
           "named colours dress the fighters in order");
     CHECK(a->mats[a->terrain_mat].albedo[0] < 0.8f && fabsf(a->mats[a->terrain_mat].albedo[0] - a->mats[a->terrain_mat].albedo[2]) < 0.2f,
           "fight colours do not tint the ground");
-    b1u_scene_from_prompt(a, "two fighters duel ink", 1);
-    CHECK(a->style == B1U_STYLE_INK && a->figs[0].cloth[0] > 0.7f && a->figs[1].cloth[2] > 0.5f, "ink duel: vermilion vs indigo");
+    b1u_scene_from_prompt(a, "a girl in red fights a man in a navy vest", 1);
+    CHECK(a->nfigures == 2 && a->figs[0].cloth[0] > 0.6f && a->figs[0].cloth[2] < 0.3f && a->figs[1].cloth[2] > 0.25f &&
+              a->figs[1].cloth[0] < 0.15f,
+          "each fighter wears what the prompt gave that person (%.2f %.2f %.2f / %.2f %.2f %.2f)", a->figs[0].cloth[0],
+          a->figs[0].cloth[1], a->figs[0].cloth[2], a->figs[1].cloth[0], a->figs[1].cloth[1], a->figs[1].cloth[2]);
     b1u_scene_from_prompt(a, "a xylophagous quokka", 1);
     CHECK(strstr(a->unbound, "quokka") != NULL, "unknown word recorded as unbound: '%s'", a->unbound);
     CHECK(b1u_scene_read(c, "b1u-scene 1\nsky banana\n", err, sizeof err) != 0, "bad enum accepted");
@@ -629,11 +634,17 @@ static void test_paint(void) {
     b1u_scene_from_prompt(s, "a forest path with stone ruins", 1);
     CHECK(s->mode == B1U_MODE_PAINT && s->paint_tmpl == B1U_PT_FOREST, "forest ruins -> paint/forest");
     b1u_scene_from_prompt(s, "three red marble pillars in a misty forest at sunset", 1);
-    CHECK(s->mode == B1U_MODE_3D, "explicit coloured objects stay on the 3D path");
+    CHECK(s->mode == B1U_MODE_PAINT && s->nobjs == 0, "named objects give a painted scene, never 3D primitives");
     b1u_scene_from_prompt(s, "two fighters duel in a forest", 1);
-    CHECK(s->mode == B1U_MODE_3D && s->nfigures == 2, "fights stay on the 3D path");
-    const char *prompts[2] = {"overgrown forest glade at sunset", "an anime school hallway at sunset"};
-    for (int k = 0; k < 2; k++) {
+    CHECK(s->mode == B1U_MODE_PAINT && s->paint_tmpl == B1U_PT_FOREST && s->nfigures == 2 && s->fig_mode == 0,
+          "a fight is drawn into the painted forest");
+    b1u_scene_from_prompt(s, "two fighters battle in a school hallway", 1);
+    CHECK(s->mode == B1U_MODE_PAINT && s->paint_tmpl == B1U_PT_CORRIDOR && s->nfigures == 2 && s->fig_mode == 0,
+          "a fight indoors is drawn into the hall");
+    /* scenery, an interior, and fights in both: verified programs, real detail, thread-invariant */
+    const char *prompts[4] = {"overgrown forest glade at sunset", "an anime school hallway at sunset",
+                              "a girl in red fights a man in a navy vest in stone ruins", "two fighters battle in a school hallway"};
+    for (int k = 0; k < 4; k++) {
         b1u_scene_from_prompt(s, prompts[k], 5);
         b1u_program prog;
         char err[256];
@@ -905,9 +916,9 @@ static void test_worlds(void) {
     b1u_scene_from_prompt(s, "a xylophagous quokka", 1);
     CHECK(s->mode == B1U_MODE_PAINT && s->nobjs == 0, "unbound words seed a world instead of a sculpture");
     b1u_scene_from_prompt(s, "golden torus spinning in a studio", 1);
-    CHECK(s->mode == B1U_MODE_3D, "explicit objects keep the 3D path");
+    CHECK(s->mode == B1U_MODE_PAINT && s->nobjs == 0, "explicit objects give a painted scene, never primitives");
     b1u_scene_from_prompt(s, "abstract geometric motion graphics", 1);
-    CHECK(s->mode == B1U_MODE_MOTION, "motion design only on request");
+    CHECK(s->mode == B1U_MODE_PAINT, "motion-graphics words give a painted scene, never shapes");
     /* different seeds compose different worlds; every world renders thread-invariantly */
     int distinct = 0, prev = -1;
     for (int seed = 1; seed <= 12; seed++) {

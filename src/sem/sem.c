@@ -283,9 +283,25 @@ typedef struct {
     int paint;   /* -1 none, else B1U_PT_* */
     int season, biome; /* world grammar hints, -1 unset */
     int mtn, ter_kind;  /* mountains named; last non-mountain terrain word (0 none) */
-    char_hints ch;      /* character traits named in the prompt */
+    char_hints ch;      /* character traits named in the prompt (the first person) */
+    char_hints ch2;     /* the second person's traits, in fights and pairs */
+    int subj;           /* whom trait words describe: 0 the first person, 1 the second */
+    int outfit_set[2];  /* a colour named for a person without a garment ("a girl in red") */
+    float outfit[2][3];
     int last_person_tok;
 } parse_t;
+
+/* words now describe the second person ("... fights a man in navy"). A colour still pending
+ * belongs to the first: "a girl in red fights ..." dresses her. */
+static void next_subject(parse_t *P, int *pend_color, int *pend_color2, const float *pc) {
+    if (P->subj) return;
+    if (*pend_color) {
+        P->outfit_set[0] = 1;
+        memcpy(P->outfit[0], pc, sizeof P->outfit[0]);
+        *pend_color = *pend_color2 = 0;
+    }
+    P->subj = 1;
+}
 
 static int noun_material(const char *w) {
     if (!strcmp(w, "marble")) return M_MARBLE;
@@ -426,6 +442,8 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             continue;
         }
         if (e->cat != L_STOP && e->cat != L_ADJ) append_word(s->bound, sizeof s->bound, norm);
+        if (e->cat == L_STOP && P->persons >= 1 && (!strcmp(norm, "against") || !strcmp(norm, "vs") || !strcmp(norm, "versus")))
+            next_subject(P, &pend_color, &pend_color2, pc);
         switch (e->cat) {
         case L_COLOR:
             if (pend_color) { pend_color2 = 1; set3(pc2, e->f0, e->f1, e->f2); }
@@ -519,30 +537,36 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_WX: s->weather = e->a; s->weather_amount = 0.65f; break;
         case L_FOG: s->fog_density = fmaxf(s->fog_density, e->f0); break;
         case L_MOOD: if (P->nmoods < 8) P->moods[P->nmoods++] = e->a; break;
-        case L_MOTION: s->mode = B1U_MODE_MOTION; break;
+        case L_MOTION: break; /* scenes are animation: motion-design words no longer switch modes */
         case L_FAMILY: P->families |= e->a; break;
         case L_FIGHT:
             P->fight = 1;
             if (e->a == 1) P->dojo = 1;
-            if (!strcmp(norm, "karate") || !strcmp(norm, "judo")) P->ch.archetype = 6;
+            if (!strcmp(norm, "karate") || !strcmp(norm, "judo")) P->ch.archetype = P->ch2.archetype = 6;
+            if (P->persons >= 1) next_subject(P, &pend_color, &pend_color2, pc); /* "a girl fights a man" */
             break;
-        case L_PERSON:
+        case L_PERSON: {
             /* adjacent person nouns name one person ("samurai girl", "ninja woman") */
-            if (i - P->last_person_tok > 1) P->persons += pend_count ? pend_count : 1;
+            if (i - P->last_person_tok > 1) {
+                if (P->persons >= 1) next_subject(P, &pend_color, &pend_color2, pc); /* "a girl and a boy" */
+                P->persons += pend_count ? pend_count : 1;
+            }
             P->last_person_tok = i;
             pend_count = 0;
+            char_hints *h = P->subj ? &P->ch2 : &P->ch;
             if (!strcmp(norm, "girl") || !strcmp(norm, "woman") || !strcmp(norm, "lady") || !strcmp(norm, "princess") ||
-                !strcmp(norm, "witch"))
-                P->ch.fem = 1;
-            else if (!strcmp(norm, "boy") || !strcmp(norm, "man")) P->ch.fem = 0;
-            if (!strcmp(norm, "samurai")) P->ch.archetype = 1;
-            else if (!strcmp(norm, "ninja")) P->ch.archetype = 2;
-            else if (!strcmp(norm, "monk")) P->ch.archetype = 3;
-            else if (!strcmp(norm, "wizard") || !strcmp(norm, "mage") || !strcmp(norm, "witch")) P->ch.archetype = 4;
-            else if (!strcmp(norm, "knight") || !strcmp(norm, "warrior")) P->ch.archetype = 5;
+                !strcmp(norm, "witch") || !strcmp(norm, "swordswoman"))
+                h->fem = 1;
+            else if (!strcmp(norm, "boy") || !strcmp(norm, "man") || !strcmp(norm, "swordsman")) h->fem = 0;
+            if (!strcmp(norm, "samurai")) h->archetype = 1;
+            else if (!strcmp(norm, "ninja")) h->archetype = 2;
+            else if (!strcmp(norm, "monk")) h->archetype = 3;
+            else if (!strcmp(norm, "wizard") || !strcmp(norm, "mage") || !strcmp(norm, "witch")) h->archetype = 4;
+            else if (!strcmp(norm, "knight") || !strcmp(norm, "warrior")) h->archetype = 5;
             break;
+        }
         case L_TRAIT: {
-            char_hints *h = &P->ch;
+            char_hints *h = P->subj ? &P->ch2 : &P->ch;
             switch (e->a) {
             case 0: h->body = (int)e->f0; if (!strcmp(norm, "teddy")) h->ears = B1U_EARS_BEAR; break;
             case 1: h->hair = (int)e->f0; break;
@@ -597,6 +621,11 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         }
     }
     if (P->ch.pend_pattern && P->ch.ngarm) P->ch.garm[P->ch.ngarm - 1].pattern = P->ch.pend_pattern; /* "pants with koi" */
+    if (P->ch2.pend_pattern && P->ch2.ngarm) P->ch2.garm[P->ch2.ngarm - 1].pattern = P->ch2.pend_pattern;
+    if (pend_color && P->persons >= 1) { /* "... a man in navy": the colour dresses the person last named */
+        P->outfit_set[P->subj] = 1;
+        memcpy(P->outfit[P->subj], pc, sizeof P->outfit[0]);
+    }
     /* clothes, species features or a body type imply someone wearing them */
     if (!P->fight && P->persons == 0 &&
         (P->ch.ngarm || P->ch.ears > 0 || P->ch.horns > 0 || P->ch.tail > 0 || P->ch.body >= 0 || P->ch.hair >= 0 || P->ch.archetype))
@@ -1441,6 +1470,19 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
     cp3(L->cloth2, bg ? bg->color : L->cloth);
 }
 
+/* dress a character's outermost top (jacket or robe) in a colour */
+static void dress_top(b1u_figure_look *L, const float *c) {
+    for (int gi = L->ngarm - 1; gi >= 0; gi--) {
+        b1u_garment *g = &L->garm[gi];
+        if ((int)g->type != B1U_GARM_JACKET && (int)g->type != B1U_GARM_ROBE) continue;
+        cp3(g->color, c);
+        if (g->pattern > 0 && (int)g->pattern != B1U_CPAT_KOI)
+            for (int k = 0; k < 3; k++) g->color2[k] = 0.35f + c[k] * 0.65f;
+        cp3(L->cloth, c);
+        return;
+    }
+}
+
 int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     b1u_scene_default(s, seed);
     snprintf(s->prompt, sizeof s->prompt, "%s", prompt);
@@ -1450,6 +1492,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
     P.paint = -1;
     P.season = P.biome = -1;
     P.ch.body = P.ch.hair = P.ch.ears = P.ch.horns = P.ch.tail = P.ch.fem = -1;
+    P.ch2 = P.ch;
     P.last_person_tok = -10;
     parse_prompt(s, &P, prompt);
     b1u_rng r;
@@ -1477,7 +1520,6 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
      * light come from its words; everything it leaves open is composed from the seed. Words
      * B1U has no model for no longer become sculptures: they perturb the seed of a world. */
     {
-        int world_ok = !P.fight && P.persons <= 1 && !P.space && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT;
         int has_forest = 0, has_ruins = 0, has_path = 0, has_flowers = 0;
         for (int gi = 0; gi < P.ng; gi++) {
             const group_t *g = &P.g[gi];
@@ -1487,18 +1529,13 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
             else if (k == C_PILLARS || k == C_TORII || k == C_ROCKS || k == B1U_SH_ROCK) has_ruins = 1;
             else if (k == C_ROAD) has_path = 1;
             else if (k == C_FLOWER || k == C_MUSHROOM) has_flowers = 1;
-            else { world_ok = 0; continue; } /* a specific object was asked for */
-            /* scenery elements shape the world even when plural or coloured; an exotic
-             * material ("golden trees", "crystal flowers") asks for the objects themselves */
-            if (g->mat >= 0 && g->mat != M_STONE && g->mat != M_WOOD) world_ok = 0;
         }
-        if (P.leftover_mat) world_ok = 0;
-        int want = P.paint;
-        if (want == B1U_PT_CORRIDOR && (P.fight || P.persons)) want = -1;
-        if (want == B1U_PT_FOREST && (P.fight || P.persons > 1)) want = -1;
-        if (want == B1U_PT_FOREST && !(world_ok || !P.ng)) want = -1;
-        if (want < 0 && world_ok) want = B1U_PT_FOREST;
-        if (want >= 0 && !P.fight && P.persons <= 1 && s->style != B1U_STYLE_PIXEL && s->style != B1U_STYLE_BLUEPRINT) {
+        /* Every prompt is an animated, painted scene: an interior when its words name one, else
+         * the outdoor world. People are drawn characters inside it; a fight or two people named
+         * gives a cast of two, animated by the fight choreography. */
+        int want = P.paint >= 0 ? P.paint : B1U_PT_FOREST;
+        if (P.space && !P.sky_set) { sky_preset(s, B1U_SKY_NIGHT); P.sky_set = 1; }
+        {
             s->mode = B1U_MODE_PAINT;
             s->paint_tmpl = want;
             if (want == B1U_PT_CORRIDOR) {
@@ -1551,7 +1588,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                 s->terrain = B1U_TER_NONE;
                 s->water = 0;
                 /* a person in the world: a generated character standing or moving on the path */
-                if (P.persons == 1) {
+                if (P.persons == 1 && !P.fight) {
                     s->nfigures = 1;
                     s->fig_mode = P.action ? P.action : B1U_SOLO_IDLE;
                     gen_character(&s->figs[0], &P.ch, &w, 0, 0);
@@ -1565,14 +1602,41 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                     }
                 }
             }
+            /* the cast: two characters for a fight or a pair, each with the traits, garments and
+             * colours the prompt gave that person; one in an interior. (A lone person outdoors
+             * was placed with the world above.) */
+            int cast = P.fight || P.persons >= 2 ? 2 : (P.persons == 1 && want == B1U_PT_CORRIDOR) ? 1 : 0;
+            if (cast) {
+                b1u_rng c;
+                b1u_rng_seed(&c, s->seed ^ 0xCA57ULL);
+                s->nfigures = cast;
+                /* fig_mode 0 with two figures: the fight choreography */
+                s->fig_mode = cast == 2 && P.fight ? 0 : (P.action ? P.action : B1U_SOLO_IDLE);
+                int named = P.outfit_set[0] || P.outfit_set[1];
+                for (int g = 0; g < P.ch.ngarm; g++) named |= P.ch.garm[g].has_color;
+                for (int g = 0; g < P.ch2.ngarm; g++) named |= P.ch2.garm[g].has_color;
+                for (int f = 0; f < cast; f++) {
+                    gen_character(&s->figs[f], f ? &P.ch2 : &P.ch, &c, f, P.fight);
+                    /* "a girl in red": her colour; "red and blue fighters": the colours in order */
+                    const float *top = P.outfit_set[f] ? P.outfit[f] : (!named && f < P.ncolors) ? s->motion.accent[f] : NULL;
+                    if (top) dress_top(&s->figs[f], top);
+                }
+            }
             s->duration = 8.0f;
             s->fps = 24.0f;
             s->music_mode = want == B1U_PT_CORRIDOR ? 3 : (s->season == B1U_SEASON_AUTUMN || s->season == B1U_SEASON_WINTER ? 1 : 0);
             s->music_energy = 0;
             s->tempo = 84.0f;
+            if (cast == 2 && P.fight) {
+                s->duration = 10.0f;
+                s->music_mode = 1;
+                s->music_energy = 3;
+                s->tempo = 150.0f;
+            }
             for (int i = 0; i < P.nmoods; i++)
                 if (P.moods[i] == MOOD_ENERGETIC) s->music_energy = 2;
             if (P.speed > 0) s->cam_speed = P.speed;
+            b1u_scene_finalize(s); /* as the .b1s reader does, so a scene round-trips exactly */
             return 0;
         }
     }

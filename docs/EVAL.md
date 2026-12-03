@@ -70,6 +70,29 @@ fill strongly (−6.6 points). So the fill ships as the opt-in `--fill-holes`, a
 case tracks it. Once `layout` existed, the baseline showed a second cost. On the same corpus the
 fill keeps less of the prompt's composition: layout 20.97 against 39.95 without it.
 
+## Re-blessing the fight cases: the guide changed
+
+Prompts no longer produce 3D scenes. Every prompt now paints its world, and a fight is two
+drawn characters animated by the choreography (see `docs/ARCHITECTURE.md`). The fight cases'
+guide therefore changed from the 3D cel-shaded render to the painted, drawn fight. The
+scenery cases stayed **IDENTICAL**. The three fight cases were re-blessed on the same corpora,
+because their old baselines measured a guide that prompts no longer produce:
+
+| measure | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|
+| flicker median | 11.92 → 7.96 | 11.44 → 3.90 | 9.18 → 4.03 |
+| flicker max | 24.21 → 31.12 | 31.35 → 24.86 | 23.41 → 24.52 |
+| jumps | 10 → 12 | 14 → 2 | 2 → 2 |
+| patch error | 0.0121 → 0.0116 | 0.0121 → 0.0107 | 0.0054 → 0.0083 |
+| coherence | 47.5 → 40.6 | 47.8 → 40.5 | 47.2 → 39.8 |
+| coherence among detail | 48.0 → 48.2 | 47.1 → 42.4 | 46.1 → 42.7 |
+| layout | 41.09 → 51.94 | 39.83 → 55.61 | 20.73 → 48.86 |
+
+The painted fight is steadier (median flicker down 33–66%) and keeps more of the prompt's
+composition (layout up 11–28 points). It costs 7–8 points of coherence: the corpus
+characters are copied in shorter runs. That loss, and `fight-360`'s higher maximum flicker
+and two extra jumps, are what the next changes to the fight cases are measured against.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

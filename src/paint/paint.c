@@ -2317,6 +2317,16 @@ static void gen_corridor(pctx *P) {
     cg_op(b, OP_(STP), 6, col.z, 0, 0);
     cg_op(b, OP_(STP), 7, depth, 0, 0);
     cg_op(b, OP_(STP), 13, C(0.0f), 0, 0);
+    if (P->s->nfigures > 0) {
+        /* the cast, drawn into the hall, depth-tested against it */
+        P->sx = cg1(b, OP_(ATTR), B1U_ATTR_SX);
+        P->sy = cg1(b, OP_(ATTR), B1U_ATTR_SY);
+        gen_figures_drawn(P);
+        FREE(P->sx, P->sy);
+        cg_op(b, OP_(LDP), col.x, 4, 0, 0);
+        cg_op(b, OP_(LDP), col.y, 5, 0, 0);
+        cg_op(b, OP_(LDP), col.z, 6, 0, 0);
+    }
     int l = cg2(b, OP_(MUL), col.x, C(0.3f));
     cg_op(b, OP_(MAD), l, col.y, C(0.59f), l);
     cg_op(b, OP_(MAD), l, col.z, C(0.11f), l);
@@ -3178,7 +3188,7 @@ int b1u_paint_param_known(const b1u_scene *s, const char *name) {
 int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t errn) {
     b1u_program_init(out);
     out->seed = s->seed;
-    out->nplanes = s->paint_tmpl == B1U_PT_CORRIDOR ? 14 : B1U_ENGINE_PLANES;
+    out->nplanes = s->paint_tmpl == B1U_PT_CORRIDOR && s->nfigures == 0 ? 14 : B1U_ENGINE_PLANES;
     b1u_pb pb;
     b1u_pb_init(&pb, out);
     pctx *Pp = b1u_xmalloc(sizeof *Pp);
@@ -3207,11 +3217,70 @@ int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t er
     return rc;
 }
 
+/* project every joint and attachment point with the frame's camera for the drawn pass, and
+ * record each figure's scale, depth, head turn and screen box */
+static void project_figures(const b1u_scene *s, float *U) {
+    float cx = U[B1U_U_CAMX], cy = U[B1U_U_CAMY], cz = U[B1U_U_CAMZ], fo = U[PU_FOCAL], hz = U[PU_HZ];
+    for (int f = 0; f < s->nfigures && f < 2; f++) {
+        float *O = &U[B1U_R3_FIG2D + f * B1U_FIG2D_SZ];
+        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        for (int i = 0; i < B1U_FIG2D_NPT; i++) {
+            const float *w = i < 16 ? &U[B1U_R3_FIG + (f * B1U_FIG_JOINTS + i) * 3]
+                                    : &U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + (i - 16) * 3];
+            float z = w[2] - cz;
+            if (z < 0.2f) z = 0.2f;
+            O[i * 2] = fo * (w[0] - cx) / z;
+            O[i * 2 + 1] = fo * (w[1] - cy) / z + hz;
+            for (int a = 0; a < 2; a++) {
+                lo[a] = fminf(lo[a], O[i * 2 + a]);
+                hi[a] = fmaxf(hi[a], O[i * 2 + a]);
+            }
+        }
+        float zp = U[B1U_R3_FIG + (f * B1U_FIG_JOINTS) * 3 + 2] - cz;
+        if (zp < 0.2f) zp = 0.2f;
+        float k = fo / zp, m = 0.4f * k;
+        float *X = &O[B1U_FIG2D_NPT * 2];
+        X[0] = k;
+        X[1] = zp;
+        X[2] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3]; /* head turn */
+        X[3] = 0;
+        X[4] = lo[0] - m;
+        X[5] = hi[0] + m;
+        X[6] = lo[1] - m;
+        X[7] = hi[1] + m;
+    }
+}
+
+/* A fight, staged for the painted camera: the choreography's exchange, turned so the pair
+ * is seen from the side at three-quarters (the way anime frames a fight), centred at
+ * (cx, 0, cz) - the camera follows the pair - and scaled to each character's height. */
+static void stage_fight(const b1u_scene *s, float *U, float t, float cx, float cz) {
+    b1u_choreo ch; /* planned as the audio plans it, so every contact sound lands on its hit */
+    b1u_choreo_plan(&ch, s->seed, s->duration > 0 ? s->duration : 10.0f, s->music_energy / 3.0f, s->arena_center);
+    float J[2][16][3], cen[3], th, pd;
+    b1u_choreo_pose(&ch, t, J, cen, &th, &pd);
+    float a = -th + 0.45f + 0.12f * sinf(t * 0.23f);
+    float ca = cosf(a), sa = sinf(a);
+    for (int f = 0; f < 2; f++) {
+        float hs = s->figs[f].height > 0 ? s->figs[f].height / 1.75f : 1.0f;
+        float gx = J[f][0][0], gz = J[f][0][2];
+        for (int j = 0; j < 16; j++) {
+            /* scale about the figure's ground point, then turn the pair about its centre */
+            float x = gx + (J[f][j][0] - gx) * hs - cen[0], z = gz + (J[f][j][2] - gz) * hs - cen[2];
+            float *o = &U[B1U_R3_FIG + (f * B1U_FIG_JOINTS + j) * 3];
+            o[0] = cx + x * ca - z * sa;
+            o[1] = J[f][j][1] * hs;
+            o[2] = cz + x * sa + z * ca;
+        }
+    }
+}
+
 void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     float *U = f->uniforms;
     U[B1U_U_TIME] = t;
     U[B1U_U_FRAME] = (float)frame;
     float spd = s->cam_speed > 0 ? s->cam_speed : 1.0f;
+    const int fight = s->nfigures == 2 && s->fig_mode == 0;
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
         /* slow push down the hall */
         U[B1U_U_CAMX] = 0.35f + 0.05f * sinf(t * 0.3f);
@@ -3219,6 +3288,30 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         U[B1U_U_CAMZ] = 0.5f + 0.35f * t * spd;
         U[PU_FOCAL] = 1.05f;
         U[PU_HZ] = -0.02f;
+        if (s->nfigures > 0) {
+            /* the cast in the hall: a fight across it, or characters standing in it */
+            U[B1U_U_CAMY] = 1.15f;
+            U[B1U_U_CAMZ] = 0.5f + 0.12f * t * spd;
+            U[PU_FOCAL] = 1.35f;
+            if (fight) {
+                stage_fight(s, U, t, 0.2f, U[B1U_U_CAMZ] + 2.6f);
+            } else {
+                for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
+                    float root[3] = {fg ? 0.85f : -0.1f, 0, U[B1U_U_CAMZ] + 2.8f + fg * 0.9f}, J[16][3];
+                    b1u_pose_at(s->fig_mode > 0 ? s->fig_mode : B1U_SOLO_IDLE, t, s->tempo, s->seed + fg, root,
+                                -1.5708f + 0.5f - fg * 1.0f, J);
+                    float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
+                    for (int j = 0; j < 16; j++) {
+                        float *o = &U[B1U_R3_FIG + (fg * B1U_FIG_JOINTS + j) * 3];
+                        o[0] = root[0] + (J[j][0] - root[0]) * hs;
+                        o[1] = J[j][1] * hs;
+                        o[2] = root[2] + (J[j][2] - root[2]) * hs;
+                    }
+                }
+            }
+            b1u_fig_build(s, U, t);
+            project_figures(s, U);
+        }
     } else {
         /* slow dolly along the path with a breathing sway */
         U[B1U_U_CAMX] = 0.15f * sinf(t * 0.21f);
@@ -3226,7 +3319,22 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         U[B1U_U_CAMZ] = 0.0f + 0.22f * t * spd;
         U[PU_FOCAL] = 1.2f;
         U[PU_HZ] = -0.16f;
-        if (s->nfigures > 0) {
+        if (fight) {
+            /* the fight on the path: a medium-wide shot that tracks the pair */
+            b1u_rng r;
+            b1u_rng_seed(&r, s->seed ^ 0xF0E57ULL);
+            float phase = b1u_rng_range(&r, 0, 6.28f);
+            U[B1U_U_CAMZ] = 0.15f * t * spd;
+            float z = U[B1U_U_CAMZ] + 2.1f;
+            float x = 0.55f * sinf(z * 0.09f + phase) + 0.25f * sinf(z * 0.23f + 1.3f) + 0.15f;
+            U[B1U_U_CAMX] = x + 0.12f * sinf(t * 0.31f);
+            U[B1U_U_CAMY] = 1.05f + 0.03f * sinf(t * 0.5f);
+            U[PU_FOCAL] = 1.45f;
+            U[PU_HZ] = -0.02f;
+            stage_fight(s, U, t, x, z);
+            b1u_fig_build(s, U, t);
+            project_figures(s, U);
+        } else if (s->nfigures > 0) {
             /* characters on the path: standing three-quarter to the camera, or walking toward
              * it while the camera tracks back */
             b1u_rng r;
@@ -3255,36 +3363,7 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
                 }
             }
             b1u_fig_build(s, U, t);
-            /* project every joint and attachment point with this camera for the drawn pass */
-            float cx = U[B1U_U_CAMX], cy = U[B1U_U_CAMY], cz = U[B1U_U_CAMZ], fo = U[PU_FOCAL], hz = U[PU_HZ];
-            for (int f = 0; f < s->nfigures && f < 2; f++) {
-                float *O = &U[B1U_R3_FIG2D + f * B1U_FIG2D_SZ];
-                float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
-                for (int i = 0; i < B1U_FIG2D_NPT; i++) {
-                    const float *w = i < 16 ? &U[B1U_R3_FIG + (f * B1U_FIG_JOINTS + i) * 3]
-                                            : &U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + (i - 16) * 3];
-                    float z = w[2] - cz;
-                    if (z < 0.2f) z = 0.2f;
-                    O[i * 2] = fo * (w[0] - cx) / z;
-                    O[i * 2 + 1] = fo * (w[1] - cy) / z + hz;
-                    for (int a = 0; a < 2; a++) {
-                        lo[a] = fminf(lo[a], O[i * 2 + a]);
-                        hi[a] = fmaxf(hi[a], O[i * 2 + a]);
-                    }
-                }
-                float zp = U[B1U_R3_FIG + (f * B1U_FIG_JOINTS) * 3 + 2] - cz;
-                if (zp < 0.2f) zp = 0.2f;
-                float k = fo / zp, m = 0.4f * k;
-                float *X = &O[B1U_FIG2D_NPT * 2];
-                X[0] = k;
-                X[1] = zp;
-                X[2] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3]; /* head turn */
-                X[3] = 0;
-                X[4] = lo[0] - m;
-                X[5] = hi[0] + m;
-                X[6] = lo[1] - m;
-                X[7] = hi[1] + m;
-            }
+            project_figures(s, U);
         }
     }
     U[PU_WIND] = t * 0.9f;

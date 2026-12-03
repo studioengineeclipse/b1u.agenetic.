@@ -48,15 +48,16 @@ Dir.mktmpdir('b1u-dsl', ENV['TMPDIR']) do |dir|
       render(dir, 'sun', '--scene', path) != render(dir, 'prompt2', prompt, '--seed', '7')
   end
 
-  check('named materials and objects compose a new 3D scene that renders') do
+  check('world fields compose a different painted scene that renders') do
     s = B1U.scene('three marble pillars in a misty forest', seed: 3) do
-      gold = material :gold, albedo: [1.0, 0.78, 0.34], rough: 0.25, metal: 1
-      5.times { |i| object shape: :sphere, pos: [i * 1.5 - 3, 0.6, -6], size: [0.45, 0, 0], mat: gold }
+      set :season, :winter
+      set :sky, :night
     end
-    path = s.write(File.join(dir, 'gold.b1s'))
+    path = s.write(File.join(dir, 'winter.b1s'))
     base = B1U.scene('three marble pillars in a misty forest', seed: 3).write(File.join(dir, 'base.b1s'))
-    s.objs.size == B1U.scene('three marble pillars in a misty forest', seed: 3).objs.size + 5 &&
-      render(dir, 'gold', '--scene', path) != render(dir, 'base', '--scene', base)
+    text = File.read(path)
+    text.include?('season winter') && text.include?('sky night') &&
+      render(dir, 'winter', '--scene', path) != render(dir, 'base', '--scene', base)
   end
 
   check('a material name that does not exist is an error (the C reader would fall back to 0)') do
