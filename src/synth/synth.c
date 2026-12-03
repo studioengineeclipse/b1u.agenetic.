@@ -28,7 +28,9 @@
 #define C(v) cg_c(b, (float)(v))
 #define FREE(...) do { int _r[] = {__VA_ARGS__}; for (size_t _i = 0; _i < sizeof _r / sizeof _r[0]; _i++) cg_f(b, _r[_i]); } while (0)
 
-enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, PL_ENE = 17, PL_PREF = 18, SYN_PLANES = 19 };
+/* PL_ENE exists only when the texture-energy term is on (it is the last plane) */
+enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, PL_PREF = 17, PL_ENE = 18 };
+#define SYN_PLANES(energy) ((energy) > 0 ? 19 : 18)
 #define MAXK 16
 #define U_SUBJ_SLOT B1U_U_P0 /* first stacked slot holding an aligned subject (1e6: none) */
 /* guide term: the layout, compared on low-passed features at 5 sparse taps */
@@ -355,7 +357,7 @@ static int build_program(const sgeo *g, int init, int rounds, int passes, float 
                          float place, float rar, float energy, float anchor, uint64_t seed, b1u_program *p, char *err, size_t errn) {
     b1u_program_init(p);
     p->seed = seed;
-    p->nplanes = SYN_PLANES;
+    p->nplanes = SYN_PLANES(energy);
     b1u_pb pb;
     b1u_pb_init(&pb, p);
     b1u_pb *b = &pb;
@@ -382,7 +384,7 @@ static int build_program(const sgeo *g, int init, int rounds, int passes, float 
     b1u_program_meta(p, "kind", init ? "patchmatch-em-shot" : "patchmatch-em-continue");
     if (!rc) {
         char verr[256];
-        if (b1u_verify(p, SYN_PLANES, verr, sizeof verr) != 0) {
+        if (b1u_verify(p, SYN_PLANES(energy), verr, sizeof verr) != 0) {
             snprintf(err, errn, "synth program failed verification: %s", verr);
             rc = -1;
         }
@@ -489,7 +491,7 @@ static void cover_resize(const uint8_t *src, int sw, int sh, int sstride_ch, uin
         }
 }
 
-static void subject_map(const uint8_t *rgb, int w, int h, float *out, int fill);
+static void subject_map(const uint8_t *rgb, int w, int h, float *out);
 static void subject_map_seq(const uint8_t *frames, const int *src, int N, int i, int w, int h, float *out);
 
 #define MAXLV 3
@@ -804,8 +806,15 @@ b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *opt, cha
         for (int c = 0; c < nc; c++) {
             if (s->ncand == capc) {
                 capc *= 2;
-                s->cand = realloc(s->cand, sizeof(scomp) * (size_t)capc);
-                if (!s->cand) { fprintf(stderr, "b1u: out of memory\n"); exit(1); }
+                scomp *nc2 = realloc(s->cand, sizeof(scomp) * (size_t)capc);
+                if (!nc2) {
+                    snprintf(err, errn, "synth: out of memory indexing corpus subjects");
+                    free(f3);
+                    free(sm);
+                    b1u_synth_free(s);
+                    return NULL;
+                }
+                s->cand = nc2;
             }
             s->cand[s->ncand++] = cs[c];
         }
@@ -875,7 +884,7 @@ static int build(b1u_synth *s, int w, int h, char *err, size_t errn) {
         if (!rc && l == nlv - 1)
             rc = build_program(&L->g, 0, s->o.rounds_cont, s->o.passes, s->o.coherence, s->o.guide_mix, s->o.sharp, s->o.place, s->o.subject, s->o.energy, s->o.anchor, s->o.seed,
                                &L->p_cont, err, errn);
-        L->f = b1u_fabric_new(L->g.W, L->g.Hp * (L->g.K + 1), SYN_PLANES, s->o.threads);
+        L->f = b1u_fabric_new(L->g.W, L->g.Hp * (L->g.K + 1), SYN_PLANES(s->o.energy), s->o.threads);
         b1u_fabric_set_seed(L->f, s->o.seed + (uint64_t)l * 0x9E3779B97F4A7C15ull);
         if (rc) {
             s->built = 1;
@@ -1038,7 +1047,7 @@ static void down_rgb(const uint8_t *src, int w, int h, int sh, uint8_t *dst, int
  * lines) and cel-filled, painted backgrounds are not. Line density, relative to the frame's
  * own median (so a halftone or a busy painting does not read as all subject), widened to
  * cover the fills between the lines. 0 = scenery, 1 = subject. */
-static void subject_map(const uint8_t *rgb, int w, int h, float *out, int fill) {
+static void subject_map(const uint8_t *rgb, int w, int h, float *out) {
     const size_t n = (size_t)w * h;
     float *L = b1u_xmalloc(sizeof(float) * n);
     float *buf = b1u_xmalloc(sizeof(float) * 3 * n);
@@ -1128,6 +1137,58 @@ static float median_of(const float *a, size_t n) {
     return (float)k / 256.0f;
 }
 
+/* How far the picture moved from A to B (pixels): a search over shifts up to M quarter-pixels
+ * on quarter-resolution luminance (weights wt), refined to the pixel at full resolution.
+ * M shrinks to fit small frames; returns 0 (shift 0,0) if it falls below min_m. Shared by the
+ * motion cue of subject maps and the plate's camera follow. */
+static int shift_search(const uint8_t *A, const uint8_t *B, int w, int h, int M, int min_m, const float wt[3], int *sx,
+                        int *sy) {
+    const int q = 4, qw = w / q, qh = h / q;
+    if (M > (qh - 4) / 4) M = (qh - 4) / 4;
+    if (M > (qw - 4) / 4) M = (qw - 4) / 4;
+    *sx = *sy = 0;
+    if (M < min_m) return 0;
+    float *a = b1u_xmalloc(sizeof(float) * (size_t)qw * qh), *b = b1u_xmalloc(sizeof(float) * (size_t)qw * qh);
+    for (int y = 0; y < qh; y++)
+        for (int x = 0; x < qw; x++) {
+            float sa = 0, sb = 0;
+            for (int j = 0; j < q; j++)
+                for (int i = 0; i < q; i++) {
+                    size_t o = ((size_t)(y * q + j) * w + x * q + i) * 3;
+                    sa += wt[0] * A[o] + wt[1] * A[o + 1] + wt[2] * A[o + 2];
+                    sb += wt[0] * B[o] + wt[1] * B[o + 1] + wt[2] * B[o + 2];
+                }
+            a[(size_t)y * qw + x] = sa;
+            b[(size_t)y * qw + x] = sb;
+        }
+    double best = 1e30;
+    int bx = 0, by = 0;
+    for (int dy = -M; dy <= M; dy++)
+        for (int dx = -M; dx <= M; dx++) {
+            double d = 0;
+            for (int y = M; y < qh - M; y += 2)
+                for (int x = M; x < qw - M; x += 2) d += fabsf(a[(size_t)y * qw + x] - b[(size_t)(y + dy) * qw + x + dx]);
+            if (d < best || (d == best && abs(dx) + abs(dy) < abs(bx) + abs(by))) { best = d; bx = dx; by = dy; }
+        }
+    free(a);
+    free(b);
+    int cx0 = bx * q, cy0 = by * q, rx = cx0, ry = cy0, mg = (M + 1) * q;
+    double rb = 1e30;
+    for (int dy = cy0 - q + 1; dy <= cy0 + q - 1; dy++)
+        for (int dx = cx0 - q + 1; dx <= cx0 + q - 1; dx++) {
+            double d = 0;
+            for (int y = mg; y < h - mg; y += 3)
+                for (int x = mg; x < w - mg; x += 3) {
+                    size_t o = ((size_t)y * w + x) * 3, o2 = ((size_t)(y + dy) * w + x + dx) * 3;
+                    d += abs((int)A[o + 1] - (int)B[o2 + 1]) + abs((int)A[o] - (int)B[o2]);
+                }
+            if (d < rb || (d == rb && abs(dx - cx0) + abs(dy - cy0) < abs(rx - cx0) + abs(ry - cy0))) { rb = d; rx = dx; ry = dy; }
+        }
+    *sx = rx;
+    *sy = ry;
+    return 1;
+}
+
 /* Drawn subjects in frame i of a sequence. Three cues, no learned model:
  *  1. ink: line density (subject_map)
  *  2. motion: what still differs from the neighbouring frames of the same source after the
@@ -1140,65 +1201,17 @@ static void subject_map_seq(const uint8_t *frames, const int *src, int N, int i,
     const uint8_t *F = frames + (size_t)i * per;
     const float sc = (float)h / 360.0f;
     float *core = b1u_xmalloc(sizeof(float) * n);
-    subject_map(F, w, h, core, 0);
+    subject_map(F, w, h, core);
     /* motion */
-    const int q = 4, qw = w / q, qh = h / q;
-    int M = 10;
-    if (M > (qh - 4) / 4) M = (qh - 4) / 4;
-    if (M > (qw - 4) / 4) M = (qw - 4) / 4;
     float *res = NULL;
-    if (src && M >= 2) {
-        float *a = b1u_xmalloc(sizeof(float) * (size_t)qw * qh), *bq = b1u_xmalloc(sizeof(float) * (size_t)qw * qh);
+    if (src) {
+        static const float lw[3] = {0.299f, 0.587f, 0.114f};
         for (int dj = -1; dj <= 1; dj += 2) {
             int j = i + dj;
             if (j < 0 || j >= N || src[j] != src[i]) continue;
             const uint8_t *G = frames + (size_t)j * per;
-            for (int y = 0; y < qh; y++)
-                for (int x = 0; x < qw; x++) {
-                    float sa = 0, sb = 0;
-                    for (int yy = 0; yy < q; yy++)
-                        for (int xx = 0; xx < q; xx++) {
-                            size_t o = ((size_t)(y * q + yy) * w + x * q + xx) * 3;
-                            sa += 0.299f * F[o] + 0.587f * F[o + 1] + 0.114f * F[o + 2];
-                            sb += 0.299f * G[o] + 0.587f * G[o + 1] + 0.114f * G[o + 2];
-                        }
-                    a[(size_t)y * qw + x] = sa;
-                    bq[(size_t)y * qw + x] = sb;
-                }
-            double best = 1e30;
-            int bdx = 0, bdy = 0;
-            for (int dy = -M; dy <= M; dy++)
-                for (int dx = -M; dx <= M; dx++) {
-                    double d = 0;
-                    for (int y = M; y < qh - M; y += 2)
-                        for (int x = M; x < qw - M; x += 2) d += fabsf(a[(size_t)y * qw + x] - bq[(size_t)(y + dy) * qw + x + dx]);
-                    if (d < best || (d == best && abs(dx) + abs(dy) < abs(bdx) + abs(bdy))) {
-                        best = d;
-                        bdx = dx;
-                        bdy = dy;
-                    }
-                }
-            /* refine to the pixel at full resolution around the coarse estimate */
-            {
-                int cx0 = bdx * q, cy0 = bdy * q, rx = cx0, ry = cy0, mg = (M + 1) * q;
-                double rb = 1e30;
-                for (int dy = cy0 - q + 1; dy <= cy0 + q - 1; dy++)
-                    for (int dx = cx0 - q + 1; dx <= cx0 + q - 1; dx++) {
-                        double d = 0;
-                        for (int y = mg; y < h - mg; y += 3)
-                            for (int x = mg; x < w - mg; x += 3) {
-                                size_t o = ((size_t)y * w + x) * 3, o2 = ((size_t)(y + dy) * w + x + dx) * 3;
-                                d += abs((int)F[o + 1] - (int)G[o2 + 1]) + abs((int)F[o] - (int)G[o2]);
-                            }
-                        if (d < rb || (d == rb && abs(dx - cx0) + abs(dy - cy0) < abs(rx - cx0) + abs(ry - cy0))) {
-                            rb = d;
-                            rx = dx;
-                            ry = dy;
-                        }
-                    }
-                bdx = rx;
-                bdy = ry;
-            }
+            int bdx, bdy;
+            if (!shift_search(F, G, w, h, 10, 2, lw, &bdx, &bdy)) continue;
             float *r = b1u_xmalloc(sizeof(float) * n);
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++) {
@@ -1214,8 +1227,6 @@ static void subject_map_seq(const uint8_t *frames, const int *src, int N, int i,
                 free(r);
             }
         }
-        free(a);
-        free(bq);
     }
     if (res) {
         box1(res, w, h, (int)(4 * sc + 0.5f) < 1 ? 1 : (int)(4 * sc + 0.5f), 2);
@@ -1310,14 +1321,16 @@ static void write_slot(b1u_synth *s, int k, const uint8_t *full, const float *sf
         down_map(sfull, s->W, s->H, s->nlv - 1 - l, smap, g->W, g->H);
         for (int y = 0; y < g->H; y++)
             memcpy(L->f->planes[PL_SUBJ] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
-        energy(img, g->W, g->H, L->blur, smap);
-        for (int y = 0; y < g->H; y++) {
-            memcpy(L->f->planes[PL_ENE] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
-            if (bs)
-                for (int x = 0; x < g->W; x++) {
-                    bs->esum[l] += smap[(size_t)y * g->W + x];
-                    bs->esq[l] += (double)smap[(size_t)y * g->W + x] * smap[(size_t)y * g->W + x];
-                }
+        if (s->o.energy > 0) {
+            energy(img, g->W, g->H, L->blur, smap);
+            for (int y = 0; y < g->H; y++) {
+                memcpy(L->f->planes[PL_ENE] + ((size_t)(k + 1) * g->Hp + y) * g->W, smap + (size_t)y * g->W, sizeof(float) * g->W);
+                if (bs)
+                    for (int x = 0; x < g->W; x++) {
+                        bs->esum[l] += smap[(size_t)y * g->W + x];
+                        bs->esq[l] += (double)smap[(size_t)y * g->W + x] * smap[(size_t)y * g->W + x];
+                    }
+            }
         }
         features(img, g->W, g->H, s->o.chroma, f3);
         lowpass(f3, g->W, g->H, L->blur);
@@ -1351,9 +1364,11 @@ static void scale_slot(b1u_synth *s, int l, int k) {
         float *P = L->f->planes[PL_FEA + c] + off;
         for (size_t i = 0; i < n; i++) P[i] *= sw;
     }
-    const float ew = sqrtf(s->o.energy) / L->ees;
-    float *P = L->f->planes[PL_ENE] + off;
-    for (size_t i = 0; i < n; i++) P[i] = (P[i] - L->eem) * ew;
+    if (s->o.energy > 0) {
+        const float ew = sqrtf(s->o.energy) / L->ees;
+        float *P = L->f->planes[PL_ENE] + off;
+        for (size_t i = 0; i < n; i++) P[i] = (P[i] - L->eem) * ew;
+    }
 }
 
 /* the aligned corpus characters: band images and maps at full resolution, kept so the guide
@@ -1413,50 +1428,8 @@ static void stack_corpus(b1u_synth *s) {
 /* how far the picture moved between two frames (pixels, b relative to a): quarter-resolution
  * search, refined to the pixel */
 static void image_shift(const uint8_t *A, const uint8_t *B, int w, int h, int *sx, int *sy) {
-    const int q = 4, qw = w / q, qh = h / q;
-    int M = 8;
-    if (M > (qh - 4) / 4) M = (qh - 4) / 4;
-    if (M > (qw - 4) / 4) M = (qw - 4) / 4;
-    *sx = *sy = 0;
-    if (M < 1) return;
-    float *a = b1u_xmalloc(sizeof(float) * (size_t)qw * qh), *b = b1u_xmalloc(sizeof(float) * (size_t)qw * qh);
-    for (int y = 0; y < qh; y++)
-        for (int x = 0; x < qw; x++) {
-            float sa = 0, sb = 0;
-            for (int j = 0; j < q; j++)
-                for (int i = 0; i < q; i++) {
-                    size_t o = ((size_t)(y * q + j) * w + x * q + i) * 3;
-                    sa += A[o] + 2 * A[o + 1] + A[o + 2];
-                    sb += B[o] + 2 * B[o + 1] + B[o + 2];
-                }
-            a[(size_t)y * qw + x] = sa;
-            b[(size_t)y * qw + x] = sb;
-        }
-    double best = 1e30;
-    int bx = 0, by = 0;
-    for (int dy = -M; dy <= M; dy++)
-        for (int dx = -M; dx <= M; dx++) {
-            double d = 0;
-            for (int y = M; y < qh - M; y += 2)
-                for (int x = M; x < qw - M; x += 2) d += fabsf(a[(size_t)y * qw + x] - b[(size_t)(y + dy) * qw + x + dx]);
-            if (d < best || (d == best && abs(dx) + abs(dy) < abs(bx) + abs(by))) { best = d; bx = dx; by = dy; }
-        }
-    free(a);
-    free(b);
-    int cx0 = bx * q, cy0 = by * q, rx = cx0, ry = cy0, mg = (M + 1) * q;
-    double rb = 1e30;
-    for (int dy = cy0 - q + 1; dy <= cy0 + q - 1; dy++)
-        for (int dx = cx0 - q + 1; dx <= cx0 + q - 1; dx++) {
-            double d = 0;
-            for (int y = mg; y < h - mg; y += 3)
-                for (int x = mg; x < w - mg; x += 3) {
-                    size_t o = ((size_t)y * w + x) * 3, o2 = ((size_t)(y + dy) * w + x + dx) * 3;
-                    d += abs((int)A[o + 1] - (int)B[o2 + 1]) + abs((int)A[o] - (int)B[o2]);
-                }
-            if (d < rb || (d == rb && abs(dx - cx0) + abs(dy - cy0) < abs(rx - cx0) + abs(ry - cy0))) { rb = d; rx = dx; ry = dy; }
-        }
-    *sx = rx;
-    *sy = ry;
+    static const float wt[3] = {1.0f, 2.0f, 1.0f};
+    shift_search(A, B, w, h, 8, 1, wt, sx, sy);
 }
 
 /* background plate: the world band the shot ranked first, without its own characters, laid
@@ -1669,8 +1642,8 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
         }
     }
     float *sm = b1u_xmalloc(sizeof(float) * n);
-    energy(img, g->W, g->H, L->blur, sm);
-    {
+    if (s->o.energy > 0) {
+        energy(img, g->W, g->H, L->blur, sm);
         double a = 0, q = 0;
         for (size_t i = 0; i < n; i++) {
             a += sm[i];
@@ -1825,7 +1798,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     }
     float *gsubj = b1u_xmalloc(sizeof(float) * n);
     if (subject) memcpy(gsubj, subject, sizeof(float) * n);
-    else subject_map(guide, w, h, gsubj, 0);
+    else subject_map(guide, w, h, gsubj);
     float *gf = b1u_xmalloc(sizeof(float) * 3 * n);
     features(guide, w, h, s->o.chroma, gf);
     uint8_t *gcomp = NULL;
@@ -2157,20 +2130,23 @@ static int near_dup(const fbuf *fb, const uint8_t *img, int from) {
     return d / (double)(cnt ? cnt : 1) < 2.5;
 }
 
-static void push(fbuf *fb, const uint8_t *img, int file, int ms) {
+/* append a frame; -1 when memory runs out (the buffer stays valid with what it had) */
+static int push(fbuf *fb, const uint8_t *img, int file, int ms) {
     if (fb->n == fb->cap) {
-        fb->cap = fb->cap ? fb->cap * 2 : 64;
-        fb->px = realloc(fb->px, fb->fsz * (size_t)fb->cap);
-        fb->src = realloc(fb->src, sizeof(int32_t) * 2 * (size_t)fb->cap);
-        if (!fb->px || !fb->src) {
-            fprintf(stderr, "b1u: out of memory\n");
-            exit(1);
-        }
+        int cap = fb->cap ? fb->cap * 2 : 64;
+        uint8_t *px = realloc(fb->px, fb->fsz * (size_t)cap);
+        if (!px) return -1;
+        fb->px = px;
+        int32_t *sr = realloc(fb->src, sizeof(int32_t) * 2 * (size_t)cap);
+        if (!sr) return -1;
+        fb->src = sr;
+        fb->cap = cap;
     }
     memcpy(fb->px + (size_t)fb->n * fb->fsz, img, fb->fsz);
     fb->src[fb->n * 2] = file;
     fb->src[fb->n * 2 + 1] = ms;
     fb->n++;
+    return 0;
 }
 
 int b1u_corpus_learn(const char *const *paths, const char *const *tags, int npaths, int w, int h, float every,
@@ -2207,7 +2183,10 @@ int b1u_corpus_learn(const char *const *paths, const char *const *tags, int npat
             }
             cover_resize(rgba, iw, ih, 4, img, w, h);
             free(rgba);
-            push(&fb, img, fi, 0);
+            if (push(&fb, img, fi, 0)) {
+                snprintf(err, errn, "learn: out of memory after %d frames", fb.n);
+                goto fail;
+            }
         } else {
             int still = ieq(e, "jpg") || ieq(e, "jpeg") || ieq(e, "webp") || ieq(e, "bmp");
             char q[4200], cmd[4600];
@@ -2228,7 +2207,11 @@ int b1u_corpus_learn(const char *const *paths, const char *const *tags, int npat
             int idx = 0, got = 0;
             while (fread(img, 1, fb.fsz, pp) == fb.fsz) {
                 got++;
-                if (fb.n < max_frames && !near_dup(&fb, img, from)) push(&fb, img, fi, (int)lrint(idx * every * 1000.0));
+                if (fb.n < max_frames && !near_dup(&fb, img, from) && push(&fb, img, fi, (int)lrint(idx * every * 1000.0))) {
+                    pclose(pp);
+                    snprintf(err, errn, "learn: out of memory after %d frames", fb.n);
+                    goto fail;
+                }
                 idx++;
             }
             int st = pclose(pp);

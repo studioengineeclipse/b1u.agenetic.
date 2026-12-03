@@ -89,6 +89,8 @@ The memory-stack planes are laid out as follows:
 | 12 | match error | — |
 | 13–15 | the generated pixels | — |
 | 16 | the guide's subject mask | the corpus subject map |
+| 17 | which aligned character slot an atom starts on | — |
+| 18 | texture energy (only when `--energy` > 0) | texture energy |
 
 ### Choosing the frames
 
