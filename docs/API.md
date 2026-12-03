@@ -89,11 +89,35 @@ A client built on it fails loudly on drift instead of misreading a response. The
 suite runs `tools/api/contract.test.ts` against a live server; the checks include
 byte-identical PNGs for identical requests.
 
+**A request is the CLI render with the same arguments.** `GET /frame.png?prompt=P&seed=S&t=T&w=W&h=H`
+on a server started with options X has the same pixels as `b1u render P --seed S -t T -w W -h H X`.
+That covers a server with a corpus too, and stills that come after other requests. Three
+things make it hold:
+
+- A still at time t is frame `b1u_engine_frame_at(t)`, which is t times the scene's own fps.
+- With a corpus, each request seeds the shared synthesiser's search with its own seed
+  (`b1u_synth_set_seed`, `b1u_synth_seed_for`).
+- An omitted `seed` is 0, which is the CLI's default.
+
+The integration suite checks this pixel for pixel. Each case it covers once diverged: a 24 fps
+scene rendered frame 30, the server's start-up seed replaced the request's, and the default seed
+was 1.
+
+The PHP client `tools/api-php/B1UClient.php` (PHP 8.1+, core only) speaks the same contract.
+Its test, `tools/api-php/contract_test.php`, checks three things:
+
+- Its endpoint table equals the TypeScript one, so the two clients cannot drift apart.
+- Stills over HTTP equal CLI stills. It compares the pixels, not the file bytes, because CLI
+  PNGs carry provenance text chunks.
+- B1U's PNGs decode with a decoder written from the PNG specification, independently of B1U's
+  encoder. The decoder checks every chunk's CRC and undoes all five row filters, and is itself
+  cross-checked against libpng (GD) when PHP has it.
+
 | endpoint | returns |
 |---|---|
 | `GET /` | web studio |
 | `GET /stream?prompt=&seed=&w=&h=&fps=` | live MJPEG with dynamic resolution; each part carries `X-B1U-Time` and `X-B1U-Fabric` |
-| `GET /frame.png`, `/frame.jpg?prompt=&t=` | one frame |
+| `GET /frame.png`, `/frame.jpg?prompt=&seed=&t=` | one frame: the CLI's still for the same arguments (`seed` defaults to 0, as in the CLI) |
 | `GET /video.avi?prompt=&dur=&fps=` | MJPEG + PCM AVI |
 | `GET /video.gif?prompt=&dur=` | animated GIF |
 | `GET /audio.wav?prompt=&dur=` | music + foley |

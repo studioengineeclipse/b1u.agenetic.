@@ -68,6 +68,17 @@ if command -v curl >/dev/null 2>&1; then
     else
         echo "  (tsc/node not found: API contract skipped)"
     fi
+    if command -v php >/dev/null 2>&1; then
+        # the PHP client, and the same request over HTTP and through the CLI (same corpus options)
+        if B1U_BIN="$B" TMPDIR="$OUT" timeout 600 php tools/api-php/contract_test.php "http://127.0.0.1:$PORT" \
+               --corpus "$OUT/c.b1w" --k 2 --grade 0 >"$OUT/php.log" 2>&1; then
+            ok "PHP client: same contract as TypeScript; HTTP stills = CLI stills, pixel for pixel ($(grep -c '  ok ' "$OUT/php.log") checks)"
+        else
+            bad "PHP client / HTTP = CLI"; grep -E "FAIL|Fatal|error" "$OUT/php.log" | sed 's/^/       /' | head -5
+        fi
+    else
+        echo "  (php not found: PHP client skipped)"
+    fi
     if command -v node >/dev/null 2>&1 && node -e "require('playwright')" >/dev/null 2>&1; then
         if timeout 600 node tests/js/studio.test.js "http://127.0.0.1:$PORT" >"$OUT/studio.log" 2>&1; then
             ok "studio JavaScript works in a real browser ($(grep -c '  ok ' "$OUT/studio.log") checks, no page errors)"

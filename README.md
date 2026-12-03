@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 494 unit/property + 68 end-to-end + 14 C++ SDK checks
+make test            # 501 unit/property + 69 end-to-end + 16 C++ SDK checks
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
@@ -330,6 +330,7 @@ tools/eval/      evaluation gate (Python): metrics, baseline, regression check
 tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
 tools/farm/      render farm (Go, stdlib only): shards a video across processes, bit-identical
 tools/api/       the HTTP API as a typed contract + client (TypeScript), with a contract test
+tools/api-php/   the HTTP API client for PHP (same contract), with an independent PNG decoder
 tools/scene-dsl/ compose .b1s scenes in code (Ruby): named materials, loops, overrides
 include/b1u/b1u.hpp  C++ SDK (header-only RAII; tests in tests/cpp)
 tests/js/        browser test of the live studio's JavaScript (Playwright, headless Chromium)
