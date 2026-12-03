@@ -90,7 +90,8 @@ The memory-stack planes are laid out as follows:
 | 13–15 | the generated pixels | — |
 | 16 | the guide's subject mask | the corpus subject map |
 | 17 | which aligned character slot an atom starts on | — |
-| 18 | texture energy (only when `--energy` > 0) | texture energy |
+| 18 | per-atom guide weight (low in plate holes) | — |
+| 19 | texture energy (only when `--energy` > 0) | texture energy |
 
 ### Choosing the frames
 
@@ -162,6 +163,20 @@ subject coverage, with its own characters masked out) is laid under the guide at
 B1U's flat guide geometry. In video the plate pans with B1U's camera, following the guide's
 measured shift between frames. `--plate v` sets the strength (0 turns the plate off), and
 `--plate auto` restores the default.
+
+**Plate holes.** Where the plate's own frame had characters, the plate is masked out and
+B1U's guide shows through. That guide is often flat geometry, such as an object with no
+corpus counterpart, so the guide term is down-weighted there (plane 18). The world in the
+holes is then synthesised from the corpus by coherence with its surroundings, as in
+PatchMatch inpainting. On the fight benchmark this halves the patch error (0.0250 → 0.0123)
+and lowers flicker (12.39 → 11.88), with no regression on any case.
+
+Two alternatives were rejected by the evaluation gate:
+
+- Filling the holes with a smooth push-pull fill improved the fight more (8.57 flicker, 2 jumps).
+  But when corpus subject maps mark large false regions, as B1U's own outlined foliage does, the
+  fill replaces real background with smooth colour, and the synthetic character case regressed.
+- Mosaicking the holes from other world frames brought in their characters' remnants.
 
 ### Video
 

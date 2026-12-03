@@ -5,6 +5,8 @@
    "w": 320, "h": 180, "t": 1.0, "args": ["--k", "2"]},
   {"name": "syn-video", "kind": "video", "corpus": "@synthetic", "prompt": "a forest glade with old ruins",
    "w": 192, "h": 108, "d": 1.0, "fps": 8, "args": ["--k", "2"]},
+  {"name": "syn-chars", "kind": "video", "corpus": "@synthetic-chars", "prompt": "a girl in a red kimono standing in a forest",
+   "w": 320, "h": 180, "d": 1.0, "fps": 8, "args": ["--k", "3"]},
   {"name": "forest-540", "kind": "render", "corpus": "$B1U_EVAL_CORPORA/forest540.b1w",
    "prompt": "a forest path with old stone ruins and god rays", "w": 960, "h": 540, "t": 0},
   {"name": "fight-360", "kind": "video", "corpus": "$B1U_EVAL_CORPORA/chars360.b1w",

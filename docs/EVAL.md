@@ -14,8 +14,11 @@ python3 tools/eval/b1u_eval.py bless                   # accept the current outp
 
 Cases are defined in `tools/eval/cases.json`.
 
-**Synthetic cases** (`syn-still`, `syn-video`) learn their corpus from two B1U renders, so
-they run anywhere. The integration suite checks them.
+**Synthetic cases** learn their corpus from B1U renders, so they run anywhere:
+
+- `syn-still` and `syn-video` use scenery only. The integration suite checks them.
+- `syn-chars` also includes B1U-drawn characters, so it exercises character slots,
+  compositing and the plate.
 
 **Private-corpus cases** (`forest-540`, `fight-360`) run when `B1U_EVAL_CORPORA` points at
 the corpora. Each corpus is identified by its pack seal (SHA-256). A baseline applies only

@@ -1,56 +1,71 @@
 {
  "cases": {
   "fight-360": {
-   "coherence": 43.3,
+   "coherence": 44.9,
    "corpus_seal": "247ba170d1096448f97ee2f42cf1abb87017ce9b06fd24fef0826878c92ab476",
-   "detail": 3.3842,
-   "digest": "991c4a3327f029775679db33e10b9c150f045a61d39c736e50568999ddcb84c6",
-   "flicker_max": 25.0559,
-   "flicker_mean": 13.2813,
-   "flicker_median": 12.3901,
+   "detail": 3.277,
+   "digest": "3106fae890275a06b79353d269d64266b9ea638b6af143feb655022df698ab57",
+   "flicker_max": 24.4774,
+   "flicker_mean": 12.8417,
+   "flicker_median": 11.8755,
    "frames": 96,
    "jumps": 10,
-   "patch_error": 0.02504,
+   "patch_error": 0.01232,
    "peak_rss_mb": 363.2,
    "status": "MEASURED",
-   "wall_s": 152.36
+   "wall_s": 144.88
   },
   "forest-540": {
    "coherence": 52.5,
    "corpus_seal": "353aa5ac2f5b15da8071a98db5a4d10bbd54974d3515d0d59c657805bc96236b",
-   "detail": 4.082,
-   "digest": "e8cbfffcdc4de5e672d0cf47ee71d3e9c8b6585eb2ea5bd52dcff156bb3c06a0",
+   "detail": 4.0828,
+   "digest": "9657fc21db6e21724a44b353c2bd8f0ad9643a79b72933155c4cd26c7c8ae25d",
    "frames": 1,
    "patch_error": 0.02103,
-   "peak_rss_mb": 350.3,
+   "peak_rss_mb": 328.9,
    "status": "MEASURED",
-   "wall_s": 5.08
+   "wall_s": 4.44
+  },
+  "syn-chars": {
+   "coherence": 62.7,
+   "corpus_seal": "34c62f679e5765f20142497aaea058aa6c53c32df9133bba3f941c638ec4ed0b",
+   "detail": 17.3807,
+   "digest": "fe2207b860b408ae0032e0d8f9bf84477fbbe1cca9fe2923e136236787125493",
+   "flicker_max": 6.931,
+   "flicker_mean": 2.5406,
+   "flicker_median": 1.5299,
+   "frames": 8,
+   "jumps": 0,
+   "patch_error": 0.04245,
+   "peak_rss_mb": 39.6,
+   "status": "MEASURED",
+   "wall_s": 2.01
   },
   "syn-still": {
    "coherence": 33.6,
    "corpus_seal": "f518bff3e9fc0f79a16efebb5906ca27213b4c261ecd68b4bba96278c61e7313",
-   "detail": 17.5264,
-   "digest": "57b0b5300e4c29787f3746ac930dfa53b96ea48be6ec704d4425bc3ff77dc8a0",
+   "detail": 17.5271,
+   "digest": "3db27d3c26fa3b88eaa4c10ee01b0b5806799eec2fbf85a14150cdaef00372e9",
    "frames": 1,
    "patch_error": 0.0959,
-   "peak_rss_mb": 33.0,
+   "peak_rss_mb": 33.8,
    "status": "MEASURED",
-   "wall_s": 0.43
+   "wall_s": 0.32
   },
   "syn-video": {
-   "coherence": 53.4,
+   "coherence": 53.5,
    "corpus_seal": "f518bff3e9fc0f79a16efebb5906ca27213b4c261ecd68b4bba96278c61e7313",
-   "detail": 21.3915,
-   "digest": "e51eaa41fc9e35fcbce3aca703078a235620ecf7387a626d19bc4a80d208a2e1",
-   "flicker_max": 4.7739,
-   "flicker_mean": 2.6649,
-   "flicker_median": 2.2305,
+   "detail": 21.4296,
+   "digest": "f7191ab26ef679d9fb0895dbdb4bce1c6dafaa4f58624b8f5539ea85c5daf56d",
+   "flicker_max": 4.7944,
+   "flicker_mean": 2.673,
+   "flicker_median": 2.2098,
    "frames": 8,
    "jumps": 0,
-   "patch_error": 0.0999,
-   "peak_rss_mb": 35.8,
+   "patch_error": 0.09965,
+   "peak_rss_mb": 36.7,
    "status": "MEASURED",
-   "wall_s": 0.95
+   "wall_s": 0.71
   }
  },
  "note": "blessed with tools/eval/b1u_eval.py bless; a case gates only against the corpus it was measured on"

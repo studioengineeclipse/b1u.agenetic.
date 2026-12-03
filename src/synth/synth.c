@@ -29,8 +29,8 @@
 #define FREE(...) do { int _r[] = {__VA_ARGS__}; for (size_t _i = 0; _i < sizeof _r / sizeof _r[0]; _i++) cg_f(b, _r[_i]); } while (0)
 
 /* PL_ENE exists only when the texture-energy term is on (it is the last plane) */
-enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, PL_PREF = 17, PL_ENE = 18 };
-#define SYN_PLANES(energy) ((energy) > 0 ? 19 : 18)
+enum { PL_COL = 0, PL_FEA = 3, PL_NA = 6, PL_NB = 9, PL_ERR = 12, PL_OUT = 13, PL_SUBJ = 16, PL_PREF = 17, PL_GW = 18, PL_ENE = 19 };
+#define SYN_PLANES(energy) ((energy) > 0 ? 20 : 19)
 #define MAXK 16
 #define U_SUBJ_SLOT B1U_U_P0 /* first stacked slot holding an aligned subject (1e6: none) */
 /* guide term: the layout, compared on low-passed features at 5 sparse taps */
@@ -76,7 +76,7 @@ static void clamp_cand(b1u_pb *b, const sgeo *g, int ck, int cx, int cy) {
 /* distance between the output atom's patch and corpus patch (k, cx, cy):
  *   guide term   |guide low-pass - corpus low-pass|^2 at GTAPS (features are pre-weighted)
  *   texture term |current output - corpus pixels|^2 at TTAPS (tp == NULL: not yet) */
-typedef struct { int px, py, gs, ge; float ly, lx, subj, anchor, hh; } place_t;
+typedef struct { int px, py, gs, ge, gw; float ly, lx, subj, anchor, hh; } place_t;
 static int patch_dist(b1u_pb *b, const sgeo *g, const int *gp, const int *tp, const place_t *pl, int k, int cx, int cy) {
     const float band = (float)g->Hp * (float)g->W;
     int base = cg3(b, OP_(MAD), cy, C(g->W), cx);
@@ -118,14 +118,21 @@ static int patch_dist(b1u_pb *b, const sgeo *g, const int *gp, const int *tp, co
         cg_op(b, OP_(MUL), e, e, e, 0);
         cg_op(b, OP_(MAD), acc, e, C(pl->subj), acc);
     }
+    /* guide term, weighted per atom: where the guide cannot be trusted (a hole in the plate,
+     * over B1U's own flat geometry) the world is synthesised from the corpus by coherence
+     * with its surroundings, as in PatchMatch inpainting */
+    int ga = cg_r(b);
+    cg_op(b, OP_(MOV), ga, C(0), 0, 0);
     for (int j = 0; j < NGT; j++) {
         cg_op(b, OP_(ADD), idx, base, C(band + (float)(GTAPS[j][1] * g->W + GTAPS[j][0])), 0);
         for (int c = 0; c < 3; c++) {
             cg_op(b, OP_(GATHER), e, PL_FEA + c, idx, 0);
             cg_op(b, OP_(SUB), e, e, gp[j * 3 + c], 0);
-            cg_op(b, OP_(MAD), acc, e, e, acc);
+            cg_op(b, OP_(MAD), ga, e, e, ga);
         }
     }
+    cg_op(b, OP_(MAD), acc, ga, pl->gw, acc);
+    cg_f(b, ga);
     if (tp)
         for (int j = 0; j < NTT; j++) {
             cg_op(b, OP_(ADD), idx, base, C(band + (float)(TTAPS[j][1] * g->W + TTAPS[j][0])), 0);
@@ -195,13 +202,14 @@ static void pass_iter(b1u_pb *b, const sgeo *g, int src, int dst, int s, int pi,
     int px, py;
     atom_xy(b, &px, &py);
     const float hh = 0.5f * (float)g->H;
-    int gs = cg_r(b), ge = -1;
+    int gs = cg_r(b), ge = -1, gwr = cg_r(b);
     cg_op(b, OP_(LDP), gs, PL_SUBJ, 0, 0);
+    cg_op(b, OP_(LDP), gwr, PL_GW, 0, 0);
     if (energy > 0) {
         ge = cg_r(b);
         cg_op(b, OP_(LDP), ge, PL_ENE, 0, 0);
     }
-    place_t PL = {px, py, gs, ge, place / (hh * hh), 0.25f * place / (hh * hh), rar, anchor, hh};
+    place_t PL = {px, py, gs, ge, gwr, place / (hh * hh), 0.25f * place / (hh * hh), rar, anchor, hh};
     int gp[NGT * 3], tp[NTT * 3];
     for (int j = 0; j < NGT; j++)
         for (int c = 0; c < 3; c++) {
@@ -1467,7 +1475,7 @@ static void make_plate(b1u_synth *s) {
     s->pox = s->poy = 0;
 }
 
-static void plate_under(const b1u_synth *s, uint8_t *g, float *wout) {
+static void plate_under(const b1u_synth *s, uint8_t *g, float *wout, float *hole) {
     const int w = s->W, h = s->H;
     const float pw = s->plate_w;
     for (int y = 0; y < h; y++)
@@ -1477,7 +1485,9 @@ static void plate_under(const b1u_synth *s, uint8_t *g, float *wout) {
             py = py < 0 ? 0 : py >= h ? h - 1 : py;
             size_t i = (size_t)y * w + x, j = (size_t)py * w + px;
             float sj = s->plate_subj[j] * 3.0f;
-            float a = pw * (1.0f - (sj > 1 ? 1 : sj));
+            sj = sj > 1 ? 1 : sj;
+            hole[i] = sj; /* the plate had a character here: no trustworthy guide below */
+            float a = pw * (1.0f - sj);
             if (a <= 0) continue;
             for (int c = 0; c < 3; c++) g[i * 3 + c] = (uint8_t)(g[i * 3 + c] + (s->plate[j * 3 + c] - g[i * 3 + c]) * a + 0.5f);
             if (a > wout[i]) wout[i] = a;
@@ -1599,7 +1609,8 @@ static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsub
 
 /* the guide at one level, in the corpus's tonal language: luminance matched in mean and
  * spread, colour moved halfway (the shot's own light comes back in the final grade) */
-static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *gsubj, const float *cwgt, int shot) {
+static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *gsubj, const float *cwgt, const float *gwmap,
+                       int shot) {
     slevel *L = &s->lv[l];
     const sgeo *g = &L->g;
     const size_t n = (size_t)g->W * g->H;
@@ -1670,6 +1681,14 @@ static void load_guide(b1u_synth *s, int l, const uint8_t *guide, const float *g
     for (int y = 0; y < g->Hp; y++) {
         int sy = y < g->H ? y : g->H - 1;
         memcpy(L->f->planes[PL_SUBJ] + (size_t)y * g->W, sm + (size_t)sy * g->W, sizeof(float) * g->W);
+    }
+    if (gwmap) down_map(gwmap, s->W, s->H, s->nlv - 1 - l, sm, g->W, g->H);
+    for (int y = 0; y < g->Hp; y++) {
+        int sy = y < g->H ? y : g->H - 1;
+        float *row = L->f->planes[PL_GW] + (size_t)y * g->W;
+        if (gwmap) memcpy(row, sm + (size_t)sy * g->W, sizeof(float) * g->W);
+        else
+            for (int x = 0; x < g->W; x++) row[x] = 1.0f;
     }
     /* preferred slot: the first slot aligned to the figure whose box holds the atom */
     const float scl = (float)g->W / (float)s->W;
@@ -1813,6 +1832,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     features(guide, w, h, s->o.chroma, gf);
     uint8_t *gcomp = NULL;
     float *cwgt = NULL; /* where the guide already is corpus material (composited characters) */
+    float *gwmap = NULL; /* per-atom guide weight (NULL: 1 everywhere) */
     if (shot) {
         float gd[DESC_N];
         descriptor(gf, w, h, gd);
@@ -1865,8 +1885,14 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
             float *w2 = b1u_xcalloc(n, sizeof(float));
             uint8_t *pg = b1u_xmalloc(n * 3);
             memcpy(pg, guide, n * 3);
-            plate_under(s, pg, w2);
+            float *hole = b1u_xcalloc(n, sizeof(float));
+            plate_under(s, pg, w2, hole);
             composite_guide(s, pg, gsubj, gcomp, sc2, cwgt);
+            /* guide weight: plate holes not covered by a composited character are filled from
+             * the corpus by coherence rather than steered by B1U's flat geometry */
+            gwmap = b1u_xmalloc(sizeof(float) * n);
+            for (size_t i = 0; i < n; i++) gwmap[i] = 1.0f - 0.85f * hole[i] * (1.0f - cwgt[i]);
+            free(hole);
             for (size_t i = 0; i < n; i++) cwgt[i] = fmaxf(cwgt[i], w2[i]);
             free(pg);
             free(w2);
@@ -1880,7 +1906,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     int first = shot ? 0 : s->nlv - 1;
     for (int l = first; l < s->nlv; l++) {
         slevel *L = &s->lv[l];
-        load_guide(s, l, guide, gsubj, cwgt, shot);
+        load_guide(s, l, guide, gsubj, cwgt, gwmap, shot);
         L->f->uniforms[B1U_U_FRAME] = (float)(shot ? 0 : s->last_frame + 1);
         L->f->uniforms[U_SUBJ_SLOT] = s->nsubj ? (float)(s->o.k - s->nsubj) : 1e6f;
         L->f->uniforms[B1U_U_WIDTH] = (float)L->g.W;
@@ -1891,6 +1917,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
             free(gf);
             free(gcomp);
             free(cwgt);
+            free(gwmap);
             return -1;
         }
         ops += L->f->stat_lane_ops;
@@ -1954,6 +1981,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     free(gf);
     free(gcomp);
     free(cwgt);
+    free(gwmap);
     const char *dbg = getenv("B1U_SYNTH_DEBUG");
     if (dbg && *dbg) debug_dump(s, dbg);
     return 0;

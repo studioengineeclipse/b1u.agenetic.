@@ -67,23 +67,37 @@ def run_child(cmd, log):
     return os.waitstatus_to_exitcode(status), time.time() - t0, ru.ru_maxrss / 1024.0
 
 
-def synthetic_corpus(b1u, work):
-    """a corpus made from two B1U renders, captioned; deterministic"""
-    out = os.path.join(work, "synthetic.b1w")
+SYNTHETIC = {
+    # scenery only
+    "@synthetic": [("a forest path with stone ruins anime", "forest ruins path stone trees"),
+                   ("snowy mountains at dawn", "mountains snow lake")],
+    # scenery plus B1U-drawn characters (inked, so the subject maps find them): exercises
+    # character slots, compositing and the clean plate without any private material
+    "@synthetic-chars": [("a forest path with stone ruins anime", "forest ruins path stone trees"),
+                         ("a girl in a red kimono standing in a forest", "girl red kimono forest"),
+                         ("a boy in a blue jacket standing in a forest", "boy blue jacket forest")],
+}
+
+
+def synthetic_corpus(b1u, work, which="@synthetic"):
+    """a corpus made from B1U renders, captioned; deterministic"""
+    out = os.path.join(work, which.strip("@") + ".b1w")
     if os.path.exists(out):
         return out
-    srcs = [("a forest path with stone ruins anime", "forest ruins path stone trees"),
-            ("snowy mountains at dawn", "mountains snow lake")]
+    srcs = SYNTHETIC[which]
     args = [b1u, "learn"]
     for i, (prompt, tags) in enumerate(srcs):
-        png = os.path.join(work, "src%d.png" % i)
+        # the scenery corpus keeps its original file names: learn records them in the pack,
+        # so renaming would change the corpus seal and orphan its baseline
+        stem = "src%d" % i if which == "@synthetic" else "%s-src%d" % (which.strip("@"), i)
+        png = os.path.join(work, stem + ".png")
         rc, _, _ = run_child([b1u, "render", prompt, "-w", "320", "-h", "180", "--seed", str(11 + i), "-o", png],
-                             os.path.join(work, "src%d.log" % i))
+                             os.path.join(work, stem + ".log"))
         if rc != 0:
             raise RuntimeError("could not render synthetic corpus source %d" % i)
         args += [png, "--tags", tags]
     args += ["-w", "320", "-h", "180", "-o", out]
-    rc, _, _ = run_child(args, os.path.join(work, "learn.log"))
+    rc, _, _ = run_child(args, os.path.join(work, which.strip("@") + "-learn.log"))
     if rc != 0:
         raise RuntimeError("could not learn the synthetic corpus")
     return out
@@ -113,8 +127,8 @@ SYNTH_RE = re.compile(r"synth: ([\d.]+) ms, ([\d.]+) G lane-ops, mean patch erro
 
 def run_case(case, b1u, work):
     corpus = case["corpus"]
-    if corpus == "@synthetic":
-        corpus = synthetic_corpus(b1u, work)
+    if corpus in SYNTHETIC:
+        corpus = synthetic_corpus(b1u, work, corpus)
     else:
         corpus = os.path.expandvars(corpus)
         if "$" in corpus or not os.path.exists(corpus):
