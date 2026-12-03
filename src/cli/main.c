@@ -35,8 +35,7 @@ typedef struct {
     int px, py, limit;
     const char *corpus;     /* SYNTH: learned corpus pack */
     const char *guide_out;  /* SYNTH: also save the guide frame */
-    int synth_k, synth_iters, synth_blur;
-    float synth_mix, synth_coh, synth_struct, synth_place, synth_sharp, synth_rar, synth_chroma, synth_grade, synth_energy, synth_anchor, synth_plate;
+    b1u_synth_opts so;      /* SYNTH options, from the library defaults; flags set them as given */
 } opts;
 
 static void usage(void) {
@@ -68,10 +67,21 @@ static void usage(void) {
             "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
             "params: --params p.b1w  --param name=v[,v,v,v] (repeatable)\n"
             "synth:  --corpus c.b1w [--k N] [--iters rounds] [--structure v] [--blur px] [--coherence v]\n"
-            "        [--place v] [--subject v] [--chroma v] [--energy v] [--anchor v] [--plate v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
+            "        [--place v] [--subject v] [--chroma v] [--energy v] [--anchor v] [--plate auto|v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
             "        generate the final pixels from a learned corpus (render, video, serve)\n"
             "debug:  --dump-planes prefix | --dump-tensors f.b1w (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
+}
+
+/* a numeric option value: the whole string must be a number within [lo, hi] */
+static float num(const char *flag, const char *v, float lo, float hi) {
+    char *end;
+    float x = strtof(v, &end);
+    if (end == v || *end || !(x >= lo && x <= hi)) {
+        fprintf(stderr, "b1u: %s expects a number in [%g, %g], got '%s'\n", flag, (double)lo, (double)hi, v);
+        exit(2);
+    }
+    return x;
 }
 
 static int parse(int argc, char **argv, int start, opts *o) {
@@ -103,20 +113,23 @@ static int parse(int argc, char **argv, int start, opts *o) {
         } else if (!strcmp(a, "--limit")) o->limit = atoi(NEXT());
         else if (!strcmp(a, "--corpus")) o->corpus = NEXT();
         else if (!strcmp(a, "--guide")) o->guide_out = NEXT();
-        else if (!strcmp(a, "--k")) o->synth_k = atoi(NEXT());
-        else if (!strcmp(a, "--iters")) o->synth_iters = atoi(NEXT());
-        else if (!strcmp(a, "--synth-mix")) o->synth_mix = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--coherence")) o->synth_coh = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--structure")) o->synth_struct = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--blur")) o->synth_blur = atoi(NEXT());
-        else if (!strcmp(a, "--place")) o->synth_place = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--sharp")) o->synth_sharp = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--subject")) o->synth_rar = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--chroma")) o->synth_chroma = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--grade")) o->synth_grade = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--energy")) o->synth_energy = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--anchor")) o->synth_anchor = strtof(NEXT(), NULL);
-        else if (!strcmp(a, "--plate")) o->synth_plate = strtof(NEXT(), NULL);
+        else if (!strcmp(a, "--k")) o->so.k = (int)num(a, NEXT(), 1, 16);
+        else if (!strcmp(a, "--iters")) o->so.rounds = (int)num(a, NEXT(), 1, 64);
+        else if (!strcmp(a, "--synth-mix")) o->so.guide_mix = num(a, NEXT(), 0, 1);
+        else if (!strcmp(a, "--coherence")) o->so.coherence = num(a, NEXT(), 0, 0.9f);
+        else if (!strcmp(a, "--structure")) o->so.structure = num(a, NEXT(), 0.001f, 100);
+        else if (!strcmp(a, "--blur")) o->so.blur = (int)num(a, NEXT(), 0, 256);
+        else if (!strcmp(a, "--place")) o->so.place = num(a, NEXT(), 0, 100);
+        else if (!strcmp(a, "--sharp")) o->so.sharp = num(a, NEXT(), 0.001f, 1e9f);
+        else if (!strcmp(a, "--subject")) o->so.subject = num(a, NEXT(), 0, 100);
+        else if (!strcmp(a, "--chroma")) o->so.chroma = num(a, NEXT(), 0.001f, 10);
+        else if (!strcmp(a, "--grade")) o->so.grade = num(a, NEXT(), 0, 1);
+        else if (!strcmp(a, "--energy")) o->so.energy = num(a, NEXT(), 0, 100);
+        else if (!strcmp(a, "--anchor")) o->so.anchor = num(a, NEXT(), 0, 1e6f);
+        else if (!strcmp(a, "--plate")) {
+            const char *v = NEXT();
+            o->so.plate = !strcmp(v, "auto") ? -1.0f : num(a, v, 0, 1);
+        }
         else if (!strcmp(a, "--param")) {
             const char *kv = NEXT();
             if (o->nparam_kv < 32) o->param_kv[o->nparam_kv++] = kv;
@@ -221,22 +234,7 @@ static int attach_synth(b1u_engine *e, const opts *o, char *err, size_t errn) {
     if (!o->corpus) return 0;
     b1u_tpack pk;
     if (b1u_tpack_load(&pk, o->corpus, err, errn)) return -1;
-    b1u_synth_opts so;
-    b1u_synth_defaults(&so);
-    if (o->synth_k > 0) so.k = o->synth_k;
-    if (o->synth_iters > 0) so.rounds = o->synth_iters;
-    if (o->synth_struct > 0) so.structure = o->synth_struct;
-    if (o->synth_blur > 0) so.blur = o->synth_blur;
-    if (o->synth_place > 0) so.place = o->synth_place;
-    if (o->synth_sharp > 0) so.sharp = o->synth_sharp;
-    if (o->synth_rar != 0) so.subject = o->synth_rar < 0 ? 0 : o->synth_rar;
-    if (o->synth_chroma > 0) so.chroma = o->synth_chroma;
-    if (o->synth_grade != 0) so.grade = o->synth_grade < 0 ? 0 : o->synth_grade;
-    if (o->synth_energy != 0) so.energy = o->synth_energy < 0 ? 0 : o->synth_energy;
-    if (o->synth_anchor != 0) so.anchor = o->synth_anchor < 0 ? 0 : o->synth_anchor;
-    if (o->synth_plate != 0) so.plate = o->synth_plate < 0 ? 0 : o->synth_plate > 1 ? 1 : o->synth_plate;
-    if (o->synth_mix > 0) so.guide_mix = o->synth_mix;
-    if (o->synth_coh > 0) so.coherence = o->synth_coh;
+    b1u_synth_opts so = o->so;
     so.threads = o->threads;
     so.seed = o->seed ? o->seed : 1;
     g_synth.s = b1u_synth_new(&pk, &so, err, errn);
@@ -783,6 +781,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     opts o;
     memset(&o, 0, sizeof o);
+    b1u_synth_defaults(&o.so);
     o.w = 960;
     o.h = 540;
     o.fps = 30;
@@ -984,7 +983,12 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "serve")) {
         if (o.corpus) {
-            if (b1u_serve_set_corpus(o.corpus, err, sizeof err)) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+            b1u_synth_opts so = o.so;
+            so.threads = o.threads;
+            so.seed = o.seed ? o.seed : 1;
+            if (b1u_serve_set_corpus(o.corpus, &so, err, sizeof err)) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+            fprintf(stderr, "  synth options: k=%d rounds=%d structure=%g subject=%g grade=%g plate=%g anchor=%g\n", so.k, so.rounds,
+                    (double)so.structure, (double)so.subject, (double)so.grade, (double)so.plate, (double)so.anchor);
             fprintf(stderr, "  synth: every render generates from %s (add &synth=0 to a request to opt out)\n", o.corpus);
         }
         return b1u_serve(o.host, o.port, o.w, o.h, o.threads, o.max_seconds);

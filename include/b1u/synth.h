@@ -78,6 +78,10 @@ void b1u_synth_subject_map(const uint8_t *frames, const int *src, int n, int i, 
 /* rank corpus frames by how many of the prompt's words their captions carry: scenery words
  * for the world, character words (by B1U's lexicon) for the subject slots */
 void b1u_synth_set_prompt(b1u_synth *s, const char *prompt);
+/* the time (s) of the next frame. A new shot starts its characters' animation clock there;
+ * continued frames step each character through its own clip by (t - shot start) at the
+ * corpus's sampling interval. The engine post hook sets it for you. */
+void b1u_synth_set_time(b1u_synth *s, float t);
 /* engine post hook: continues the field when frame == previous frame + 1 */
 int b1u_synth_post(void *synth, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err,
                    size_t errn);

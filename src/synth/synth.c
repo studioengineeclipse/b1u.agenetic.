@@ -1952,7 +1952,7 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
 int b1u_synth_post(void *user, uint8_t *rgb, const float *subject, int w, int h, float t, int frame, char *err, size_t errn) {
     b1u_synth *s = user;
     int cont = s->have_field && frame == s->last_frame + 1;
-    s->t_now = t;
+    b1u_synth_set_time(s, t);
     if (!cont) s->t_shot = t;
     int rc = b1u_synth_frame(s, rgb, subject, w, h, rgb, cont, err, errn);
     s->last_frame = frame;
@@ -1960,6 +1960,8 @@ int b1u_synth_post(void *user, uint8_t *rgb, const float *subject, int w, int h,
 }
 
 void b1u_synth_get_stats(const b1u_synth *s, b1u_synth_stats *st) { *st = s->st; }
+
+void b1u_synth_set_time(b1u_synth *s, float t) { s->t_now = t; }
 
 b1u_synth *b1u_synth_share(const b1u_synth *proto) {
     b1u_synth *s = b1u_xmalloc(sizeof *s);

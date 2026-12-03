@@ -24,6 +24,7 @@ int  b1u_corpus_learn(const char *const *paths, const char *const *captions, int
                       float every_sec, int max_frames, b1u_tpack *out, char *err, size_t errn);
 b1u_synth *b1u_synth_new(const b1u_tpack *corpus, const b1u_synth_opts *o, char *err, size_t errn);
 void b1u_synth_set_prompt(b1u_synth*, const char *prompt);           // caption ranking
+void b1u_synth_set_time(b1u_synth*, float t);                         // video time: characters animate
 int  b1u_synth_frame(b1u_synth*, const uint8_t *guide, const float *subject, int w, int h,
                      uint8_t *out, int continue_field, char *err, size_t errn);
 b1u_engine_set_post(e, b1u_synth_post, synth);                        // or attach to an engine

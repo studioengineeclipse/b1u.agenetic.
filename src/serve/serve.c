@@ -34,12 +34,15 @@
 static int g_w = 640, g_h = 360, g_threads = 0, g_max_seconds = 120;
 static b1u_synth *g_synth; /* corpus loaded at start (b1u_serve_set_corpus); sessions share it */
 
-int b1u_serve_set_corpus(const char *path, char *err, size_t errn) {
+int b1u_serve_set_corpus(const char *path, const b1u_synth_opts *opts, char *err, size_t errn) {
     b1u_tpack pk;
     if (b1u_tpack_load(&pk, path, err, errn)) return -1;
     b1u_synth_opts o;
-    b1u_synth_defaults(&o);
-    o.threads = g_threads;
+    if (opts) o = *opts;
+    else {
+        b1u_synth_defaults(&o);
+        o.threads = g_threads;
+    }
     g_synth = b1u_synth_new(&pk, &o, err, errn);
     b1u_tpack_free(&pk);
     return g_synth ? 0 : -1;

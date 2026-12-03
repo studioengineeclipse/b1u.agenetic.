@@ -160,8 +160,8 @@ When the shot has characters, the cleanest of the shot's world frames (by rank a
 subject coverage, with its own characters masked out) is laid under the guide at strength
 0.8. The world then copies coherently from a real background instead of being rebuilt from
 B1U's flat guide geometry. In video the plate pans with B1U's camera, following the guide's
-measured shift between frames. Use `--plate v` to set the strength, or a negative value to
-turn the plate off.
+measured shift between frames. `--plate v` sets the strength (0 turns the plate off), and
+`--plate auto` restores the default.
 
 ### Video
 
@@ -180,6 +180,10 @@ turn the plate off.
 
 ## Options
 
+Option values are taken as given, so 0 means 0. A value outside an option's range is an error
+rather than being silently clamped. `b1u serve --corpus` applies the same options to every
+live session.
+
 | option | default | meaning |
 |---|---|---|
 | `--k N` | 6 | corpus frames stacked per shot |
@@ -194,7 +198,7 @@ turn the plate off.
 | `--grade v` | 0.5 | how far the output's colour moves toward the guide's light |
 | `--sharp v` | 4 | final vote: weight of the atom's own match against its 8 neighbours |
 | `--anchor v` | 20 | how rigidly an aligned corpus character keeps its shape on its figure |
-| `--plate v` | auto | background plate strength (0.8 with characters, off for scenery; negative turns it off) |
+| `--plate auto\|v` | auto | background plate strength 0..1 (auto: 0.8 with characters, off for scenery; 0: off) |
 | `--synth-mix v` | 0 | blend of the guide's own colour |
 
 `--sharp 1e6` makes every atom show exactly its own match. The test suite uses this to
