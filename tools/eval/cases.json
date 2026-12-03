@@ -135,6 +135,36 @@
    "args": [
     "--fill-holes"
    ]
+  },
+  {
+   "name": "ref-forest",
+   "kind": "likeness",
+   "reference": "$B1U_EVAL_SOURCES/1e80fb1f-*.png",
+   "prompt": "a lush green summer forest with old stone ruins and a path in sunlight",
+   "w": 960,
+   "h": 540,
+   "t": 1,
+   "seeds": [
+    7,
+    11,
+    23,
+    42
+   ]
+  },
+  {
+   "name": "ref-hallway",
+   "kind": "likeness",
+   "reference": "$B1U_EVAL_SOURCES/427a0d92-*.png",
+   "prompt": "an anime school hallway at sunset",
+   "w": 960,
+   "h": 540,
+   "t": 1,
+   "seeds": [
+    2,
+    7,
+    11,
+    23
+   ]
   }
  ]
 }

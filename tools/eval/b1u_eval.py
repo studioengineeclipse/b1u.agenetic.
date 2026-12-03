@@ -51,7 +51,7 @@ except ImportError as e:  # the gate needs both; say so plainly
 
 # tolerances for deterministic metrics (values may only get worse by this much)
 TOL = {"flicker_median": 0.05, "flicker_mean": 0.05, "flicker_max": 0.5, "jumps": 0,
-       "patch_error_rel": 0.02, "coherence_pts": 0.5, "layout_pts": 2.0}
+       "patch_error_rel": 0.02, "coherence_pts": 0.5, "layout_pts": 2.0, "likeness_pts": 1.0}
 PERF = {"wall_s": 1.5, "peak_rss_mb": 1.25}
 
 
@@ -183,7 +183,91 @@ def learned_corpus(b1u, work, spec, name):
     return out, "src:" + ident.hexdigest()
 
 
+LIKENESS = ("palette", "hue", "tone", "texture", "spectrum")
+
+
+def likeness_scores(img, ref):
+    """how much a render looks like a reference image, by statistics that do not depend on
+    where things are: palette (RGB histogram), hue (of the saturated pixels), tone (luminance
+    histogram), texture (distribution of gradient strength) and spectrum (fall-off of the
+    luminance power spectrum). Each is 0..100, 100 = the reference's own statistics."""
+    def prep(a):
+        im = Image.fromarray(a.astype(np.uint8)).resize((320, 180), Image.BOX)
+        return np.asarray(im, dtype=np.float64)
+
+    def inter(h1, h2):
+        h1 = h1 / max(h1.sum(), 1e-12)
+        h2 = h2 / max(h2.sum(), 1e-12)
+        return 100.0 * float(np.minimum(h1, h2).sum())
+
+    a, r = prep(img), prep(ref)
+    out = {}
+    q = lambda x: np.clip((x // 32).astype(int), 0, 7)
+    ha = np.bincount((q(a[..., 0]) * 64 + q(a[..., 1]) * 8 + q(a[..., 2])).ravel(), minlength=512)
+    hr = np.bincount((q(r[..., 0]) * 64 + q(r[..., 1]) * 8 + q(r[..., 2])).ravel(), minlength=512)
+    out["palette"] = inter(ha.astype(float), hr.astype(float))
+
+    def hue_hist(x):
+        mx, mn = x.max(-1), x.min(-1)
+        sat = (mx - mn) / np.maximum(mx, 1e-6)
+        m = sat > 0.2
+        rr, gg, bb = x[..., 0], x[..., 1], x[..., 2]
+        h = np.degrees(np.arctan2(np.sqrt(3) * (gg - bb), 2 * rr - gg - bb)) % 360
+        return np.histogram(h[m], bins=24, range=(0, 360))[0].astype(float)
+    out["hue"] = inter(hue_hist(a), hue_hist(r))
+    la, lr = a @ [0.299, 0.587, 0.114], r @ [0.299, 0.587, 0.114]
+    out["tone"] = inter(np.histogram(la, 32, (0, 256))[0].astype(float), np.histogram(lr, 32, (0, 256))[0].astype(float))
+
+    def grad_hist(L):
+        g = np.hypot(np.diff(L, axis=0)[:, :-1], np.diff(L, axis=1)[:-1, :])
+        return np.histogram(np.log1p(g), 32, (0, np.log1p(255)))[0].astype(float)
+    out["texture"] = inter(grad_hist(la), grad_hist(lr))
+
+    def slope(L):
+        F = np.abs(np.fft.fftshift(np.fft.fft2(L - L.mean()))) ** 2
+        h, w = L.shape
+        yy, xx = np.indices(F.shape)
+        rad = np.hypot(yy - h / 2, xx - w / 2).astype(int)
+        prof = np.bincount(rad.ravel(), F.ravel()) / np.maximum(np.bincount(rad.ravel()), 1)
+        k = np.arange(2, min(h, w) // 2)
+        return float(np.polyfit(np.log(k), np.log(prof[k] + 1e-9), 1)[0])
+    out["spectrum"] = max(0.0, 100.0 - 50.0 * abs(slope(la) - slope(lr)))
+    return {k: round(v, 2) for k, v in out.items()}
+
+
+def run_likeness(case, b1u, work):
+    """render the prompt (no corpus) at several seeds and score how much it looks like the
+    reference; scores are averaged over the seeds, so one lucky seed does not decide"""
+    import glob
+    pat = os.path.expandvars(case["reference"])
+    hits = sorted(glob.glob(pat)) if "$" not in pat else []
+    if not hits:
+        return {"status": "SKIPPED", "reason": "reference not available: %s" % case["reference"]}
+    ref = np.asarray(Image.open(hits[0]).convert("RGB"), dtype=np.float64)
+    d = os.path.join(work, case["name"])
+    os.makedirs(d, exist_ok=True)
+    h, scores, wall, rss = hashlib.sha256(), {k: [] for k in LIKENESS}, 0.0, 0.0
+    for seed in case.get("seeds", [7]):
+        out = os.path.join(d, "seed%d.png" % seed)
+        log = os.path.join(d, "seed%d.log" % seed)
+        rc, w, r = run_child([b1u, "render", case["prompt"], "-w", str(case["w"]), "-h", str(case["h"]), "-t", str(case.get("t", 0)),
+                              "--seed", str(seed), "-o", out], log)
+        if rc != 0:
+            return {"status": "ERROR", "reason": "exit %d (see %s)" % (rc, log)}
+        wall, rss = wall + w, max(rss, r)
+        with open(out, "rb") as f:
+            h.update(f.read())
+        for k, v in likeness_scores(np.asarray(Image.open(out).convert("RGB"), dtype=np.float64), ref).items():
+            scores[k].append(v)
+    m = {k: round(float(np.mean(v)), 2) for k, v in scores.items()}
+    m.update({"digest": h.hexdigest(), "corpus_seal": "", "corpus_id": "ref:" + file_sha(hits[0]), "wall_s": round(wall, 2),
+              "peak_rss_mb": round(rss, 1), "status": "MEASURED"})
+    return m
+
+
 def run_case(case, b1u, work):
+    if case["kind"] == "likeness":
+        return run_likeness(case, b1u, work)
     corpus = case["corpus"]
     corpus_id = None
     if isinstance(corpus, dict):
@@ -265,6 +349,10 @@ def compare(name, cur, ref, strict_perf):
     if "coherence_detail" in ref and "coherence_detail" in cur and cur["coherence_detail"] < ref["coherence_detail"] - TOL["coherence_pts"]:
         bad = True
         notes.append("detail coherence %.1f%% < baseline %.1f%%" % (cur["coherence_detail"], ref["coherence_detail"]))
+    for k in LIKENESS:
+        if k in ref and k in cur and cur[k] < ref[k] - TOL["likeness_pts"]:
+            bad = True
+            notes.append("%s likeness %.2f < baseline %.2f" % (k, cur[k], ref[k]))
     if "layout" in ref and "layout" in cur and cur["layout"] < ref["layout"] - TOL["layout_pts"]:
         bad = True
         notes.append("layout %.2f < baseline %.2f (composition lost)" % (cur["layout"], ref["layout"]))
@@ -305,7 +393,8 @@ def main():
         results[c["name"]] = r
         v, notes = compare(c["name"], r, base["cases"].get(c["name"]), a.strict_perf)
         verdicts[c["name"]] = v
-        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "coherence_detail", "layout", "detail", "wall_s", "peak_rss_mb") if k in r}
+        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "coherence_detail", "layout", "detail") + LIKENESS +
+                 ("wall_s", "peak_rss_mb") if k in r}
         print("%-16s %-11s %s%s" % (c["name"], v, json.dumps(shown), ("  " + "; ".join(notes)) if notes else ""))
     if a.json:
         json.dump(results, open(a.json, "w"), indent=1, sort_keys=True)

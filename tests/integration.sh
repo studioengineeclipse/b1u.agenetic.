@@ -12,9 +12,9 @@ bad() { fail=$((fail + 1)); printf '  FAIL %s\n' "$1"; }
 run() { local name=$1; shift; if "$@" >"$OUT/log" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$OUT/log" | tail -5; fi; }
 
 echo "[cli generation]"
-run "render 3d still" "$B" render "golden torus spinning in a studio" -w 320 -h 180 -o "$OUT/torus.png"
+run "render object prompt (painted world)" "$B" render "golden torus spinning in a studio" -w 320 -h 180 -o "$OUT/torus.png"
 run "render landscape" "$B" render "snowy mountains at dawn" -w 320 -h 180 -o "$OUT/mtn.png"
-run "render motion design" "$B" render "abstract geometric motion graphics" -w 320 -h 180 -t 3 -o "$OUT/mv.png"
+run "render motion-design words (painted world)" "$B" render "abstract geometric motion graphics" -w 320 -h 180 -t 3 -o "$OUT/mv.png"
 run "render fight" "$B" render "two fighters duel in a dojo anime" -w 320 -h 180 -t 2 -o "$OUT/fight.png"
 run "render style ink" "$B" render "red torii gate with cherry blossoms ink" -w 320 -h 180 -o "$OUT/ink.png"
 run "render style pixel" "$B" render "pixel art castle on hills" -w 320 -h 180 -o "$OUT/pixel.png"
@@ -118,6 +118,31 @@ if cmp -s "$OUT/d1.png" "$OUT/d2.png"; then ok "same prompt+seed -> identical PN
 "$B" render "a lighthouse on islands by the ocean at sunset" -w 200 -h 112 --seed 10 -o "$OUT/d3.png" >/dev/null 2>&1
 if ! cmp -s "$OUT/d1.png" "$OUT/d3.png"; then ok "different seed -> different image"; else bad "seed ignored"; fi
 if "$B" quantum examples/quantum/grover.b1q --json | grep -q '"state":"1100001001"'; then ok "grover finds 777"; else bad "grover"; fi
+echo "[dataset: moving clips per prompt x seed x rate, with a manifest]"
+printf '# backgrounds\na forest glade in summer\n\nan anime school hallway at sunset\n' > "$OUT/plist.txt"
+run "dataset (2 prompts x 1 seed x 16/30 fps)" "$B" dataset "$OUT/plist.txt" -o "$OUT/ds" --seeds 4 --rates 16,30 -d 0.5 -w 96 -h 54
+"$B" dataset "$OUT/plist.txt" -o "$OUT/ds1" --seeds 4 --rates 16,30 -d 0.5 -w 96 -h 54 --threads 1 >/dev/null 2>&1
+if python3 -I - "$OUT/ds" "$OUT/ds1" <<'PY'
+import sys, json, hashlib, os
+from PIL import Image
+d, d1 = sys.argv[1], sys.argv[2]
+rows = [json.loads(l) for l in open(os.path.join(d, "manifest.jsonl"))]
+rows1 = [json.loads(l) for l in open(os.path.join(d1, "manifest.jsonl"))]
+assert len(rows) == 4, len(rows)
+assert [r["sha256"] for r in rows] == [r["sha256"] for r in rows1], "thread count changed a clip"
+for r in rows:
+    p = os.path.join(d, r["file"])
+    assert hashlib.sha256(open(p, "rb").read()).hexdigest() == r["sha256"]
+    im = Image.open(p)
+    assert im.n_frames == r["frames"] == round(r["duration"] * r["fps"]), (r["file"], im.n_frames)
+    total = 0
+    for k in range(im.n_frames):
+        im.seek(k)
+        total += im.info["duration"]
+    assert total == round(1000 * r["duration"]), (r["file"], total)  # GIF delays keep the rate exactly
+print("ok")
+PY
+then ok "dataset manifest: SHA-256, frame counts, exact GIF timing, same on 1 thread"; else bad "dataset manifest"; fi
 echo "[tensors + parameters]"
 run "params export pack" "$B" params "an anime school hallway at sunset" -o "$OUT/corr.b1w" --param corr.sun=2.8,1.0,0.4
 run "render with --params + tensor snapshot" "$B" render "an anime school hallway at sunset" -w 160 -h 90 --params "$OUT/corr.b1w" --dump-tensors "$OUT/s1.b1w" -o "$OUT/s1.png"

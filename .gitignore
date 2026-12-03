@@ -14,3 +14,4 @@ tools/farm/b1u-farm
 tools/api/dist/
 obj/
 .dart_tool/
+__pycache__/

@@ -134,7 +134,8 @@ static const b1u_lex LEX[] = {
     M("polished", M_GLOSSY), M("rusty", M_RUSTY), M("jade", M_JADE), M("pearlescent", M_PEARL),
 
     /* ---------------- sky / time ---------------- */
-    SKY("day", B1U_SKY_DAY), SKY("daytime", B1U_SKY_DAY), SKY("noon", B1U_SKY_DAY), SKY("sunny", B1U_SKY_DAY),
+    SKY("day", B1U_SKY_DAY), SKY("daytime", B1U_SKY_DAY), SKY("noon", B1U_SKY_DAY), SKY("sunny", B1U_SKY_DAY), SKY("sunlight", B1U_SKY_DAY), SKY("sunlit", B1U_SKY_DAY),
+    SKY("sunshine", B1U_SKY_DAY), SKY("daylight", B1U_SKY_DAY), SKY("midday", B1U_SKY_DAY),
     SKY("morning", B1U_SKY_DAWN), SKY("dawn", B1U_SKY_DAWN), SKY("sunrise", B1U_SKY_DAWN),
     SKY("sunset", B1U_SKY_SUNSET), SKY("dusk", B1U_SKY_SUNSET), SKY("evening", B1U_SKY_SUNSET),
     SKY("golden-hour", B1U_SKY_SUNSET), SKY("twilight", B1U_SKY_SUNSET), SKY("night", B1U_SKY_NIGHT),

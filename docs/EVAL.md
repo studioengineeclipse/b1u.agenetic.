@@ -29,7 +29,22 @@ bytes of each file, its caption) and the learn settings, not by the resulting pa
 change to learning itself, such as subject detection, is judged on its results. The
 synthetic corpora are identified by their recipe in the same way.
 
-A case whose corpus is missing or different is reported **SKIPPED**, never passed.
+**Likeness cases** (`ref-forest`, `ref-hallway`) need no corpus. They render the prompt
+alone at four seeds and score how much the frames look like a reference image, a painted
+background from `B1U_EVAL_SOURCES`. The scores do not depend on where things are in the
+frame. They measure what B1U's own painter makes, before any synthesis:
+
+- **palette**: overlap of the 8×8×8 RGB histograms;
+- **hue**: overlap of the hue histograms of the saturated pixels;
+- **tone**: overlap of the luminance histograms;
+- **texture**: overlap of the histograms of gradient strength (how busy, how soft);
+- **spectrum**: how closely the luminance power spectrum falls off, 100 − 50 × |slope difference|.
+
+Each is 0..100, averaged over the seeds, so one lucky seed does not decide. Each may not
+drop by more than 1 point.
+
+A case whose corpus or reference is missing or different is reported **SKIPPED**, never
+passed.
 
 ## Metrics
 
@@ -92,6 +107,79 @@ The painted fight is steadier (median flicker down 33–66%) and keeps more of t
 composition (layout up 11–28 points). It costs 7–8 points of coherence: the corpus
 characters are copied in shorter runs. That loss, and `fight-360`'s higher maximum flicker
 and two extra jumps, are what the next changes to the fight cases are measured against.
+
+## Fitting the painter to two painted backgrounds
+
+The painter was reworked to look like two painted anime backgrounds (a forest with ruins, a
+school hallway at sunset), then its named parameters were fitted to them.
+
+- **Forest structure:**
+  - foliage in two offset sheets of lobed leaf clusters, the upper one shading the lower;
+  - a crown over each tree;
+  - undergrowth beside the path, kept low in front of the ruins;
+  - trunks that fork into limbs and branches;
+  - bark plates, and form light on the trunks.
+- **Hallway structure:**
+  - glossy vinyl tiles that mirror the hall (`corr.floor_tile=0` keeps the waxed boards);
+  - window trees broken into leaf sprays.
+- **Fitting:** a coordinate search over the colour and grading parameters, scored by the
+  likeness measures on seeds 7, 11, 23 and 42 (hallway: 2, 7, 11, 23).
+- **Checking:** on seeds the fit never saw (3, 5, 19, 77), the committed painter against
+  the new one:
+
+| prompt | palette | hue | tone | texture | spectrum | mean |
+|---|---|---|---|---|---|---|
+| forest with ruins in sunlight | 44.48 → 62.45 | 59.09 → 93.72 | 81.19 → 72.08 | 76.78 → 94.10 | 82.12 → 96.51 | 68.73 → 83.77 |
+| forest path with ruins (second prompt) | 34.92 → 42.20 | 46.41 → 60.49 | 73.39 → 71.98 | 74.92 → 84.47 | 88.09 → 93.79 | 63.55 → 70.59 |
+| school hallway at sunset | 29.71 → 70.25 | 28.91 → 78.59 | 73.79 → 86.14 | 85.63 → 93.13 | 88.09 → 93.46 | 61.23 → 84.31 |
+
+The fit traded the forest's **tone** for the other four measures (forest −9.1 points,
+second forest prompt −1.4). The frames cover a narrower range of values than the reference,
+with few bright sunlit areas. That loss is still open.
+
+## Re-blessing after the painter change: the guide changed again
+
+Every gated case paints its guide with the painter, so the change moves them all. The
+synthetic corpora also learn from it. The cases were re-blessed on the same corpora:
+
+| measure | `syn-still` | `syn-video` | `syn-chars` | `forest-540` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|---|---|---|
+| flicker median | — | 2.14 → 1.90 | 1.47 → 2.06 | — | 7.96 → 8.32 | 3.90 → 4.63 | 4.03 → 4.98 |
+| flicker max | — | 4.89 → 4.16 | 7.01 → 14.91 | — | 31.12 → 32.15 | 24.86 → 33.37 | 24.52 → 31.23 |
+| jumps | — | 0 → 0 | 0 → 0 | — | 12 → 13 | 2 → 7 | 2 → 7 |
+| patch error | 0.0896 → 0.0709 | 0.0940 → 0.0758 | 0.0401 → 0.0512 | 0.0200 → 0.0174 | 0.0116 → 0.0146 | 0.0107 → 0.0192 | 0.0083 → 0.0163 |
+| coherence | 35.6 → 38.1 | 56.1 → 54.9 | 65.5 → 77.0 | 54.8 → 55.0 | 40.6 → 40.1 | 40.5 → 45.0 | 39.8 → 44.9 |
+| coherence among detail | 43.9 → 48.4 | 65.1 → 64.1 | 77.6 → 87.8 | 60.0 → 57.8 | 48.2 → 44.9 | 42.4 → 52.1 | 42.7 → 52.4 |
+| layout | 97.63 → 98.56 | 98.32 → 98.72 | 77.31 → 73.76 | 90.69 → 94.20 | 51.94 → 53.14 | 55.61 → 54.84 | 48.86 → 49.24 |
+
+The likeness cases were blessed for the first time. At their own settings (960×540, the fit's
+seeds), the committed painter against the new one:
+
+| case | palette | hue | tone | texture | spectrum |
+|---|---|---|---|---|---|
+| `ref-forest` | 40.48 → 62.89 | 48.16 → 93.48 | 72.39 → 74.88 | 78.82 → 88.44 | 87.88 → 94.44 |
+| `ref-hallway` | 29.35 → 70.09 | 28.77 → 78.11 | 73.73 → 85.49 | 66.88 → 72.73 | 82.79 → 87.09 |
+
+What got better:
+
+- Every likeness measure, on both references.
+- `syn-still` on every measure.
+- The forest scenery case: patch error −13%, layout +3.5.
+- Coherence on the character cases: `syn-chars` +11.5, the learned fights +4.5 and +5.1.
+
+What got worse, and is now what the next changes are measured against:
+
+- **The fight cases' patch error.** `fight-360` +26%, `fight-learn` +79%,
+  `fight-learn-fill` +96%. The learned fights went from 2 jumps to 7, and their maximum
+  flicker rose by 7–9.
+- **`syn-chars` flicker.** It comes from the first frames: frame-to-frame change is 14.9,
+  then 6.7 and 3.4, settling to 1.0. The synthesiser takes longer to settle on the new guide.
+  Its layout fell 3.6 points.
+- **Small drops.** `forest-540` coherence among detail −2.2; `syn-video` coherence −1.2.
+
+Likeness depends on the render size: the fit ran at 480×270 and the cases measure at
+960×540. The hallway's texture is 93.1 at the small size and 72.7 at the large one, so the
+fit should be repeated at the size people watch.
 
 ## Tuning a default
 

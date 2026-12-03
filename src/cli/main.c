@@ -3,6 +3,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "b1u/b1u.h"
 #include "b1u/serve.h"
@@ -45,6 +46,9 @@ static void usage(void) {
             "usage: b1u <command> [args]\n\n"
             "  render  \"<prompt>\" [-o out.png] [-t sec]        render a still\n"
             "  video   \"<prompt>\" [-o out.avi|.gif|.y4m|dir/prefix] [-d sec] [--fps N] [--no-audio]\n"
+            "  dataset prompts.txt -o dir [--seeds 1,2,3] [--rates 16,30] [-d sec] [--ext gif|avi|y4m]\n"
+            "                                                     moving clips for every prompt x seed x rate, with\n"
+            "                                                     manifest.jsonl (prompt, seed, fps, frames, sha256)\n"
             "  audio   \"<prompt>\" [-o out.wav] [-d sec]         music + foley for the prompt\n"
             "  voice   \"<romaji>\" [-o out.wav]                  Japanese formant voice\n"
             "  scene   \"<prompt>\" [-o out.b1s]                  print the compiled scene IR\n"
@@ -766,6 +770,144 @@ static int cmd_bench(opts *o) {
     return 0;
 }
 
+/* `b1u dataset`: every prompt (one per line, # comments) x seed x frame rate as a moving clip,
+ * plus manifest.jsonl describing each one. Clips are deterministic: the manifest's SHA-256
+ * values reproduce exactly on any machine and thread count. */
+static void json_str(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
+        else if (c < 0x20) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
+static int parse_list(const char *s, double *v, int max) {
+    int n = 0;
+    while (s && *s && n < max) {
+        char *end;
+        v[n] = strtod(s, &end);
+        if (end == s) return -1;
+        n++;
+        s = *end == ',' ? end + 1 : end;
+        if (*end && *end != ',') return -1;
+    }
+    return n;
+}
+
+static int cmd_dataset(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "b1u dataset prompts.txt -o dir [--seeds 1,2,3] [--rates 16,30] [-d sec] [--ext gif|avi|y4m] [-w W -h H]\n");
+        return 2;
+    }
+    const char *list = argv[2], *seeds_s = "1", *rates_s = "16,30", *ext = "gif";
+    char **rest = malloc(sizeof(char *) * (size_t)(argc + 1));
+    int nr = 0;
+    rest[nr++] = argv[0];
+    rest[nr++] = argv[1];
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--seeds") && i + 1 < argc) seeds_s = argv[++i];
+        else if (!strcmp(argv[i], "--rates") && i + 1 < argc) rates_s = argv[++i];
+        else if (!strcmp(argv[i], "--ext") && i + 1 < argc) ext = argv[++i];
+        else rest[nr++] = argv[i];
+    }
+    opts o;
+    memset(&o, 0, sizeof o);
+    b1u_synth_defaults(&o.so);
+    o.to = -1;
+    o.w = 640;
+    o.h = 360;
+    o.fps = 30;
+    o.dur = 4;
+    o.quality = -1;
+    if (parse(nr, rest, 2, &o)) { free(rest); return 2; }
+    free(rest);
+    if (o.prompt) { fprintf(stderr, "b1u dataset: unexpected argument \"%s\"\n", o.prompt); return 2; }
+    if (!o.out) { fprintf(stderr, "b1u dataset: -o dir is required\n"); return 2; }
+    int fmt = !strcmp(ext, "gif") ? B1U_FMT_GIF : !strcmp(ext, "avi") ? B1U_FMT_AVI : !strcmp(ext, "y4m") ? B1U_FMT_Y4M : -1;
+    if (fmt < 0) { fprintf(stderr, "b1u dataset: --ext must be gif, avi or y4m\n"); return 2; }
+    double seeds[64], rates[16];
+    int ns = parse_list(seeds_s, seeds, 64), nf = parse_list(rates_s, rates, 16);
+    if (ns <= 0 || nf <= 0) { fprintf(stderr, "b1u dataset: --seeds and --rates take comma-separated numbers\n"); return 2; }
+    for (int k = 0; k < nf; k++)
+        if (rates[k] <= 0 || rates[k] > 120) { fprintf(stderr, "b1u dataset: frame rates must be in (0, 120]\n"); return 2; }
+    size_t n;
+    uint8_t *txt = b1u_read_file(list, &n);
+    if (!txt) { fprintf(stderr, "b1u dataset: cannot read %s\n", list); return 1; }
+    char *buf = malloc(n + 1);
+    memcpy(buf, txt, n);
+    buf[n] = 0;
+    free(txt);
+    mkdir(o.out, 0755);
+    char mp[1024];
+    snprintf(mp, sizeof mp, "%s/manifest.jsonl", o.out);
+    FILE *man = fopen(mp, "w");
+    if (!man) { fprintf(stderr, "b1u dataset: cannot write %s\n", mp); free(buf); return 1; }
+    int idx = 0, rc = 0;
+    double t0 = b1u_now_ms();
+    for (char *line = strtok(buf, "\n"); line && rc == 0; line = strtok(NULL, "\n")) {
+        while (*line == ' ' || *line == '\t') line++;
+        size_t L = strlen(line);
+        while (L && (line[L - 1] == '\r' || line[L - 1] == ' ' || line[L - 1] == '\t')) line[--L] = 0;
+        if (!L || line[0] == '#') continue;
+        /* a short slug from the prompt's words names the files */
+        char slug[40];
+        int sl = 0;
+        for (const char *c = line; *c && sl < 32; c++) {
+            if ((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9')) slug[sl++] = *c;
+            else if (*c >= 'A' && *c <= 'Z') slug[sl++] = (char)(*c - 'A' + 'a');
+            else if (sl && slug[sl - 1] != '_') slug[sl++] = '_';
+        }
+        while (sl && slug[sl - 1] == '_') sl--;
+        slug[sl] = 0;
+        for (int si = 0; si < ns && rc == 0; si++) {
+            char err[512] = {0};
+            o.prompt = line;
+            o.seed = (uint64_t)seeds[si];
+            b1u_engine *e = make_engine(&o, err, sizeof err);
+            if (!e) { fprintf(stderr, "b1u dataset: %s\n", err); rc = 1; break; }
+            for (int fi = 0; fi < nf && rc == 0; fi++) {
+                char fn[1024], path[2048];
+                snprintf(fn, sizeof fn, "%03d_%s_s%llu_%gfps.%s", idx, slug, (unsigned long long)o.seed, rates[fi], ext);
+                snprintf(path, sizeof path, "%s/%s", o.out, fn);
+                if (b1u_export_video(e, path, fmt, o.dur, (float)rates[fi], fmt == B1U_FMT_AVI, NULL, NULL, err, sizeof err)) {
+                    fprintf(stderr, "b1u dataset: %s\n", err);
+                    rc = 1;
+                    break;
+                }
+                size_t fl;
+                uint8_t *fd = b1u_read_file(path, &fl);
+                uint8_t dg[32];
+                b1u_sha256 h;
+                b1u_sha256_init(&h);
+                b1u_sha256_update(&h, fd, fl);
+                b1u_sha256_final(&h, dg);
+                free(fd);
+                fprintf(man, "{\"file\": ");
+                json_str(man, fn);
+                fprintf(man, ", \"prompt\": ");
+                json_str(man, line);
+                fprintf(man, ", \"seed\": %llu, \"fps\": %g, \"frames\": %d, \"duration\": %g, \"w\": %d, \"h\": %d, \"bytes\": %zu, \"sha256\": \"",
+                        (unsigned long long)o.seed, rates[fi], b1u_video_frames(o.dur, (float)rates[fi]), (double)o.dur, o.w, o.h, fl);
+                for (int k = 0; k < 32; k++) fprintf(man, "%02x", dg[k]);
+                fprintf(man, "\", \"bound\": ");
+                json_str(man, b1u_engine_scene(e)->bound);
+                fprintf(man, "}\n");
+                fflush(man);
+                fprintf(stderr, "  %s (%d frames)\n", fn, b1u_video_frames(o.dur, (float)rates[fi]));
+            }
+            b1u_engine_free(e);
+        }
+        idx++;
+    }
+    fclose(man);
+    free(buf);
+    if (rc == 0) fprintf(stderr, "  wrote %s: %d prompts in %.1f s\n", mp, idx, (b1u_now_ms() - t0) / 1000.0);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
     const char *cmd = argv[1];
@@ -789,6 +931,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { usage(); return 0; }
     if (!strcmp(cmd, "tensor")) return cmd_tensor(argc - 2, argv + 2);
     if (!strcmp(cmd, "learn")) return cmd_learn(argc - 2, argv + 2);
+    if (!strcmp(cmd, "dataset")) return cmd_dataset(argc, argv);
     if (parse(argc, argv, 2, &o)) return 2;
     char err[512] = {0};
 

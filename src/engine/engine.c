@@ -405,7 +405,10 @@ int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, f
         } else if (y4m) {
             b1u_y4m_frame(y4m, rgb);
         } else if (gif) {
-            b1u_gif_frame(gif, rgb, (int)(100.0f / fps + 0.5f));
+            /* GIF delays are whole centiseconds: frame k ends at round(100 (k+1) / fps), so the
+             * clip keeps the requested rate on average (30 fps: 3, 3, 4, 3, 3, 4 ...) */
+            long e0 = lround(100.0 * fr / fps), e1 = lround(100.0 * (fr + 1) / fps);
+            b1u_gif_frame(gif, rgb, (int)(e1 - e0 > 1 ? e1 - e0 : 1));
         } else {
             char fn[1024];
             snprintf(fn, sizeof fn, "%s_%05d.png", path, fr);

@@ -33,7 +33,7 @@ make eval            # evaluation gate: renders vs the blessed baseline (docs/EV
 ```sh
 ./bin/b1u render "red glass spheres floating over a misty lake at sunset" -o lake.png
 ./bin/b1u video  "two fighters duel in a dojo anime" -d 8 -o fight.avi       # MJPEG + PCM audio
-./bin/b1u video  "abstract geometric motion graphics" -d 10 -o mv.gif
+./bin/b1u video  "a forest glade in summer" -d 4 --fps 30 -o glade.gif         # moving background, 30 fps
 ./bin/b1u audio  "calm lake at dawn" -o calm.wav
 ./bin/b1u voice  "konnichiwa sekai" -o hello.wav                              # Japanese formant voice
 ./bin/b1u serve  --port 8080        # live studio: open http://127.0.0.1:8080/
@@ -41,6 +41,22 @@ make eval            # evaluation gate: renders vs the blessed baseline (docs/EV
 
 The same prompt and seed always produce the same pixels and samples, whatever the thread
 count. Add `--seed N` for variations, `-w/-h` for size, and `--quality 0|1|2`.
+
+GIF frame delays are whole centiseconds, so B1U alternates them to keep the requested rate
+exactly. A 30 fps clip runs 3, 3, 4, 3, 3, 4… hundredths: 120 frames are 4.000 s.
+
+### Datasets of moving backgrounds
+
+`b1u dataset` renders every prompt in a list (one per line, `#` comments) at each seed and
+each frame rate. It writes `manifest.jsonl` alongside the clips. Each manifest row gives the
+file, prompt, seed, frame rate, frame count, duration, size, byte count, SHA-256, and the
+words the prompt bound. The clips are deterministic, so the SHA-256 values reproduce on any
+machine and thread count; the integration suite checks this.
+
+```sh
+./bin/b1u dataset backgrounds.txt -o bg --seeds 1,2,3 --rates 16,30 -d 4 -w 640 -h 360
+./bin/b1u dataset backgrounds.txt -o bg-avi --ext avi        # MJPEG + audio instead of GIF
+```
 
 ### Rendering across processes
 
@@ -142,9 +158,9 @@ perspective. It then layers procedural micro-detail on the hit, with anti-aliasi
 taken from the pixel's world footprint. A second pass reads neighbours to add bloom,
 chromatic fringe, split-tone grading, screen-tone halftone, film grain, and letterbox.
 
-- **Forest template:** framing trunks with bark fissures, moss, and ivy. Mossy masonry ruins and a shrine. A winding path of stones with mortar, cracks, and moss. Grass blades and flower clusters. Canopy dapple, cast trunk shadows, god rays, and drifting pollen. Rounded anime leaf clumps in depth-tested layers, built from the new `voro` cellular op.
+- **Forest template:** framing trunks with bark fissures, moss, and ivy, each forking into spreading limbs (oblique cylinders traced like the trunks) that climb into its crown. Mossy masonry ruins and a shrine, with the undergrowth kept low in front of them. A winding path of stones with mortar, cracks, and moss. Grass blades and flower clusters. Canopy dapple, cast trunk shadows, god rays, and drifting pollen. Rounded anime leaf clumps in depth-tested layers, built from the new `voro` cellular op.
 - **Corridor template:** a school hallway in low sun. Sunlight is traced from every point back through the window wall, so frames, meeting rails, and swaying pleated curtains print exact light patches, with penumbra that grows away from the glass. The same test, integrated along each view ray, gives volumetric light shafts and the dust motes floating in them. Other detail:
-  - Floor and ceiling: polished staggered floorboards reflect the whole hall through one Fresnel-weighted bounce. The ceiling has acoustic tiles, beams, and fluorescent fittings.
+  - Floor and ceiling: large glossy vinyl tiles mirror the whole hall through one Fresnel-weighted bounce (`corr.floor_tile=0` paints waxed, staggered floorboards with a softer reflection instead). The ceiling has acoustic tiles, beams, and fluorescent fittings.
   - Classroom wall: sliding doors with glazed panels, class plates, frosted windows, notice boards with pinned papers and text lines, and a hydrant box with its red lamp.
   - Through the glass: sky, stratus clouds, distant blocks with lit windows, utility poles with sagging wires, and backlit tree clumps, each on its own parallax plane.
 

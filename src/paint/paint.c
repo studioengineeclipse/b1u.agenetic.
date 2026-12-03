@@ -24,6 +24,8 @@ enum { PU_FOCAL = B1U_U_P0, PU_HZ, PU_WIND, PU_SUNSX, PU_SUNSY, PU_FLICK };
 
 typedef struct { float x, z, r, h; int ivy; } ptrunk;
 typedef struct { float x0, x1, y0, y1, z0, z1; int moss; } pbox;
+/* a straight limb: base point, unit axis, length, radius; the trunk it grows from */
+typedef struct { float c[3], a[3], len, r; int tr; } plimb;
 
 typedef struct {
     float sky_top[3], sky_hor[3], sun[3], amb[3], shadow[3], haze[3];
@@ -33,6 +35,7 @@ typedef struct {
     float flowers[4][3];
     float hi_tint[3], lo_tint[3];
     float exposure;
+    float leaf_light; /* shifts foliage toward its lit tones (0 = as modelled) */
     int night;
 } palette;
 
@@ -41,7 +44,7 @@ typedef struct {
     float sun[3], ambient[3], bounce[3], sun_slope[2];
     float wall[3], wainscot[3], window_wall[3], floor_a[3], floor_b[3], door[3], curtain[3];
     float sky_hor[3], sky_top[3], tree[3], tree_rim[3];
-    float shaft[4], haze[4], motes, gloss;
+    float shaft[4], haze[4], motes, gloss, floor_tile, tile[3];
 } cparams;
 
 /* post-pass grading parameters (post.*), shared by every template */
@@ -57,6 +60,8 @@ typedef struct {
     postp pp;
     ptrunk tr[12];
     int ntr;
+    plimb lb[24];
+    int nlb;
     pbox bx[12];
     int nbx;
     float L[3];        /* direction to the sun (world) */
@@ -85,14 +90,14 @@ static void make_palette(palette *p, const b1u_scene *s, uint64_t seed) {
     p->exposure = 1.0f;
     int sky = s->sky;
     /* day: anime summer forest — teal shadows, warm light, saturated greens */
-    s3(p->sky_top, 0.30f, 0.62f, 0.95f); s3(p->sky_hor, 0.78f, 0.93f, 0.98f);
-    s3(p->sun, 1.0f, 0.96f, 0.80f); s3(p->amb, 0.42f, 0.62f, 0.66f); s3(p->shadow, 0.16f, 0.32f, 0.40f);
-    s3(p->haze, 0.55f, 0.84f, 0.80f);
-    s3(p->leaf_dark, 0.03f, 0.20f, 0.16f); s3(p->leaf_mid, 0.16f, 0.48f, 0.30f); s3(p->leaf_hi, 0.66f, 0.88f, 0.36f);
-    s3(p->leaf_far, 0.40f, 0.70f, 0.64f);
-    s3(p->grass_dark, 0.10f, 0.30f, 0.14f); s3(p->grass_mid, 0.34f, 0.62f, 0.22f); s3(p->grass_hi, 0.78f, 0.92f, 0.44f);
-    s3(p->stone, 0.84f, 0.82f, 0.72f); s3(p->stone_dark, 0.46f, 0.46f, 0.40f); s3(p->moss, 0.40f, 0.58f, 0.18f);
-    s3(p->bark, 0.50f, 0.40f, 0.30f); s3(p->bark_dark, 0.16f, 0.13f, 0.11f); s3(p->soil, 0.28f, 0.24f, 0.17f);
+    s3(p->sky_top, 0.397f, 0.820f, 1.000f); s3(p->sky_hor, 0.897f, 1.000f, 1.000f);
+    s3(p->sun, 1.000f, 1.000f, 0.989f); s3(p->amb, 0.258f, 0.381f, 0.405f); s3(p->shadow, 0.136f, 0.272f, 0.391f);
+    s3(p->haze, 0.632f, 0.943f, 0.989f);
+    s3(p->leaf_dark, 0.053f, 0.291f, 0.317f); s3(p->leaf_mid, 0.158f, 0.347f, 0.239f); s3(p->leaf_hi, 0.345f, 0.460f, 0.219f);
+    s3(p->leaf_far, 0.450f, 0.700f, 0.590f);
+    s3(p->grass_dark, 0.100f, 0.300f, 0.200f); s3(p->grass_mid, 0.397f, 0.793f, 0.714f); s3(p->grass_hi, 0.780f, 0.920f, 0.440f);
+    s3(p->stone, 0.966f, 0.943f, 0.828f); s3(p->stone_dark, 0.46f, 0.46f, 0.40f); s3(p->moss, 0.40f, 0.58f, 0.18f);
+    s3(p->bark, 0.58f, 0.44f, 0.30f); s3(p->bark_dark, 0.17f, 0.12f, 0.09f); s3(p->soil, 0.28f, 0.24f, 0.17f);
     s3(p->flowers[0], 1.0f, 0.45f, 0.55f); s3(p->flowers[1], 0.98f, 0.62f, 0.78f);
     s3(p->flowers[2], 0.95f, 0.95f, 0.88f); s3(p->flowers[3], 0.62f, 0.48f, 0.92f);
     s3(p->hi_tint, 1.0f, 0.97f, 0.88f); s3(p->lo_tint, 0.10f, 0.30f, 0.36f);
@@ -116,6 +121,10 @@ static void make_palette(palette *p, const b1u_scene *s, uint64_t seed) {
         s3(p->sun, 0.80f, 0.84f, 0.86f); s3(p->amb, 0.55f, 0.62f, 0.64f); s3(p->sky_top, 0.55f, 0.60f, 0.64f);
         s3(p->sky_hor, 0.78f, 0.80f, 0.80f);
     }
+    /* the clear-day foliage was fitted a shade toward its darker tones, with the colours above;
+     * the other skies keep their own modelling */
+    if (sky != B1U_SKY_SUNSET && sky != B1U_SKY_DAWN && sky != B1U_SKY_NIGHT && sky != B1U_SKY_OVERCAST && sky != B1U_SKY_STORM)
+        p->leaf_light = -0.06f;
     /* seasons recolour the vegetation and the ground (dimmed and cooled at night) */
     float sk[3] = {1.0f, 1.0f, 1.0f};
     if (p->night) s3(sk, 0.32f, 0.40f, 0.58f);
@@ -220,6 +229,32 @@ static void build_forest(pctx *P) {
         float side = (i & 1) ? 1.0f : -1.0f;
         float x = path_center(P, z) + side * b1u_rng_range(&r, 2.6f, 8.0f);
         P->tr[P->ntr++] = (ptrunk){x, z, b1u_rng_range(&r, 0.16f, 0.34f), 30, b1u_rng_int(&r, 0, 3) == 0};
+    }
+    /* forks: a near trunk splits into two spreading limbs (each throwing a thinner branch),
+     * a farther one into two limbs; they climb into the canopy and vanish behind its leaves */
+    P->nlb = 0;
+    for (int i = 0; i < P->ntr; i++) {
+        ptrunk *T = &P->tr[i];
+        if (T->z > 24.0f) continue;
+        int nearT = T->r > 0.4f;
+        /* a far tree forks low and its limbs end inside its own crown */
+        T->h = nearT ? b1u_rng_range(&r, 3.6f, 5.0f) : b1u_rng_range(&r, 2.8f, 3.8f);
+        /* the limbs lean apart, the pair turned at random about the trunk */
+        float az = b1u_rng_range(&r, 0, 6.2832f);
+        for (int k = 0; k < 2 && P->nlb < 24; k++) {
+            float tilt = b1u_rng_range(&r, 0.32f, 0.6f), phi = az + (float)k * 3.1416f + b1u_rng_range(&r, -0.5f, 0.5f);
+            float ax = sinf(tilt) * cosf(phi), ay = cosf(tilt), azz = sinf(tilt) * sinf(phi);
+            float lr = T->r * (k ? 0.58f : 0.68f), len = (nearT ? 7.5f : 3.0f) * b1u_rng_range(&r, 0.8f, 1.15f);
+            int li = P->nlb;
+            P->lb[P->nlb++] = (plimb){{T->x, T->h - T->r * 1.2f, T->z}, {ax, ay, azz}, len, lr, i};
+            if (!nearT || P->nlb >= 24) continue;
+            /* a thinner branch leaving the limb partway up, flatter and to the other side */
+            const plimb *Lm = &P->lb[li];
+            float s0 = len * b1u_rng_range(&r, 0.3f, 0.5f), t2 = b1u_rng_range(&r, 0.85f, 1.15f), p2 = phi + b1u_rng_range(&r, 1.2f, 2.0f) * (k ? 1.0f : -1.0f);
+            float bx = sinf(t2) * cosf(p2), by = cosf(t2), bz = sinf(t2) * sinf(p2);
+            P->lb[P->nlb++] = (plimb){{Lm->c[0] + ax * s0, Lm->c[1] + ay * s0, Lm->c[2] + azz * s0}, {bx, by, bz},
+                                      len * b1u_rng_range(&r, 0.45f, 0.6f), lr * 0.5f, i};
+        }
     }
     /* ruins: low walls along the path, a shrine stone, scattered slabs */
     P->nbx = 0;
@@ -461,7 +496,16 @@ static V3 bark_tex(pctx *P, V3 p, V3 n, const ptrunk *t, int dist) {
     cgi2(b, OP_(MUL), fiss, lod);
     int su = cg2(b, OP_(MUL), u, C(2.2f)), svv = cg2(b, OP_(MUL), p.y, C(0.35f));
     int streak = cg2(b, OP_(NOISE2), su, svv);
-    cg_op(b, OP_(MAD), streak, streak, C(0.35f), C(0.9f));
+    cg_op(b, OP_(MAD), streak, streak, C(0.6f), C(0.92f));
+    /* painted bark: long vertical plates, light between dark furrows */
+    {
+        int pu = cg2(b, OP_(MUL), u, C(16.0f)), pv = cg2(b, OP_(MUL), p.y, C(0.5f));
+        int pl2 = cg2(b, OP_(NOISE2), pu, pv);
+        cg_op(b, OP_(SSTEP), pl2, C(-0.1f), C(0.3f), pl2);
+        cg_op(b, OP_(MAD), pl2, pl2, C(0.3f), C(0.82f));
+        cgi2(b, OP_(MUL), streak, pl2);
+        FREE(pu, pv, pl2);
+    }
     V3 c = K3(b, pl->bark);
     c = v3scale(b, c, streak);
     V3 dk = K3(b, pl->bark_dark);
@@ -499,6 +543,50 @@ static V3 bark_tex(pctx *P, V3 p, V3 n, const ptrunk *t, int dist) {
         free_voro(b, lv);
     }
     cg_f(b, u);
+    return c;
+}
+
+/* a trunk or limb surface: bark, dappled sun, the painter's form light, a rim on the sun side */
+static V3 shade(pctx *P, V3 alb, V3 n, int light, int ao);
+static V3 bark_shade(pctx *P, V3 p, V3 n, const ptrunk *T, int dist) {
+    b1u_pb *b = P->b;
+    const palette *pl = &P->pal;
+    V3 alb = bark_tex(P, p, n, T, dist);
+    int light = dapple(P, p);
+    int ao = cg3(b, OP_(SSTEP), C(-0.2f), C(1.6f), p.y);
+    cg_op(b, OP_(MAD), ao, ao, C(0.5f), C(0.5f));
+    V3 c = shade(P, alb, n, light, ao);
+    /* the painter's form light: the trunk turns toward the viewer's left and catches
+     * the light there in dappled patches, with green bounce from the ground below */
+    {
+        int f = cg2(b, OP_(MUL), n.x, C(-0.62f));
+        cg_op(b, OP_(MAD), f, n.z, C(-0.78f), f);
+        cg_op(b, OP_(SSTEP), f, C(0.05f), C(0.5f), f);
+        int dl = cg3(b, OP_(MAD), light, C(0.7f), C(0.3f));
+        cgi2(b, OP_(MUL), f, dl);
+        cgi2(b, OP_(MUL), f, C(0.7f));
+        V3 lit = v3mul(b, alb, K3(b, pl->sun));
+        cg_op(b, OP_(MIX), c.x, c.x, cg2(b, OP_(MUL), lit.x, C(1.1f)), f);
+        cg_op(b, OP_(MIX), c.y, c.y, cg2(b, OP_(MUL), lit.y, C(1.1f)), f);
+        cg_op(b, OP_(MIX), c.z, c.z, cg2(b, OP_(MUL), lit.z, C(1.1f)), f);
+        int bnc = cg3(b, OP_(SSTEP), C(1.5f), C(0.0f), p.y);
+        cgi2(b, OP_(MUL), bnc, C(0.12f));
+        cg_op(b, OP_(MAD), c.x, bnc, C(pl->grass_mid[0]), c.x);
+        cg_op(b, OP_(MAD), c.y, bnc, C(pl->grass_mid[1]), c.y);
+        cg_op(b, OP_(MAD), c.z, bnc, C(pl->grass_mid[2]), c.z);
+        v3free(b, lit);
+        FREE(f, dl, bnc);
+    }
+    /* rim light on the sun-facing edge */
+    int rim = cg2(b, OP_(MUL), n.x, P->rd.z);
+    cg_op(b, OP_(MUL), rim, rim, C(P->L[0] > 0 ? 1.0f : -1.0f), 0);
+    cg_op(b, OP_(SSTEP), rim, C(0.75f), C(0.98f), rim);
+    cgi2(b, OP_(MUL), rim, light);
+    cgi2(b, OP_(MUL), rim, C(0.35f));
+    V3 rc = K3(b, pl->hi_tint);
+    cg_op(b, OP_(MIX), c.x, c.x, rc.x, rim); cg_op(b, OP_(MIX), c.y, c.y, rc.y, rim); cg_op(b, OP_(MIX), c.z, c.z, rc.z, rim);
+    v3free(b, alb);
+    FREE(light, ao, rim);
     return c;
 }
 
@@ -637,6 +725,50 @@ static void leaf_layer(pctx *P, const leafspec *L) {
         FREE(ax);
         break;
     }
+    case 4: { /* undergrowth: leafy bushes and ferns standing on the ground beside the path */
+        int nx = cg2(b, OP_(MUL), X, C(0.45f));
+        int top = cg2(b, OP_(NOISE2), nx, C(L->z * 1.37f));
+        int t2 = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), nx, C(3.1f)), C(L->z * 0.71f));
+        cg_op(b, OP_(MAD), top, t2, C(0.45f), top);
+        cg_op(b, OP_(MAD), top, top, C(1.7f), C(L->bias));
+        cg_f(b, t2);
+        reg = cg2(b, OP_(SUB), top, Y);
+        cgi2(b, OP_(MUL), reg, C(1.4f));
+        /* the path stays clear */
+        int px = cg2(b, OP_(SUB), X, C(path_center(P, L->z)));
+        cg_op(b, OP_(ABS), px, px, 0, 0);
+        int off = cg3(b, OP_(SSTEP), C(1.1f), C(2.0f), px);
+        cg_op(b, OP_(SUB), off, off, C(1.0f), 0);
+        cg_op(b, OP_(MAD), reg, off, C(3.0f), reg);
+        FREE(nx, top, px, off);
+        /* in front of a ruin the growth stays low, tufts at the foot of the stones, so the
+         * masonry reads above it */
+        for (int i = 0; i < P->nbx; i++) {
+            const pbox *B = &P->bx[i];
+            if (B->z0 <= L->z || B->y1 < 0.3f) continue;
+            SCOPE_BEGIN
+            /* the box's near face, seen through the camera on this layer's plane */
+            int k = cg2(b, OP_(SUB), C(L->z), P->ro.z);
+            int kd = cg2(b, OP_(SUB), C(B->z0), P->ro.z);
+            cg_op(b, OP_(MAX), kd, kd, C(0.3f), 0);
+            cgi2(b, OP_(DIV), k, kd);
+            int ex = cg2(b, OP_(SUB), C(0.5f * (B->x0 + B->x1)), P->ro.x);
+            cg_op(b, OP_(MAD), ex, ex, k, P->ro.x);
+            cg_op(b, OP_(SUB), ex, X, ex, 0);
+            cg_op(b, OP_(ABS), ex, ex, 0, 0);
+            int hw = cg2(b, OP_(MUL), k, C(0.5f * (B->x1 - B->x0) + 0.4f));
+            int in = cg3(b, OP_(SSTEP), hw, cg2(b, OP_(MUL), hw, C(0.7f)), ex);
+            /* the cap: a third of the wall's height, as the camera sees it */
+            int cap = cg2(b, OP_(SUB), C(B->y1 * 0.3f), P->ro.y);
+            cg_op(b, OP_(MAD), cap, cap, k, P->ro.y);
+            cg_op(b, OP_(SUB), cap, cap, Y, 0);
+            cgi2(b, OP_(MUL), cap, C(1.4f));
+            cg_op(b, OP_(MIN), cap, cap, reg, 0);
+            cg_op(b, OP_(MIX), reg, reg, cap, in);
+            SCOPE_END
+        }
+        break;
+    }
     default: { /* side masses framing the view */
         int ax = cg2(b, OP_(SUB), X, cg_u(B1U_U_CAMX));
         cg_op(b, OP_(ABS), ax, ax, 0, 0);
@@ -646,22 +778,122 @@ static void leaf_layer(pctx *P, const leafspec *L) {
         int low = cg3(b, OP_(SSTEP), C(3.4f), C(1.2f), Y);
         cg_op(b, OP_(MAD), reg, low, C(-1.6f), reg);
         FREE(ax, low);
+        /* each tree at this layer's depth carries its own crown: the side masses recede and
+         * the canopy becomes trees, each crown placed over its trunk as the camera sees it */
+        float zlo = L->z < 12.0f ? 0.0f : L->z < 20.0f ? 12.5f : 22.0f, zhi = L->z < 12.0f ? 12.5f : L->z < 20.0f ? 22.0f : 1e9f;
+        int ncr = 0;
+        for (int i = 0; i < P->ntr; i++) if (P->tr[i].z >= zlo && P->tr[i].z < zhi) ncr++;
+        if (ncr) {
+            cgi2(b, OP_(SUB), reg, C(L->z < 12.0f ? 2.2f : 1.5f));
+            for (int i = 0; i < P->ntr; i++) {
+                const ptrunk *T = &P->tr[i];
+                if (T->z < zlo || T->z >= zhi) continue;
+                SCOPE_BEGIN
+                b1u_rng cr;
+                b1u_rng_seed(&cr, P->seed ^ (0xC20ULL + (uint64_t)i * 977ULL));
+                float yc = 3.2f + T->r * 8.0f + b1u_rng_range(&cr, -0.4f, 0.8f);
+                float rx = 2.2f + T->r * 5.0f + b1u_rng_range(&cr, -0.3f, 0.6f), ry = rx * b1u_rng_range(&cr, 0.62f, 0.8f);
+                float ox = b1u_rng_range(&cr, -0.6f, 0.6f);
+                /* the layer plane sees the crown through the camera: scale about the eye */
+                int k = cg2(b, OP_(SUB), C(L->z), P->ro.z);
+                int kd = cg2(b, OP_(SUB), C(T->z), P->ro.z);
+                cg_op(b, OP_(MAX), kd, kd, C(0.3f), 0);
+                cgi2(b, OP_(DIV), k, kd);
+                int ex = cg2(b, OP_(SUB), C(T->x + ox), P->ro.x);
+                cg_op(b, OP_(MAD), ex, ex, k, P->ro.x);
+                cg_op(b, OP_(SUB), ex, X, ex, 0);
+                int ey = cg2(b, OP_(SUB), C(yc), P->ro.y);
+                cg_op(b, OP_(MAD), ey, ey, k, P->ro.y);
+                cg_op(b, OP_(SUB), ey, Y, ey, 0);
+                cgi2(b, OP_(DIV), ex, cg2(b, OP_(MUL), k, C(rx)));
+                cgi2(b, OP_(DIV), ey, cg2(b, OP_(MUL), k, C(ry)));
+                int e = cg2(b, OP_(MUL), ex, ex);
+                cg_op(b, OP_(MAD), e, ey, ey, e);
+                cg_op(b, OP_(SUB), e, C(1.0f), e, 0);
+                cgi2(b, OP_(MUL), e, C(1.6f));
+                cgi2(b, OP_(MAX), reg, e);
+                SCOPE_END
+            }
+        }
         break;
     }
     }
     cgi2(b, OP_(ADD), macro, reg);
     cg_f(b, reg);
-    /* tier 1: clumps — rounded balls of foliage lit with a sphere normal */
+    /* tiles where this layer cannot reach the coverage threshold skip it (macro is the
+     * strongest term; the puffs and leaves add at most 0.76) */
+    int skipl = b1u_pb_label(b);
+    {
+        int may = cg2(b, OP_(GT), macro, C(0.66f + L->dens - 0.8f));
+        b1u_pb_jmp(b, OP_(JNONE), may, skipl);
+        cg_f(b, may);
+    }
+    /* tier 1: clumps. Painted foliage reads as overlapping scales of leaf clusters, not a grid
+     * of equal balls: two offset sheets of lobed puffs of varied size, the upper sheet drawn
+     * over the lower one and shading it just beneath each of its puffs. */
     float s0 = L->scale / 3.2f;
     int v0 = b1u_pb_regs(b, 5);
     int cx = cg2(b, OP_(MUL), X, C(s0)), cy = cg2(b, OP_(MUL), Y, C(s0 * 1.1f));
     cg_op(b, OP_(MAD), cx, wx, C(1.1f), cx);
     cg_op(b, OP_(MAD), cy, wx, C(-0.7f), cy);
     voro(b, v0, cx, cy, 1.0f);
+    /* a puff's radius varies with its cell; its rim is lobed like a cluster of leaves */
+    int r0 = cg3(b, OP_(MAD), v0 + 2, C(0.18f), C(0.34f));
+    int d0 = cg1(b, OP_(MOV), v0);
+    {
+        int an = cg2(b, OP_(ATAN2), v0 + 4, v0 + 3);
+        cg_op(b, OP_(MUL), an, an, C(7.0f), 0);
+        cg_op(b, OP_(MAD), an, v0 + 2, C(43.0f), an);
+        cg_op(b, OP_(SIN), an, an, 0, 0);
+        cg_op(b, OP_(MAD), d0, an, C(0.045f), d0);
+        cg_f(b, an);
+    }
+    /* the rim breaks into leaves: fine noise along it (no straight cell edges) */
+    {
+        int fx = cg2(b, OP_(MUL), cx, C(9.0f)), fy = cg2(b, OP_(MUL), cy, C(9.0f));
+        int fn = cg2(b, OP_(NOISE2), fx, fy);
+        cg_op(b, OP_(MAD), d0, fn, C(0.09f), d0);
+        FREE(fx, fy, fn);
+    }
+    int in0 = cg3(b, OP_(SSTEP), r0, cg2(b, OP_(SUB), r0, C(0.04f)), d0);
+    /* the upper sheet: finer, offset, its own cells */
+    int inB, nBx, nBy, shB;
+    {
+        int vb = b1u_pb_regs(b, 5);
+        int bx = cg3(b, OP_(MAD), cx, C(1.17f), C(0.5f)), by = cg3(b, OP_(MAD), cy, C(1.17f), C(17.37f));
+        voro(b, vb, bx, by, 1.0f);
+        int rb = cg3(b, OP_(MAD), vb + 2, C(0.16f), C(0.3f));
+        int db = cg1(b, OP_(MOV), vb);
+        int an = cg2(b, OP_(ATAN2), vb + 4, vb + 3);
+        cg_op(b, OP_(MUL), an, an, C(8.0f), 0);
+        cg_op(b, OP_(MAD), an, vb + 2, C(37.0f), an);
+        cg_op(b, OP_(SIN), an, an, 0, 0);
+        cg_op(b, OP_(MAD), db, an, C(0.04f), db);
+        cg_f(b, an);
+        {
+            int fx = cg2(b, OP_(MUL), bx, C(9.0f)), fy = cg2(b, OP_(MUL), by, C(9.0f));
+            int fn = cg2(b, OP_(NOISE2), fy, fx);
+            cg_op(b, OP_(MAD), db, fn, C(0.09f), db);
+            FREE(fx, fy, fn);
+        }
+        /* only some of the upper puffs exist: the sheet is broken, so the lower one shows */
+        int keep = cg3(b, OP_(SSTEP), C(0.38f), C(0.3f), cg1(b, OP_(FRACT), cg2(b, OP_(MUL), vb + 2, C(7.31f))));
+        inB = cg3(b, OP_(SSTEP), rb, cg2(b, OP_(SUB), rb, C(0.04f)), db);
+        cgi2(b, OP_(MUL), inB, keep);
+        nBx = cg2(b, OP_(DIV), vb + 3, rb);
+        nBy = cg2(b, OP_(DIV), vb + 4, rb);
+        cg_op(b, OP_(NEG), nBx, nBx, 0, 0);
+        cg_op(b, OP_(NEG), nBy, nBy, 0, 0);
+        /* its shadow: the puff moved down the light */
+        int sy2 = cg2(b, OP_(ADD), vb + 4, cg2(b, OP_(MUL), rb, C(0.55f)));
+        shB = cg2(b, OP_(LEN2), vb + 3, sy2);
+        cg_op(b, OP_(SSTEP), shB, cg2(b, OP_(ADD), rb, C(0.02f)), cg2(b, OP_(SUB), rb, C(0.12f)), shB);
+        cgi2(b, OP_(MUL), shB, keep);
+        FREE(rb, db, keep, sy2, bx, by);
+        free_voro(b, vb);
+    }
     FREE(cx, cy);
-    int r0 = cg3(b, OP_(MAD), v0 + 2, C(0.2f), C(0.5f));
-    int in0 = cg3(b, OP_(SSTEP), r0, cg2(b, OP_(SUB), r0, C(0.04f)), v0);
-    /* tier 2: clusters — smaller balls; behind the clumps they read as shadowed depth */
+    /* tier 2: clusters — smaller bumps inside the puffs */
     int v1 = b1u_pb_regs(b, 5);
     int lx = cg2(b, OP_(MUL), X, C(L->scale)), ly = cg2(b, OP_(MUL), Y, C(L->scale));
     cg_op(b, OP_(MAD), lx, wx, C(1.7f), lx);
@@ -675,29 +907,33 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     voro(b, v2, sx2, sy2, 1.0f);
     FREE(lx, ly, sx2, sy2);
     int leaf = cg3(b, OP_(SSTEP), C(0.55f), C(0.3f), v2);
-    /* coverage: mass + clump/cluster bulges + leaf fringe */
-    int a = cg3(b, OP_(MAD), in0, C(0.42f), macro);
-    cg_op(b, OP_(MAD), a, in1, C(0.2f), a);
-    cg_op(b, OP_(MAD), a, leaf, C(0.1f), a);
-    float th = 0.62f + L->dens;
-    cg_op(b, OP_(SSTEP), a, C(th), C(th + 0.035f), a);
+    /* coverage: mass + puffs + cluster bulges + a leafy fringe */
+    int inC = cg2(b, OP_(MAX), in0, inB);
+    int a = cg3(b, OP_(MAD), inC, C(0.42f), macro);
+    cg_op(b, OP_(MAD), a, in1, C(0.16f), a);
+    cg_op(b, OP_(MAD), a, leaf, C(0.18f), a);
+    float th = 0.66f + L->dens;
+    cg_op(b, OP_(SSTEP), a, C(th), C(th + 0.03f), a);
     /* depth test against opaque geometry */
     int gdep = cg1(b, OP_(LDP), 7);
     int front = cg2(b, OP_(LT), zd, gdep);
     cgi2(b, OP_(MUL), a, front);
     FREE(gdep, front);
-    /* sphere normals (vector from the feature point to the atom, divided by the radius) */
+    /* puff normals (vector from the feature point to the atom, over the radius), the upper
+     * sheet's where it lies, cluster bumps on top */
     const float Lx = 0.45f, Ly = 0.62f, Lz = 0.64f;
     int n0x = cg2(b, OP_(DIV), v0 + 3, r0), n0y = cg2(b, OP_(DIV), v0 + 4, r0);
     cg_op(b, OP_(NEG), n0x, n0x, 0, 0);
     cg_op(b, OP_(NEG), n0y, n0y, 0, 0);
+    int ub = cg2(b, OP_(GT), inB, C(0.5f));
+    cg_op(b, OP_(SEL), n0x, ub, nBx, n0x);
+    cg_op(b, OP_(SEL), n0y, ub, nBy, n0y);
     int n1x = cg2(b, OP_(DIV), v1 + 3, r1), n1y = cg2(b, OP_(DIV), v1 + 4, r1);
     cg_op(b, OP_(NEG), n1x, n1x, 0, 0);
     cg_op(b, OP_(NEG), n1y, n1y, 0, 0);
-    /* clump normal perturbed by cluster bumps inside clumps */
-    int nx = cg3(b, OP_(MAD), n1x, C(0.45f), n0x), ny = cg3(b, OP_(MAD), n1y, C(0.45f), n0y);
-    cg_op(b, OP_(SEL), nx, in0, nx, n1x);
-    cg_op(b, OP_(SEL), ny, in0, ny, n1y);
+    int nx = cg3(b, OP_(MAD), n1x, C(0.3f), n0x), ny = cg3(b, OP_(MAD), n1y, C(0.3f), n0y);
+    cg_op(b, OP_(SEL), nx, inC, nx, n1x);
+    cg_op(b, OP_(SEL), ny, inC, ny, n1y);
     int nn = cg2(b, OP_(LEN2), nx, ny);
     cg_op(b, OP_(MIN), nn, nn, C(0.999f), 0);
     int nz = cg2(b, OP_(MUL), nn, nn);
@@ -706,14 +942,21 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     int l0 = cg2(b, OP_(MUL), nx, C(Lx));
     cg_op(b, OP_(MAD), l0, ny, C(Ly), l0);
     cg_op(b, OP_(MAD), l0, nz, C(Lz), l0);
-    FREE(n0x, n0y, n1x, n1y, nx, ny, nn, nz);
+    /* the upper sheet shades the lower just beneath its puffs */
+    int shd = cg2(b, OP_(SUB), C(1.0f), ub);
+    cgi2(b, OP_(MUL), shd, shB);
+    cg_op(b, OP_(MAD), l0, shd, C(-0.38f), l0);
+    /* the light/shadow edge is leafy, not a clean arc */
+    int lj = cg2(b, OP_(SUB), C(0.5f), v2);
+    cg_op(b, OP_(MAD), l0, lj, C(0.3f), l0);
+    FREE(n0x, n0y, n1x, n1y, nx, ny, nn, nz, nBx, nBy, shB, ub, shd, lj, d0);
     /* outside clumps = recessed foliage: darker */
-    int rec = cg2(b, OP_(SUB), C(1.0f), in0);
+    int rec = cg2(b, OP_(SUB), C(1.0f), inC);
     cg_op(b, OP_(MAD), l0, rec, C(-0.32f), l0);
     /* gaps between clusters inside recessed areas are the darkest */
     int hole = cg2(b, OP_(SUB), C(1.0f), in1);
     cgi2(b, OP_(MUL), hole, rec);
-    cg_op(b, OP_(MAD), l0, hole, C(-0.3f), l0);
+    cg_op(b, OP_(MAD), l0, hole, C(-0.18f), l0);
     FREE(rec, hole);
     /* deep inside a mass is darker (self-shadowing) */
     int deep = cg3(b, OP_(SSTEP), C(th + 0.2f), C(th + 1.0f), macro);
@@ -725,12 +968,15 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     int glow = cg3(b, OP_(SSTEP), C(1.2f), C(0.15f), gd);
     cg_op(b, OP_(MAD), l0, glow, C(0.25f), l0);
     FREE(gx, gy, gd, glow);
+    if (pl->leaf_light != 0.0f) cgi2(b, OP_(ADD), l0, C(pl->leaf_light));
     cg_op(b, OP_(SAT), l0, l0, 0, 0);
     /* painterly quantisation into three tones with soft steps */
-    int q1 = cg3(b, OP_(SSTEP), C(0.22f), C(0.28f), l0);
-    int q2 = cg3(b, OP_(SSTEP), C(0.62f), C(0.68f), l0);
+    int q1 = cg3(b, OP_(SSTEP), C(0.2f), C(0.3f), l0);
+    int q2 = cg3(b, OP_(SSTEP), C(0.58f), C(0.7f), l0);
     int tone = cg2(b, OP_(MUL), q1, C(0.5f));
     cg_op(b, OP_(MAD), tone, q2, C(0.5f), tone);
+    /* the painter's tones are not flat: each keeps some of the form's gradient */
+    cg_op(b, OP_(MIX), tone, tone, l0, C(0.3f));
     FREE(q1, q2);
     /* leaf speckles: small lit leaves on the bright side, dark gaps in shadow */
     int sp = cg2(b, OP_(MUL), v2 + 4, C(-1.0f));
@@ -743,12 +989,10 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     cgi2(b, OP_(MUL), gap, in0);
     cg_op(b, OP_(MAD), tone, gap, C(-0.1f), tone);
     /* clump rim: thin darker contour where a clump overlaps what is behind it */
-    int rim = cg3(b, OP_(SSTEP), C(0.08f), C(0.0f), cg2(b, OP_(SUB), cg3(b, OP_(MAD), v0 + 2, C(0.2f), C(0.5f)), v0));
-    cgi2(b, OP_(MUL), rim, in0);
-    cg_op(b, OP_(MAD), tone, rim, C(-0.15f), tone);
+    int rim = cg1(b, OP_(MOV), C(0.0f)); /* painted foliage is not outlined */
     cg_op(b, OP_(SAT), tone, tone, 0, 0);
-    FREE(sp, gap, leaf, lit_side, rim, in0, in1);
-    if (L->region != 2) { free_voro(b, v1); free_voro(b, v2); }
+    FREE(sp, gap, leaf, lit_side, rim, in0, in1, inB, inC);
+    if (L->region != 2 && L->region != 4) { free_voro(b, v1); free_voro(b, v2); }
     V3 c = ramp3(b, pl->leaf_dark, pl->leaf_mid, pl->leaf_hi, tone);
     cg_f(b, tone);
     /* per-clump hue variety */
@@ -768,11 +1012,13 @@ static void leaf_layer(pctx *P, const leafspec *L) {
         V3 h = v3mix(b, c, K3(b, pl->haze), C(L->haze));
         v3into(b, c, h);
     }
-    if (L->region == 2) {
-        V3 d = v3scale(b, c, C(0.7f));
-        v3into(b, c, d);
+    if (L->region == 2 || L->region == 4) {
+        if (L->region == 2) {
+            V3 d = v3scale(b, c, C(0.7f));
+            v3into(b, c, d);
+        }
         /* blossoms on the foreground bushes */
-        int isf = cg2(b, OP_(LT), v1 + 2, C(0.16f));
+        int isf = cg2(b, OP_(LT), v1 + 2, C(L->region == 4 ? 0.05f : 0.16f));
         int fb = cg3(b, OP_(SSTEP), C(0.5f), C(0.3f), v1);
         cgi2(b, OP_(MUL), isf, fb);
         int petal = cg3(b, OP_(SSTEP), C(0.0f), C(0.2f), v2 + 1);
@@ -799,6 +1045,7 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     int d7 = cg1(b, OP_(LDP), 7);
     cg_op(b, OP_(SEL), d7, cg2(b, OP_(GT), a, C(0.5f)), zd, d7);
     cg_op(b, OP_(STP), 7, d7, 0, 0);
+    b1u_pb_place(b, skipl);
     SCOPE_END
 }
 
@@ -1559,12 +1806,59 @@ static void gen_forest(pctx *P) {
         int above = cg2(b, OP_(GE), yh, C(0.0f));
         int front = cg2(b, OP_(GT), th, C(0.0f));
         int closer = cg2(b, OP_(LT), th, tb);
+        cgi2(b, OP_(AND), above, cg2(b, OP_(LE), yh, C(T->h)));
         cgi2(b, OP_(AND), ok, above);
         cgi2(b, OP_(AND), ok, front);
         cgi2(b, OP_(AND), ok, closer);
         cg_op(b, OP_(SEL), tb, ok, th, tb);
         cg_op(b, OP_(SEL), id, ok, C((float)(1 + i)), id);
         FREE(ox, oz, a, hb, c, disc, ac, ok, th, yh, above, front, closer);
+        SCOPE_END
+    }
+    /* limbs: ray against a cylinder about an oblique axis, kept within the limb's length */
+    for (int i = 0; i < P->nlb; i++) {
+        const plimb *Lm = &P->lb[i];
+        SCOPE_BEGIN
+        const float *A = Lm->a;
+        int ox = cg2(b, OP_(SUB), P->ro.x, C(Lm->c[0])), oy = cg2(b, OP_(SUB), P->ro.y, C(Lm->c[1])), oz = cg2(b, OP_(SUB), P->ro.z, C(Lm->c[2]));
+        int da = cg2(b, OP_(MUL), P->rd.x, C(A[0]));
+        cg_op(b, OP_(MAD), da, P->rd.y, C(A[1]), da);
+        cg_op(b, OP_(MAD), da, P->rd.z, C(A[2]), da);
+        int oa = cg2(b, OP_(MUL), ox, C(A[0]));
+        cg_op(b, OP_(MAD), oa, oy, C(A[1]), oa);
+        cg_op(b, OP_(MAD), oa, oz, C(A[2]), oa);
+        /* components across the axis */
+        int dx = cg2(b, OP_(MUL), da, C(-A[0])), dy = cg2(b, OP_(MUL), da, C(-A[1])), dz = cg2(b, OP_(MUL), da, C(-A[2]));
+        cgi2(b, OP_(ADD), dx, P->rd.x); cgi2(b, OP_(ADD), dy, P->rd.y); cgi2(b, OP_(ADD), dz, P->rd.z);
+        int px = cg2(b, OP_(MUL), oa, C(-A[0])), py = cg2(b, OP_(MUL), oa, C(-A[1])), pz = cg2(b, OP_(MUL), oa, C(-A[2]));
+        cgi2(b, OP_(ADD), px, ox); cgi2(b, OP_(ADD), py, oy); cgi2(b, OP_(ADD), pz, oz);
+        int qa = cg2(b, OP_(MUL), dx, dx);
+        cg_op(b, OP_(MAD), qa, dy, dy, qa);
+        cg_op(b, OP_(MAD), qa, dz, dz, qa);
+        int qb = cg2(b, OP_(MUL), dx, px);
+        cg_op(b, OP_(MAD), qb, dy, py, qb);
+        cg_op(b, OP_(MAD), qb, dz, pz, qb);
+        int qc = cg2(b, OP_(MUL), px, px);
+        cg_op(b, OP_(MAD), qc, py, py, qc);
+        cg_op(b, OP_(MAD), qc, pz, pz, qc);
+        cgi2(b, OP_(SUB), qc, C(Lm->r * Lm->r));
+        int disc = cg2(b, OP_(MUL), qb, qb);
+        cg_op(b, OP_(MUL), qc, qc, qa, 0);
+        cgi2(b, OP_(SUB), disc, qc);
+        int ok = cg2(b, OP_(GT), disc, C(0.0f));
+        cg_op(b, OP_(MAX), disc, disc, C(0.0f), 0);
+        cg_op(b, OP_(SQRT), disc, disc, 0, 0);
+        int th = cg2(b, OP_(ADD), qb, disc);
+        cg_op(b, OP_(NEG), th, th, 0, 0);
+        cg_op(b, OP_(MAX), qa, qa, C(1e-6f), 0);
+        cgi2(b, OP_(DIV), th, qa);
+        int sa = cg3(b, OP_(MAD), da, th, oa); /* position along the limb */
+        cgi2(b, OP_(AND), ok, cg2(b, OP_(GE), sa, C(0.0f)));
+        cgi2(b, OP_(AND), ok, cg2(b, OP_(LE), sa, C(Lm->len)));
+        cgi2(b, OP_(AND), ok, cg2(b, OP_(GT), th, C(0.0f)));
+        cgi2(b, OP_(AND), ok, cg2(b, OP_(LT), th, tb));
+        cg_op(b, OP_(SEL), tb, ok, th, tb);
+        cg_op(b, OP_(SEL), id, ok, C((float)(200 + i)), id);
         SCOPE_END
     }
     for (int i = 0; i < P->nbx; i++) {
@@ -1713,23 +2007,38 @@ static void gen_forest(pctx *P) {
             V3 n = {cg2(b, OP_(SUB), p.x, C(T->x)), cg1(b, OP_(MOV), C(0.0f)), cg2(b, OP_(SUB), p.z, C(T->z))};
             cgi2(b, OP_(MUL), n.x, C(1.0f / T->r));
             cgi2(b, OP_(MUL), n.z, C(1.0f / T->r));
-            V3 alb = bark_tex(P, p, n, T, dist);
-            int light = dapple(P, p);
-            int ao = cg3(b, OP_(SSTEP), C(-0.2f), C(1.6f), p.y);
-            cg_op(b, OP_(MAD), ao, ao, C(0.5f), C(0.5f));
-            V3 c = shade(P, alb, n, light, ao);
-            /* rim light on the sun-facing edge */
-            int rim = cg2(b, OP_(MUL), n.x, P->rd.z);
-            cg_op(b, OP_(MUL), rim, rim, C(P->L[0] > 0 ? 1.0f : -1.0f), 0);
-            cg_op(b, OP_(SSTEP), rim, C(0.75f), C(0.98f), rim);
-            cgi2(b, OP_(MUL), rim, light);
-            cgi2(b, OP_(MUL), rim, C(0.35f));
-            V3 rc = K3(b, pl->hi_tint);
-            cg_op(b, OP_(MIX), c.x, c.x, rc.x, rim); cg_op(b, OP_(MIX), c.y, c.y, rc.y, rim); cg_op(b, OP_(MIX), c.z, c.z, rc.z, rim);
+            V3 c = bark_shade(P, p, n, T, dist);
             V3 sel = v3sel(b, is, c, G);
             v3into(b, G, sel);
-            v3free(b, n); v3free(b, alb); v3free(b, c);
-            FREE(light, ao, rim);
+            v3free(b, n); v3free(b, c);
+            b1u_pb_place(b, sk);
+            cg_f(b, is);
+            SCOPE_END
+        }
+    DBG("limbs");
+        /* limbs: the same bark about their own axis */
+        for (int i = 0; i < P->nlb; i++) {
+            const plimb *Lm = &P->lb[i];
+            SCOPE_BEGIN
+            int is = cg2(b, OP_(EQ), id, C((float)(200 + i)));
+            int sk = b1u_pb_label(b);
+            b1u_pb_jmp(b, OP_(JNONE), is, sk);
+            V3 q = {cg2(b, OP_(SUB), p.x, C(Lm->c[0])), cg2(b, OP_(SUB), p.y, C(Lm->c[1])), cg2(b, OP_(SUB), p.z, C(Lm->c[2]))};
+            int sa = cg2(b, OP_(MUL), q.x, C(Lm->a[0]));
+            cg_op(b, OP_(MAD), sa, q.y, C(Lm->a[1]), sa);
+            cg_op(b, OP_(MAD), sa, q.z, C(Lm->a[2]), sa);
+            cg_op(b, OP_(MAD), q.x, sa, C(-Lm->a[0]), q.x);
+            cg_op(b, OP_(MAD), q.y, sa, C(-Lm->a[1]), q.y);
+            cg_op(b, OP_(MAD), q.z, sa, C(-Lm->a[2]), q.z);
+            cgi2(b, OP_(MUL), q.x, C(1.0f / Lm->r)); cgi2(b, OP_(MUL), q.y, C(1.0f / Lm->r)); cgi2(b, OP_(MUL), q.z, C(1.0f / Lm->r));
+            ptrunk lt = P->tr[Lm->tr];
+            lt.r = Lm->r;
+            lt.ivy = 0;
+            V3 c = bark_shade(P, p, q, &lt, dist);
+            V3 sel = v3sel(b, is, c, G);
+            v3into(b, G, sel);
+            v3free(b, q); v3free(b, c);
+            cg_f(b, sa);
             b1u_pb_place(b, sk);
             cg_f(b, is);
             SCOPE_END
@@ -1839,17 +2148,26 @@ static void gen_forest(pctx *P) {
     /* ---- mid canopy masses (behind the near geometry) ---- */
     const int biome = P->s->biome;
     const float db = biome == B1U_BIOME_FOREST ? 0.9f : 0.0f; /* denser forest walls */
-    leafspec mid = {28.0f, 2.0f, 0.28f, 3, -3.4f + db, 0.0f};
+    leafspec mid = {28.0f, 2.0f, 0.42f, 3, -3.4f + db, 0.0f};
     if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) leaf_layer(P, &mid);
 
     DBG("midcanopy");
     /* ---- side masses and overhead canopy framing the clearing ---- */
-    leafspec side2 = {16.0f, 2.6f, 0.16f, 3, -2.1f + db, 0.05f};
+    leafspec side2 = {16.0f, 2.6f, 0.26f, 3, -2.1f + db, 0.05f};
     if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) leaf_layer(P, &side2);
     leafspec side = {9.5f, 3.0f, 0.04f, 3, -1.7f + db * 0.6f - (biome == B1U_BIOME_SHORE ? 0.6f : 0.0f), 0.08f};
     if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &side);
     leafspec canopy = {6.5f, 3.4f, 0.0f, 0, 4.9f, 0.0f};
     if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &canopy);
+    /* undergrowth: bushes, ferns and flowers beside the path, far to near */
+    if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) {
+        leafspec ug2 = {15.0f, 4.2f, 0.2f, 4, 0.75f, 0.02f};
+        leaf_layer(P, &ug2);
+        leafspec ug1 = {10.0f, 4.6f, 0.08f, 4, 0.85f, 0.0f};
+        leaf_layer(P, &ug1);
+        leafspec ug0 = {6.0f, 5.2f, 0.0f, 4, 0.8f, 0.0f};
+        leaf_layer(P, &ug0);
+    }
     /* ---- god rays through the canopy gap ---- */
     {
         int dx = cg2(b, OP_(SUB), P->sx, cg_u(PU_SUNSX)), dy = cg2(b, OP_(SUB), P->sy, cg_u(PU_SUNSY));
@@ -1879,7 +2197,7 @@ static void gen_forest(pctx *P) {
         FREE(dx, dy, d, ang, na, rays, na2, r2, fall, down, occ, vis, glow);
     }
     /* ---- foreground bushes with blossoms, grass blades ---- */
-    leafspec fg = {2.2f, 4.6f, 0.0f, 2, -2.1f, 0.0f};
+    leafspec fg = {2.2f, 4.6f, 0.0f, 2, -1.55f, 0.0f};
     leaf_layer(P, &fg);
     fg_grass(P);
     /* ---- pollen / dust motes (fireflies at night) drifting through the light ---- */
@@ -1988,7 +2306,8 @@ static void gen_forest(pctx *P) {
  * floor and the classroom wall. The same test integrated along the view ray gives the
  * volumetric shafts and the dust that floats in them. Through the glass: sky, clouds,
  * distant blocks with lit windows, utility poles and wires, backlit tree canopies — each
- * on its own parallax plane. The floor is polished boards reflecting the hall (one bounce).
+ * on its own parallax plane. The floor is glossy tiles (or waxed boards) reflecting the hall
+ * (one bounce).
  */
 #define CW 2.1f
 #define CH 3.0f
@@ -2228,6 +2547,13 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
             voro(b, v, vx, vy, 0.9f);
             FREE(vx, vy);
         }
+        /* leaves: a fine cell field (frays the crown edge, breaks up each clump) */
+        int vf = b1u_pb_regs(b, 5);
+        {
+            int vx = cg2(b, OP_(MUL), TZ, C(8.5f)), vy = cg2(b, OP_(MUL), TY, C(8.5f));
+            voro(b, vf, vx, vy, 0.95f);
+            FREE(vx, vy);
+        }
         int tc = cg2(b, OP_(MUL), TZ, C(1.0f / 7.0f));
         cg_f(b, TZ);
         int ts = cg1(b, OP_(FLOOR), tc);
@@ -2247,6 +2573,10 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         cg_op(b, OP_(SQRT), el, el, 0, 0);
         cg_op(b, OP_(MAD), el, v, C(0.42f), el);
         cgi2(b, OP_(SUB), el, C(0.12f));
+        /* the leaf field frays the crown edge into sprays, so it reads as foliage against
+         * the glow rather than as a heap of stones */
+        cg_op(b, OP_(MAD), el, vf, C(0.34f), el);
+        cgi2(b, OP_(SUB), el, C(0.1f));
         /* trunk below the crown */
         cg_op(b, OP_(ABS), k, tc, 0, 0);
         cg_op(b, OP_(SSTEP), k, C(0.2f), C(0.13f), k);
@@ -2273,6 +2603,16 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         cg_op(b, OP_(SSTEP), w, C(0.55f), C(0.05f), v); /* rounded: clump centres a touch lighter */
         cg_op(b, OP_(MAD), w, w, C(0.3f), C(0.8f));
         cgi2(b, OP_(MUL), tone, w);
+        /* each leaf spray its own value, a dark crease between sprays */
+        cg_op(b, OP_(MAD), w, vf + 2, C(0.35f), C(0.8f));
+        cgi2(b, OP_(MUL), tone, w);
+        cg_op(b, OP_(SSTEP), w, C(0.0f), C(0.05f), vf + 1);
+        cg_op(b, OP_(MAD), w, w, C(0.25f), C(0.75f));
+        cgi2(b, OP_(MUL), tone, w);
+        /* sprays on the sun side of a clump catch the rim too */
+        cg_op(b, OP_(SSTEP), w, C(0.5f), C(0.1f), vf);
+        cgi2(b, OP_(MUL), rim, cg3(b, OP_(MAD), w, C(0.4f), C(0.6f)));
+        free_voro(b, vf);
         free_voro(b, v);
         FREE(w, el);
         V3 tcol = v3mov(b, K3(b, P->cp.tree));
@@ -2378,6 +2718,49 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     int ao = cg1(b, OP_(MOV), C(1.0f));
     int gloss = cg1(b, OP_(MOV), C(0.0f));
     DBG("c-floor");
+    /* --- floor: large glossy vinyl tiles, square grid, near-mirror finish --- */
+    if (P->cp.floor_tile >= 0.5f) {
+        SCOPE_BEGIN
+        int sk = b1u_pb_label(b);
+        b1u_pb_jmp(b, OP_(JNONE), isf, sk);
+        const float TS = 0.70f; /* tile edge, metres: six across the hall */
+        int gx = cg3(b, OP_(MAD), p.x, C(1.0f / TS), C(CW / TS));
+        int gz = cg2(b, OP_(MUL), p.z, C(1.0f / TS));
+        int ix = cg1(b, OP_(FLOOR), gx), iz = cg1(b, OP_(FLOOR), gz);
+        cg_op(b, OP_(FRACT), gx, gx, 0, 0);
+        cg_op(b, OP_(FRACT), gz, gz, 0, 0);
+        int dx = cg2(b, OP_(SUB), C(1.0f), gx);
+        cgi2(b, OP_(MIN), dx, gx);
+        int dz = cg2(b, OP_(SUB), C(1.0f), gz);
+        cgi2(b, OP_(MIN), dz, gz);
+        cgi2(b, OP_(MIN), dx, dz);
+        cgi2(b, OP_(MUL), dx, C(TS)); /* metres to the nearest joint */
+        int ge = cg2(b, OP_(ADD), aa, C(0.004f));
+        int gap = cg3(b, OP_(SSTEP), ge, C(0.002f), dx);
+        cgi2(b, OP_(MUL), gap, cg3(b, OP_(SSTEP), C(0.05f), C(0.01f), aa));
+        /* each tile its own faint shade; slow scuffs and a sheen of wear down the middle */
+        int tone = cg2(b, OP_(HASH2), ix, iz);
+        cg_op(b, OP_(MAD), tone, tone, C(0.10f), C(0.95f));
+        int n2 = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), p.x, C(2.5f)), cg2(b, OP_(MUL), p.z, C(0.9f)), C(3.0f));
+        cg_op(b, OP_(MAD), tone, n2, C(0.08f), tone);
+        cg_op(b, OP_(MAD), tone, gap, C(-0.45f), tone);
+        V3 c = v3mov(b, K3(b, P->cp.tile));
+        c_mul(b, c, tone);
+        c_sel(b, alb, isf, c);
+        v3free(b, c);
+        int ax = cg1(b, OP_(ABS), p.x);
+        int gl = cg3(b, OP_(MAD), n2, C(0.12f), C(0.9f));
+        cg_op(b, OP_(MAD), gl, gap, C(-0.7f), gl);
+        cg_op(b, OP_(SEL), gloss, isf, gl, gloss);
+        cg_op(b, OP_(SEL), ndl, isf, C(0.62f), ndl);
+        int a = cg2(b, OP_(SUB), C(CW), ax);
+        cg_op(b, OP_(SSTEP), a, C(0.0f), C(0.45f), a);
+        cg_op(b, OP_(MAD), a, a, C(0.45f), C(0.55f));
+        cg_op(b, OP_(SEL), ao, isf, a, ao);
+        FREE(gx, gz, ix, iz, dx, dz, ge, gap, tone, n2, ax, gl, a);
+        b1u_pb_place(b, sk);
+        SCOPE_END
+    } else
     /* --- floor: polished boards along the hall, staggered butt joints --- */
     {
         SCOPE_BEGIN
@@ -2920,7 +3303,11 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         int fr = cg2(b, OP_(DIV), cg1(b, OP_(NEG), rd.y), cg3(b, OP_(LEN3), rd.x, rd.y, rd.z));
         cg_op(b, OP_(SUB), fr, C(1.0f), fr, 0);
         cg_op(b, OP_(POW), fr, fr, C(4.0f), 0);
-        cg_op(b, OP_(MAD), fr, fr, C(0.6f), C(0.10f));
+        /* vinyl tiles mirror the hall even looking straight down; wax only at grazing angles */
+        if (P->cp.floor_tile >= 0.5f)
+            cg_op(b, OP_(MAD), fr, fr, C(0.5f), C(0.34f));
+        else
+            cg_op(b, OP_(MAD), fr, fr, C(0.6f), C(0.10f));
         cgi2(b, OP_(MUL), fr, gloss);
         cgi2(b, OP_(MUL), fr, C(P->cp.gloss));
         cg_op(b, OP_(SAT), fr, fr, 0, 0);
@@ -2932,7 +3319,9 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         {
             int px = cg1(b, OP_(ATTR), B1U_ATTR_X), py = cg1(b, OP_(ATTR), B1U_ATTR_Y);
             int j = cg2(b, OP_(HASH2), px, py);
-            cg_op(b, OP_(MAD), j, j, C(0.10f), C(0.95f));
+            /* waxed boards smear the reflection; vinyl tiles mirror it almost sharp */
+            float jw = P->cp.floor_tile >= 0.5f ? 0.03f : 0.10f;
+            cg_op(b, OP_(MAD), j, j, C(jw), C(1.0f - jw * 0.5f));
             cg_op(b, OP_(MAX), p.y, p.y, C(0.001f), 0);
             cg_op(b, OP_(NEG), rd.y, rd.y, 0, 0);
             cgi2(b, OP_(MUL), rd.y, j);
@@ -3097,7 +3486,7 @@ static int param_specs(pctx *P, pspec *o) {
         PS("corr.floor_gloss", &c->gloss, 1); PS("corr.door", c->door, 3); PS("corr.curtain", c->curtain, 3);
         PS("corr.sky_horizon", c->sky_hor, 3); PS("corr.sky_zenith", c->sky_top, 3); PS("corr.tree", c->tree, 3);
         PS("corr.tree_rim", c->tree_rim, 3); PS("corr.shaft", c->shaft, 4); PS("corr.haze", c->haze, 4);
-        PS("corr.motes", &c->motes, 1);
+        PS("corr.motes", &c->motes, 1); PS("corr.floor_tile", &c->floor_tile, 1); PS("corr.tile", c->tile, 3);
     } else {
         PS("pal.sky_top", p->sky_top, 3); PS("pal.sky_horizon", p->sky_hor, 3); PS("pal.sun", p->sun, 3);
         PS("pal.ambient", p->amb, 3); PS("pal.shadow", p->shadow, 3); PS("pal.haze", p->haze, 3);
@@ -3106,7 +3495,7 @@ static int param_specs(pctx *P, pspec *o) {
         PS("pal.grass_hi", p->grass_hi, 3); PS("pal.stone", p->stone, 3); PS("pal.stone_dark", p->stone_dark, 3);
         PS("pal.moss", p->moss, 3); PS("pal.bark", p->bark, 3); PS("pal.bark_dark", p->bark_dark, 3);
         PS("pal.soil", p->soil, 3); PS("pal.flower0", p->flowers[0], 3); PS("pal.flower1", p->flowers[1], 3);
-        PS("pal.flower2", p->flowers[2], 3); PS("pal.flower3", p->flowers[3], 3);
+        PS("pal.flower2", p->flowers[2], 3); PS("pal.flower3", p->flowers[3], 3); PS("pal.leaf_light", &p->leaf_light, 1);
     }
     PS("post.exposure", &p->exposure, 1); PS("post.hi_tint", p->hi_tint, 3); PS("post.lo_tint", p->lo_tint, 3);
     PS("post.bloom", &q->bloom, 1); PS("post.saturation", &q->saturation, 1); PS("post.grain", &q->grain, 1);
@@ -3124,31 +3513,43 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
     make_palette(&P->pal, s, s->seed);
     P->pp = (postp){0.06f, 1.12f, 0.045f, 0.07f, 0.55f, 0.0025f};
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
-        P->pal.exposure = 1.05f;
-        s3(P->pal.hi_tint, 1.0f, 0.86f, 0.80f);
-        s3(P->pal.lo_tint, 0.20f, 0.18f, 0.42f);
+        P->pal.exposure = 1.3650f;
+        s3(P->pal.hi_tint, 1.000f, 0.860f, 0.800f);
+        s3(P->pal.lo_tint, 0.100f, 0.180f, 0.520f);
         P->pp.bloom = 0.04f;
         cparams *c = &P->cp;
-        s3(c->sun, 2.1f, 1.12f, 0.52f);
+        s3(c->sun, 1.517f, 0.809f, 0.376f);
         c->sun_slope[0] = 0.27f;
         c->sun_slope[1] = 0.58f;
-        s3(c->ambient, 0.27f, 0.27f, 0.47f);
-        s3(c->bounce, 0.26f, 0.156f, 0.109f);
-        s3(c->wall, 0.80f, 0.77f, 0.72f);
-        s3(c->wainscot, 0.54f, 0.58f, 0.64f);
-        s3(c->window_wall, 0.78f, 0.74f, 0.70f);
-        s3(c->floor_a, 0.48f, 0.31f, 0.20f);
-        s3(c->floor_b, 0.68f, 0.47f, 0.30f);
-        s3(c->door, 0.50f, 0.35f, 0.25f);
+        s3(c->ambient, 0.170f, 0.270f, 0.570f);
+        s3(c->bounce, 0.210f, 0.156f, 0.219f);
+        s3(c->wall, 0.592f, 0.556f, 0.506f);
+        s3(c->wainscot, 0.417f, 0.493f, 0.587f);
+        s3(c->window_wall, 1.186f, 1.125f, 1.065f);
+        s3(c->floor_a, 0.480f, 0.310f, 0.260f);
+        s3(c->floor_b, 0.680f, 0.470f, 0.360f);
+        s3(c->door, 0.500f, 0.350f, 0.250f);
         s3(c->curtain, 0.97f, 0.91f, 0.80f);
-        s3(c->sky_hor, 1.0f, 0.56f, 0.36f);
-        s3(c->sky_top, 0.46f, 0.42f, 0.80f);
-        s3(c->tree, 0.06f, 0.09f, 0.12f);
-        s3(c->tree_rim, 0.95f, 0.52f, 0.30f);
-        c->shaft[0] = 1.0f; c->shaft[1] = 0.54f; c->shaft[2] = 0.26f; c->shaft[3] = 0.045f;
-        c->haze[0] = 0.98f; c->haze[1] = 0.70f; c->haze[2] = 0.60f; c->haze[3] = 0.024f;
+        s3(c->sky_hor, 0.850f, 0.476f, 0.306f);
+        s3(c->sky_top, 0.460f, 0.420f, 0.800f);
+        s3(c->tree, 0.050f, 0.090f, 0.230f);
+        s3(c->tree_rim, 0.950f, 0.520f, 0.300f);
+        c->shaft[0] = 0.950f; c->shaft[1] = 0.540f; c->shaft[2] = 0.310f; c->shaft[3] = 0.0450f;
+        c->haze[0] = 1.069f; c->haze[1] = 0.805f; c->haze[2] = 0.747f; c->haze[3] = 0.0240f;
         c->motes = 0.9f;
-        c->gloss = 1.0f;
+        c->gloss = 1.3f;
+        /* glossy vinyl tiles (1) or waxed boards (0) */
+        c->floor_tile = 1.0f;
+        s3(c->tile, 0.405f, 0.462f, 0.592f);
+        /* the corridor's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
+        P->pp.grain = 0.0585f;
+        P->pp.halftone = 0.0910f;
+        P->pp.vignette = 0.7150f;
+    } else if (P->pal.night == 0 && s->sky != B1U_SKY_SUNSET && s->sky != B1U_SKY_DAWN) {
+        /* the day forest's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
+        P->pp.saturation = 1.4560f;
+        P->pp.vignette = 1.2084f;
+        P->pp.bloom = 0.0780f;
     }
     pspec sp[MAX_SPECS];
     int n = param_specs(P, sp);
