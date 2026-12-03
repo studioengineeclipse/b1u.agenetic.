@@ -67,7 +67,7 @@ static void usage(void) {
             "common: -w W -h H --seed N --threads N --scene file.b1s --program file.b1a|.b1x --quality 0|1|2\n"
             "params: --params p.b1w  --param name=v[,v,v,v] (repeatable)\n"
             "synth:  --corpus c.b1w [--k N] [--iters rounds] [--structure v] [--blur px] [--coherence v]\n"
-            "        [--place v] [--subject v] [--chroma v] [--energy v] [--anchor v] [--plate auto|v] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
+            "        [--place v] [--subject v] [--chroma v] [--energy v] [--anchor v] [--plate auto|v] [--fill-holes] [--grade v] [--sharp v] [--synth-mix v] [--guide g.png]\n"
             "        generate the final pixels from a learned corpus (render, video, serve)\n"
             "debug:  --dump-planes prefix | --dump-tensors f.b1w (render), B1U_PROFILE=1, B1U_POISON=1, B1U_DEBUG_REGS=1\n",
             b1u_version());
@@ -126,6 +126,7 @@ static int parse(int argc, char **argv, int start, opts *o) {
         else if (!strcmp(a, "--grade")) o->so.grade = num(a, NEXT(), 0, 1);
         else if (!strcmp(a, "--energy")) o->so.energy = num(a, NEXT(), 0, 100);
         else if (!strcmp(a, "--anchor")) o->so.anchor = num(a, NEXT(), 0, 1e6f);
+        else if (!strcmp(a, "--fill-holes")) o->so.fill_holes = 1;
         else if (!strcmp(a, "--plate")) {
             const char *v = NEXT();
             o->so.plate = !strcmp(v, "auto") ? -1.0f : num(a, v, 0, 1);
@@ -256,8 +257,8 @@ static void report_synth(void) {
     if (!g_synth.s) return;
     b1u_synth_stats st;
     b1u_synth_get_stats(g_synth.s, &st);
-    fprintf(stderr, "  synth: %.1f ms, %.2f G lane-ops, mean patch error %.5f, coherence %.1f%%, corpus frames", st.ms,
-            (double)st.lane_ops / 1e9, st.mean_err, st.coherence * 100.0);
+    fprintf(stderr, "  synth: %.1f ms, %.2f G lane-ops, mean patch error %.5f, coherence %.1f%% (detail %.1f%%), corpus frames",
+            st.ms, (double)st.lane_ops / 1e9, st.mean_err, st.coherence * 100.0, st.coherence_detail * 100.0);
     for (int i = 0; i < st.k; i++) fprintf(stderr, " %d%s", st.chosen[i], i >= st.k - st.nsubj ? "(subject)" : "");
     fputc('\n', stderr);
 }

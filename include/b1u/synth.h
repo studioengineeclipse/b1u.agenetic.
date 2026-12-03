@@ -57,6 +57,8 @@ typedef struct {
     float energy;    /* weight of texture energy (busy vs flat) in the match (default 0: off) */
     float anchor;    /* how rigidly an aligned corpus character stays in place on its figure (default 20) */
     float cut;       /* mean guide change (0..1) that starts a new shot in video (default 0.06) */
+    int fill_holes;  /* fill the plate's character holes when its masks had motion evidence:
+                        steadier video, slightly more fragmented drawing (default 0) */
     float plate;     /* lay the cleanest world frame (minus its characters) under the guide, 0..1,
                         panning with the camera (default -1: auto, 0.8 when the shot has
                         characters, off for pure scenery) */
@@ -94,6 +96,7 @@ typedef struct {
     double ms;           /* wall time of the last frame */
     double mean_err;     /* mean patch distance of the final field */
     double coherence;    /* fraction of atoms whose match continues its right neighbour's */
+    double coherence_detail; /* the same, among atoms where the output has drawn detail */
     int levels;
     int nsubj;           /* chosen frames aligned onto the guide's subject */
     uint64_t lane_ops;

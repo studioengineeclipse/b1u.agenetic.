@@ -171,7 +171,22 @@ holes is then synthesised from the corpus by coherence with its surroundings, as
 PatchMatch inpainting. On the fight benchmark this halves the patch error (0.0250 → 0.0123)
 and lowers flicker (12.39 → 11.88), with no regression on any case.
 
-Two alternatives were rejected by the evaluation gate:
+**Filling holes (opt-in, `--fill-holes`).** The plate's character holes can instead be
+filled by continuing the background around them (push-pull). This is done only when the
+plate frame comes from a video clip, where its masks had motion evidence. A still's masks
+rest on ink alone, and they can mark large false regions. On the fight benchmarks the fill
+trades:
+
+| measure | change |
+|---|---|
+| flicker | −21% to −25% |
+| jumps | 10–14 → 1–2 |
+| patch error | −55% |
+| coherence | −1.1 to −1.3 points, also among atoms with drawn detail |
+
+It is not a pure improvement, so it is not the default.
+
+Rejected by the evaluation gate:
 
 - Filling the holes with a smooth push-pull fill improved the fight more (8.57 flicker, 2 jumps).
   But when corpus subject maps mark large false regions, as B1U's own outlined foliage does, the
@@ -214,6 +229,7 @@ live session.
 | `--sharp v` | 4 | final vote: weight of the atom's own match against its 8 neighbours |
 | `--anchor v` | 20 | how rigidly an aligned corpus character keeps its shape on its figure |
 | `--plate auto\|v` | auto | background plate strength 0..1 (auto: 0.8 with characters, off for scenery; 0: off) |
+| `--fill-holes` | off | fill the plate's character holes when its masks had motion evidence: steadier video, slightly more fragmented drawing |
 | `--synth-mix v` | 0 | blend of the guide's own colour |
 
 `--sharp 1e6` makes every atom show exactly its own match. The test suite uses this to

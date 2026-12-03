@@ -6,11 +6,13 @@ B1U evaluation gate: measure renders, compare them with a blessed baseline, refu
     python3 tools/eval/b1u_eval.py check [--cases a,b] [--strict-perf]   # exit 1 on regression
     python3 tools/eval/b1u_eval.py bless [--cases a,b]                   # write the baseline
 
-Cases live in tools/eval/cases.json. A case's corpus is either "@synthetic" (built here from
-two B1U renders, so the gate runs anywhere) or a path that may use $VARS (for corpora learned
-from private material, e.g. B1U_EVAL_CORPORA=/path). A baseline applies only to the exact
-corpus it was measured on: corpora are identified by their pack seal (SHA-256), and a case
-whose corpus is missing or differs is reported SKIPPED, never passed.
+Cases live in tools/eval/cases.json. A case's corpus is one of:
+  "@synthetic", "@synthetic-chars"   learned here from B1U renders (runs anywhere)
+  {"sources": [...], "w", "h"}       learned here from source files ($VARS and globs allowed)
+  a path to a .b1w ($VARS allowed)    a prebuilt pack
+A baseline applies only to the same corpus: learned corpora are identified by their sources
+and settings (so a change to learning is judged on its results), prebuilt packs by their
+seal. A case whose corpus is missing or differs is reported SKIPPED, never passed.
 
 What is measured (and why):
   identical      output digest equals the baseline's: the strongest statement, nothing changed
@@ -18,6 +20,7 @@ What is measured (and why):
                  and jumps (frames changing by more than 20) -- temporal stability
   patch_error    the synthesiser's final mean patch distance -- fit of output to corpus
   coherence      share of atoms continuing their neighbour's copy -- intact drawn structure
+  coherence_detail   the same among atoms with drawn detail (output gradient above median)
   detail         mean luminance gradient -- reported, not gated (sharper is not always better)
   wall_s, peak_rss_mb   cost; warnings unless --strict-perf
 A regression in a deterministic metric fails the check; an unchanged digest passes outright.
@@ -122,18 +125,58 @@ def measure_frames(frames):
     return m
 
 
-SYNTH_RE = re.compile(r"synth: ([\d.]+) ms, ([\d.]+) G lane-ops, mean patch error ([\d.]+), coherence ([\d.]+)%")
+SYNTH_RE = re.compile(r"synth: ([\d.]+) ms, ([\d.]+) G lane-ops, mean patch error ([\d.]+), coherence ([\d.]+)%(?: \(detail ([\d.]+)%\))?")
+
+
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def learned_corpus(b1u, work, spec, name):
+    """learn a corpus from source files (paths may use $VARS and globs). Its identity is the
+    sources (their bytes and captions) and the learn settings, not the resulting pack, so a
+    change to learning itself (e.g. subject detection) is compared on its results instead of
+    being skipped as a different corpus. -> (path, corpus_id) or (None, reason)"""
+    import glob
+    args, ident = [b1u, "learn"], hashlib.sha256()
+    for src in spec["sources"]:
+        pat = os.path.expandvars(src["path"])
+        hits = sorted(glob.glob(pat)) if "$" not in pat else []
+        if not hits:
+            return None, "source not available: %s" % src["path"]
+        args += [hits[0], "--tags", src.get("tags", "")]
+        ident.update(file_sha(hits[0]).encode() + b"|" + src.get("tags", "").encode() + b"\n")
+    opts = ["-w", str(spec["w"]), "-h", str(spec["h"]), "--every", str(spec.get("every", 0.25))]
+    ident.update(" ".join(opts).encode())
+    out = os.path.join(work, name + "-learned.b1w")
+    rc, _, _ = run_child(args + opts + ["-o", out], os.path.join(work, name + "-learn.log"))
+    if rc != 0:
+        return None, "learning failed (see %s)" % os.path.join(work, name + "-learn.log")
+    return out, "src:" + ident.hexdigest()
 
 
 def run_case(case, b1u, work):
     corpus = case["corpus"]
-    if corpus in SYNTHETIC:
+    corpus_id = None
+    if isinstance(corpus, dict):
+        corpus, why = learned_corpus(b1u, work, corpus, case["name"])
+        if corpus is None:
+            return {"status": "SKIPPED", "reason": why}
+        corpus_id = why
+    elif corpus in SYNTHETIC:
+        # identified by its recipe (prompts, captions), so changes to learning stay comparable
+        corpus_id = "syn:" + hashlib.sha256(json.dumps(SYNTHETIC[corpus]).encode()).hexdigest()
         corpus = synthetic_corpus(b1u, work, corpus)
     else:
         corpus = os.path.expandvars(corpus)
         if "$" in corpus or not os.path.exists(corpus):
             return {"status": "SKIPPED", "reason": "corpus not available: %s" % case["corpus"]}
     seal = pack_seal(corpus)
+    corpus_id = corpus_id or "seal:" + seal
     d = os.path.join(work, case["name"])
     os.makedirs(d, exist_ok=True)
     base = [b1u, case["kind"], case["prompt"], "-w", str(case["w"]), "-h", str(case["h"]), "--corpus", corpus]
@@ -162,7 +205,9 @@ def run_case(case, b1u, work):
         last = stats[-1]
         m["patch_error"] = float(last[2])
         m["coherence"] = float(last[3])
-    m.update({"digest": h.hexdigest(), "corpus_seal": seal, "wall_s": round(wall, 2), "peak_rss_mb": round(rss, 1),
+        if last[4]:
+            m["coherence_detail"] = float(last[4])
+    m.update({"digest": h.hexdigest(), "corpus_seal": seal, "corpus_id": corpus_id, "wall_s": round(wall, 2), "peak_rss_mb": round(rss, 1),
               "status": "MEASURED"})
     return m
 
@@ -173,8 +218,11 @@ def compare(name, cur, ref, strict_perf):
         return cur.get("status", "ERROR"), [cur.get("reason", "")]
     if ref is None:
         return "NO_BASELINE", ["bless this case to start gating it"]
-    if ref.get("corpus_seal") != cur["corpus_seal"]:
-        return "SKIPPED", ["corpus differs from the baseline's (seal %s.. vs %s..)" % (cur["corpus_seal"][:12], ref.get("corpus_seal", "?")[:12])]
+    # a baseline gates only the same corpus: by its sources for learned corpora, by its seal
+    # for prebuilt packs (older baselines carry only the seal)
+    ref_id = ref.get("corpus_id", "seal:" + ref.get("corpus_seal", "?"))
+    if ref_id != cur["corpus_id"] and not (ref_id.startswith("seal:") and ref.get("corpus_seal") == cur["corpus_seal"]):
+        return "SKIPPED", ["corpus differs from the baseline's (%s.. vs %s..)" % (cur["corpus_id"][:16], ref_id[:16])]
     notes, bad, warn = [], False, False
     for k in ("flicker_median", "flicker_mean", "flicker_max", "jumps"):
         if k in ref and k in cur and cur[k] > ref[k] + TOL[k]:
@@ -186,6 +234,9 @@ def compare(name, cur, ref, strict_perf):
     if "coherence" in ref and "coherence" in cur and cur["coherence"] < ref["coherence"] - TOL["coherence_pts"]:
         bad = True
         notes.append("coherence %.1f%% < baseline %.1f%%" % (cur["coherence"], ref["coherence"]))
+    if "coherence_detail" in ref and "coherence_detail" in cur and cur["coherence_detail"] < ref["coherence_detail"] - TOL["coherence_pts"]:
+        bad = True
+        notes.append("detail coherence %.1f%% < baseline %.1f%%" % (cur["coherence_detail"], ref["coherence_detail"]))
     for k, f in PERF.items():
         if k in ref and ref[k] > 0 and cur[k] > ref[k] * f:
             warn = True
@@ -223,7 +274,7 @@ def main():
         results[c["name"]] = r
         v, notes = compare(c["name"], r, base["cases"].get(c["name"]), a.strict_perf)
         verdicts[c["name"]] = v
-        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "detail", "wall_s", "peak_rss_mb") if k in r}
+        shown = {k: r[k] for k in ("flicker_median", "jumps", "patch_error", "coherence", "coherence_detail", "detail", "wall_s", "peak_rss_mb") if k in r}
         print("%-16s %-11s %s%s" % (c["name"], v, json.dumps(shown), ("  " + "; ".join(notes)) if notes else ""))
     if a.json:
         json.dump(results, open(a.json, "w"), indent=1, sort_keys=True)

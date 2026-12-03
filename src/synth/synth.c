@@ -713,6 +713,7 @@ struct b1u_synth {
     float *plate_subj;                   /* its own subjects (kept out of the plate) */
     float pox, poy;                      /* the plate's pan, following B1U's camera */
     int plate_frame;
+    int plate_filled;                    /* its character holes were filled (motion-backed masks) */
     float plate_w;                       /* the plate's strength for this shot */
     uint8_t *prev_guide;                 /* last guide, for the camera's shift */
     float *al_map[MAXK];
@@ -738,6 +739,7 @@ void b1u_synth_defaults(b1u_synth_opts *o) {
     o->anchor = 20.0f;
     o->cut = 0.06f;
     o->plate = -1.0f;
+    o->fill_holes = 0;
     o->grade = 0.5f;
     o->threads = 0;
     o->seed = 1;
@@ -1441,6 +1443,42 @@ static void image_shift(const uint8_t *A, const uint8_t *B, int w, int h, int *s
     shift_search(A, B, w, h, 8, 1, wt, sx, sy);
 }
 
+/* push-pull fill: col holds colour premultiplied by weight wgt (0..1). Where the weight is
+ * below 1, the colour is completed from coarser averages of the weighted image. On return
+ * col holds plain colour everywhere. */
+static void pushpull_fill(float *col, float *wgt, int w, int h) {
+    if (w <= 1 && h <= 1) {
+        if (wgt[0] > 0)
+            for (int c = 0; c < 3; c++) col[c] /= wgt[0];
+        return;
+    }
+    const int cw = (w + 1) / 2, chh = (h + 1) / 2;
+    float *cc = b1u_xcalloc((size_t)cw * chh * 3, sizeof(float)), *cwt = b1u_xcalloc((size_t)cw * chh, sizeof(float));
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x, k = (size_t)(y / 2) * cw + x / 2;
+            cwt[k] += 0.25f * wgt[i];
+            for (int c = 0; c < 3; c++) cc[k * 3 + c] += 0.25f * col[i * 3 + c];
+        }
+    for (size_t k = 0; k < (size_t)cw * chh; k++)
+        if (cwt[k] > 1.0f) {
+            for (int c = 0; c < 3; c++) cc[k * 3 + c] /= cwt[k];
+            cwt[k] = 1.0f;
+        }
+    pushpull_fill(cc, cwt, cw, chh);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x, k = (size_t)(y / 2) * cw + x / 2;
+            float a = wgt[i] > 1 ? 1 : wgt[i];
+            for (int c = 0; c < 3; c++) {
+                float own = wgt[i] > 0 ? col[i * 3 + c] / wgt[i] : 0;
+                col[i * 3 + c] = own * a + cc[k * 3 + c] * (1 - a);
+            }
+        }
+    free(cc);
+    free(cwt);
+}
+
 /* background plate: the world band the shot ranked first, without its own characters, laid
  * under the guide so the world copies coherently from a real background. It pans with the
  * guide's camera. */
@@ -1472,6 +1510,32 @@ static void make_plate(b1u_synth *s) {
     free(m3);
     free(o3);
     box1(s->plate_subj, s->W, s->H, (s->H + 45) / 90, 2); /* keep a margin around its characters */
+    /* With --fill-holes (opt-in): a frame from a video clip had motion evidence for its masks
+     * (its characters moved against their world), so its holes really are characters. Those
+     * holes are filled by
+     * continuing the background around them (push-pull), so neither the guide nor the shot's
+     * starting picture carries B1U's own geometry there. A still's masks rest on ink alone and
+     * can mark large false regions (outlined foliage); its holes are left to the guide weight.
+     * The trade, measured on the fight benchmarks: flicker -21..25%, jumps 10-14 -> 1-2, patch
+     * error -55%, coherence -1.1..1.3 points (also among atoms with drawn detail). Not a pure
+     * improvement, so it is not the default. */
+    const int video = (fi > 0 && s->src[fi - 1] == s->src[fi]) || (fi + 1 < s->N && s->src[fi + 1] == s->src[fi]);
+    s->plate_filled = video && s->o.fill_holes;
+    if (s->plate_filled) {
+        float *wgt = b1u_xmalloc(sizeof(float) * n), *col = b1u_xmalloc(sizeof(float) * n * 3);
+        for (size_t j = 0; j < n; j++) {
+            float a = 1.0f - 3.0f * s->plate_subj[j];
+            wgt[j] = a < 0 ? 0 : a;
+            for (int c = 0; c < 3; c++) col[j * 3 + c] = s->plate[j * 3 + c] * wgt[j];
+        }
+        pushpull_fill(col, wgt, s->W, s->H);
+        for (size_t j = 0; j < n * 3; j++) {
+            float v = col[j];
+            s->plate[j] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
+        }
+        free(wgt);
+        free(col);
+    }
     s->pox = s->poy = 0;
 }
 
@@ -1487,7 +1551,7 @@ static void plate_under(const b1u_synth *s, uint8_t *g, float *wout, float *hole
             float sj = s->plate_subj[j] * 3.0f;
             sj = sj > 1 ? 1 : sj;
             hole[i] = sj; /* the plate had a character here: no trustworthy guide below */
-            float a = pw * (1.0f - sj);
+            float a = s->plate_filled ? pw : pw * (1.0f - sj); /* filled holes carry the plate */
             if (a <= 0) continue;
             for (int c = 0; c < 3; c++) g[i * 3 + c] = (uint8_t)(g[i * 3 + c] + (s->plate[j * 3 + c] - g[i * 3 + c]) * a + 0.5f);
             if (a > wout[i]) wout[i] = a;
@@ -1975,6 +2039,35 @@ int b1u_synth_frame(b1u_synth *s, const uint8_t *guide, const float *subject, in
     for (int k = 0; k < s->o.k; k++) s->st.chosen[k] = s->chosen[k];
     s->st.mean_err = esum / (double)n;
     s->st.coherence = (double)coh / (double)n;
+    /* the same, only where the output has drawn detail (luminance gradient above the frame's
+     * median): in smooth regions any source looks alike, so fragmentation there is invisible */
+    {
+        float *gr = b1u_xmalloc(sizeof(float) * n);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t i = (size_t)y * w + x;
+                int xr = x + 1 < w ? x + 1 : x, yd = y + 1 < h ? y + 1 : y;
+#define LU(j) (0.299f * out[(j) * 3] + 0.587f * out[(j) * 3 + 1] + 0.114f * out[(j) * 3 + 2])
+                gr[i] = fabsf(LU((size_t)y * w + xr) - LU(i)) + fabsf(LU((size_t)yd * w + x) - LU(i));
+#undef LU
+            }
+        /* median of the gradients (they span 0..510 in 8-bit steps) */
+        uint32_t hist[512] = {0};
+        for (size_t i = 0; i < n; i++) hist[(int)fminf(gr[i], 511.0f)]++;
+        size_t acc = 0;
+        int mbin = 0;
+        while (mbin < 511 && (acc += hist[mbin]) < n / 2) mbin++;
+        long nd = 0, cd = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x + 1 < w; x++) {
+                size_t i = (size_t)y * w + x;
+                if (gr[i] <= (float)mbin) continue;
+                nd++;
+                cd += NK[i] == NK[i + 1] && NX[i] + 1 == NX[i + 1] && NY[i] == NY[i + 1];
+            }
+        s->st.coherence_detail = nd ? (double)cd / (double)nd : 0.0;
+        free(gr);
+    }
     s->st.levels = s->nlv;
     s->st.nsubj = s->nsubj;
     s->st.ms = b1u_now_ms() - t0;
