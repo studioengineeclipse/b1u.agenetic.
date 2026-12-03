@@ -1,0 +1,11 @@
+[package]
+name = "b1w"
+version = "1.0.0"
+edition = "2021"
+description = "Independent reader, verifier and writer for B1U sealed tensor packs (.b1w)"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

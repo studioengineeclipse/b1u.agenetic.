@@ -36,11 +36,28 @@ An ordered set of tensors. Every integer is little-endian.
 "B1UW" u16 version=1 u16 flags=0 u32 count u32 meta_len meta[meta_len]
 count × { u16 name_len name  u8 dtype u8 rank u16 0  u32 shape[rank]
           f32 qscale f32 qzero  u16 meta_len meta  u64 nbytes payload }
-"SEAL" sha256[32]          ← digest of every preceding byte
+"SEAL" sha256[32]          ← SHA-256 of every byte before "SEAL" (the tag itself is not covered)
 ```
 
 A reader rejects a wrong seal, truncation, size mismatches, and trailing bytes. Writing,
 reading, and writing again is byte-identical.
+
+**Two implementations.** `tools/b1w-rs` is a second, independent implementation of this
+format, written in Rust from this page alone, with only the standard library: its own
+SHA-256, parser, verifier and writer. The integration suite checks that the two agree:
+
+- Rust verifies packs that C wrote (corpora, snapshots, parameter packs) and computes the
+  same per-tensor payload digests.
+- C reads a pack that Rust wrote, covering every dtype and ranks 0 to 4.
+- Both reject a flipped bit.
+
+```sh
+(cd tools/b1w-rs && cargo build --release --offline)
+tools/b1w-rs/target/release/b1w verify corpus.b1w    # exit 3: bad seal, exit 2: malformed
+```
+
+Writing the Rust reader exposed one ambiguity in this page: whether the seal covers the
+"SEAL" tag. It does not, as stated above.
 
 ## Frame snapshots
 

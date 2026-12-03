@@ -86,6 +86,30 @@ if "$B" tensor info "$OUT/trace.b1w" | grep -q "trace.result"; then ok "trace ex
 printf 'x' | dd of="$OUT/s1.b1w" bs=1 seek=4000 conv=notrunc 2>/dev/null
 if ! "$B" tensor info "$OUT/s1.b1w" >/dev/null 2>&1; then ok "tampered pack rejected"; else bad "tampered pack accepted"; fi
 
+echo "[format conformance: an independent Rust implementation of .b1w]"
+if command -v cargo >/dev/null 2>&1 && (cd tools/b1w-rs && cargo build --release --offline -q) >"$OUT/cargo.log" 2>&1; then
+    R=tools/b1w-rs/target/release/b1w
+    "$B" params "an anime school hallway at sunset" -o "$OUT/params.b1w" >/dev/null 2>&1
+    agree=1
+    for f in "$OUT/c.b1w" "$OUT/params.b1w" "$OUT/s2.b1w"; do  # s1 is tampered on purpose above
+        [ -f "$f" ] || continue
+        rs=$("$R" verify "$f" | tail -n +2 | awk '{print $1, $NF}' | sort)
+        cc=$("$B" tensor info "$f" 2>/dev/null | grep -E "^ +[^ ]+ +(f32|f16|u8|i32) " | awk '{print $1, $NF}' | sort)
+        [ -n "$rs" ] && [ "$rs" = "$cc" ] || { agree=0; echo "       differ: $f"; }
+    done
+    if [ $agree = 1 ]; then ok "Rust verifies C-written packs; payload digests agree"; else bad "C -> Rust conformance"; fi
+    if "$R" write-sample "$OUT/rs.b1w" >/dev/null && "$B" tensor info "$OUT/rs.b1w" >/dev/null 2>&1 &&
+       [ "$("$R" verify "$OUT/rs.b1w" | tail -n +2 | awk '{print $1, $NF}' | sort)" = "$("$B" tensor info "$OUT/rs.b1w" 2>/dev/null | grep -E "^ +[^ ]+ +(f32|f16|u8|i32) " | awk '{print $1, $NF}' | sort)" ]; then
+        ok "C reads the Rust-written pack; payload digests agree"
+    else
+        bad "Rust -> C conformance"
+    fi
+    cp "$OUT/rs.b1w" "$OUT/rs-bad.b1w"; printf '\001' | dd of="$OUT/rs-bad.b1w" bs=1 seek=60 conv=notrunc 2>/dev/null
+    "$R" verify "$OUT/rs-bad.b1w" >/dev/null 2>&1; rr=$?
+    if [ $rr = 3 ] && ! "$B" tensor info "$OUT/rs-bad.b1w" >/dev/null 2>&1; then ok "both implementations reject a flipped bit"; else bad "tamper rejection (rust exit $rr)"; fi
+else
+    echo "  (cargo not found or build failed: Rust conformance skipped)"
+fi
 echo "[evaluation gate: synthetic cases against the blessed baseline]"
 if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy, PIL" >/dev/null 2>&1; then
     if python3 tools/eval/b1u_eval.py check --bin "$B" --cases syn-still,syn-video --keep "$OUT/eval" >"$OUT/eval.log" 2>&1; then

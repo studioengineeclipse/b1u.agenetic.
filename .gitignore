@@ -9,3 +9,4 @@ bin/
 /b1u.wav
 *.mp4
 /showcase/
+tools/b1w-rs/target/

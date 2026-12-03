@@ -23,7 +23,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 494 unit/property checks + 60 end-to-end checks
+make test            # 494 unit/property checks + 63 end-to-end checks
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
@@ -312,5 +312,6 @@ src/game/        ORB DRIFT
 tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
 tools/eval/      evaluation gate (Python): metrics, baseline, regression check
+tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
 docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, eval, API
 ```
