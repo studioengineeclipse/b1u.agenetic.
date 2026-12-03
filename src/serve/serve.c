@@ -120,9 +120,10 @@ static float qfloat(const char *q, const char *k, float def, float lo, float hi)
     return b1u_clampf(v, lo, hi);
 }
 
+/* &seed=, default 0: the CLI's default, so a request without a seed is `b1u render` without one */
 static uint64_t qseed(const char *q) {
     char b[64];
-    return qparam(q, "seed", b, sizeof b) ? strtoull(b, NULL, 10) : 1;
+    return qparam(q, "seed", b, sizeof b) ? strtoull(b, NULL, 10) : 0;
 }
 
 static b1u_engine *engine_for(const char *q, int *w, int *h, char *err, size_t errn) {
@@ -133,7 +134,8 @@ static b1u_engine *engine_for(const char *q, int *w, int *h, char *err, size_t e
     b1u_engine *e = b1u_engine_new(*w, *h, g_threads);
     if (!e) { snprintf(err, errn, "bad size"); return NULL; }
     b1u_scene *s = malloc(sizeof *s);
-    b1u_scene_from_prompt(s, prompt, qseed(q));
+    uint64_t seed = qseed(q);
+    b1u_scene_from_prompt(s, prompt, seed);
     char qb[8];
     if (qparam(q, "quality", qb, sizeof qb)) s->quality = atoi(qb);
     float dur = qfloat(q, "dur", 0, 0, (float)g_max_seconds);
@@ -145,6 +147,7 @@ static b1u_engine *engine_for(const char *q, int *w, int *h, char *err, size_t e
     qparam(q, "synth", sy, sizeof sy);
     if (rc == 0 && g_synth && atoi(sy) != 0) {
         b1u_synth *ss = b1u_synth_share(g_synth);
+        b1u_synth_set_seed(ss, b1u_synth_seed_for(seed)); /* as the CLI seeds it for this render */
         b1u_synth_set_prompt(ss, prompt);
         b1u_engine_set_post_owned(e, b1u_synth_post, ss, b1u_synth_free_void);
     }
@@ -224,7 +227,7 @@ static void h_frame(int fd, const char *q, int jpeg) {
     if (!e) { send_text(fd, 400, err); return; }
     uint8_t *rgb = malloc((size_t)w * h * 3);
     float t = qfloat(q, "t", 0, 0, 3600);
-    if (b1u_engine_render(e, t, (int)(t * 30), rgb, err, sizeof err)) {
+    if (b1u_engine_render(e, t, b1u_engine_frame_at(e, t), rgb, err, sizeof err)) {
         send_text(fd, 500, err);
     } else {
         b1u_buf b;

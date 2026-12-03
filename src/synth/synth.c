@@ -2115,6 +2115,12 @@ b1u_synth *b1u_synth_share(const b1u_synth *proto) {
     return s;
 }
 
+void b1u_synth_set_seed(b1u_synth *s, uint64_t seed) {
+    if (s->o.seed == seed) return;
+    s->o.seed = seed;
+    unbuild(s); /* the programs and fabrics carry the seed */
+}
+
 void b1u_synth_free_void(void *s) { b1u_synth_free(s); }
 
 void b1u_synth_free(b1u_synth *s) {

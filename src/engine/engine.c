@@ -275,10 +275,13 @@ static void provenance_kv(b1u_engine *e, char *seedbuf, char *dg, const char **k
     kv[7] = e->scene.prompt;
 }
 
+int b1u_engine_frame_at(const b1u_engine *e, float t) {
+    return (int)(t * (e->has_scene && e->scene.fps > 0 ? e->scene.fps : 30));
+}
+
 int b1u_export_png(b1u_engine *e, const char *path, float t, char *err, size_t errn) {
     uint8_t *rgb = b1u_xmalloc((size_t)e->w * e->h * 3);
-    int fr = (int)(t * (e->scene.fps > 0 ? e->scene.fps : 30));
-    if (b1u_engine_render(e, t, fr, rgb, err, errn)) {
+    if (b1u_engine_render(e, t, b1u_engine_frame_at(e, t), rgb, err, errn)) {
         free(rgb);
         return -1;
     }

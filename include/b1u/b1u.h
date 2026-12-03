@@ -38,6 +38,11 @@ int b1u_engine_set_program(b1u_engine *e, const b1u_program *p, char *err, size_
 /* render one frame (RGB8, w*h*3) at time t */
 int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err, size_t errn);
 
+/* the frame number of time t on the scene's own timeline (t x the scene's fps; 30 without a
+ * scene). A still at time t renders this frame wherever it is asked for (CLI, HTTP, tensor
+ * snapshot, trace, SDK), so the same request gives the same pixels on every path. */
+int b1u_engine_frame_at(const b1u_engine *e, float t);
+
 /* render and capture the frame at t as exact tensors: every fabric plane as f32 [H,W]
  * ("plane.NN"), the display frame as u8 [H,W,3] ("frame.rgb"), the atom program's .b1x
  * bytes ("program.b1x"), the uniforms ("uniforms") and the scene's resolved parameters

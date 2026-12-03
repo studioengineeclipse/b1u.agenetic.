@@ -240,7 +240,7 @@ static int attach_synth(b1u_engine *e, const opts *o, char *err, size_t errn) {
     if (b1u_tpack_load(&pk, o->corpus, err, errn)) return -1;
     b1u_synth_opts so = o->so;
     so.threads = o->threads;
-    so.seed = o->seed ? o->seed : 1;
+    so.seed = b1u_synth_seed_for(o->seed);
     g_synth.s = b1u_synth_new(&pk, &so, err, errn);
     const b1u_tensor *fr = b1u_tpack_find(&pk, "frames");
     char src[256];
@@ -562,8 +562,7 @@ static int cmd_trace(opts *o) {
     tr.rec = malloc(sizeof(b1u_trace_rec) * (size_t)tr.cap);
     f->trace = &tr;
     const b1u_scene *sc = b1u_engine_scene(e);
-    int frame = (int)(o->t * (sc && sc->fps > 0 ? sc->fps : 30));
-    int rc = b1u_engine_render(e, o->t, frame, NULL, err, sizeof err);
+    int rc = b1u_engine_render(e, o->t, b1u_engine_frame_at(e, o->t), NULL, err, sizeof err);
     f->trace = NULL;
     if (rc) { fprintf(stderr, "b1u: %s\n", err); free(tr.rec); b1u_engine_free(e); return 1; }
     int limit = o->limit > 0 ? o->limit : (o->limit == 0 ? 60 : tr.n);
@@ -820,9 +819,7 @@ int main(int argc, char **argv) {
         if (o.dump_tensors) {
             b1u_tpack pk;
             b1u_tpack_init(&pk);
-            const b1u_scene *sc = b1u_engine_scene(e);
-            int fr = (int)(o.t * (sc && sc->fps > 0 ? sc->fps : 30));
-            if (b1u_engine_snapshot(e, o.t, fr, &pk, err, sizeof err) || b1u_tpack_save(&pk, o.dump_tensors)) {
+            if (b1u_engine_snapshot(e, o.t, b1u_engine_frame_at(e, o.t), &pk, err, sizeof err) || b1u_tpack_save(&pk, o.dump_tensors)) {
                 fprintf(stderr, "b1u: tensor snapshot failed: %s\n", err);
                 b1u_tpack_free(&pk);
                 return 1;
@@ -1003,7 +1000,7 @@ int main(int argc, char **argv) {
         if (o.corpus) {
             b1u_synth_opts so = o.so;
             so.threads = o.threads;
-            so.seed = o.seed ? o.seed : 1;
+            so.seed = b1u_synth_seed_for(o.seed); /* each request sets its own (b1u_synth_set_seed) */
             if (b1u_serve_set_corpus(o.corpus, &so, err, sizeof err)) { fprintf(stderr, "b1u: %s\n", err); return 1; }
             fprintf(stderr, "  synth options: k=%d rounds=%d structure=%g subject=%g grade=%g plate=%g anchor=%g\n", so.k, so.rounds,
                     (double)so.structure, (double)so.subject, (double)so.grade, (double)so.plate, (double)so.anchor);

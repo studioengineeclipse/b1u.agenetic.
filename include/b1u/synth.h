@@ -107,6 +107,12 @@ void b1u_synth_free_void(void *s); /* for b1u_engine_set_post_owned */
 /* a synthesiser of its own (field, fabrics, prompt ranking) over proto's corpus, which is
  * shared read-only: proto must outlive it. For many concurrent sessions over one corpus. */
 b1u_synth *b1u_synth_share(const b1u_synth *proto);
+/* the seed of the synthesiser's search (b1u_synth_opts.seed), e.g. per request on a shared
+ * view. A frame already built is rebuilt for the new seed. */
+void b1u_synth_set_seed(b1u_synth *s, uint64_t seed);
+/* the synth seed for a render seed, as every B1U front end derives it: the render's seed,
+ * 1 for seed 0. A CLI render and an HTTP request with the same seed give the same pixels. */
+static inline uint64_t b1u_synth_seed_for(uint64_t render_seed) { return render_seed ? render_seed : 1; }
 
 #ifdef __cplusplus
 }

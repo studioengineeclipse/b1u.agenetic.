@@ -156,6 +156,9 @@ public:
         if (b1u_engine_render(e_, t, frame, rgb.data(), err, sizeof err)) throw error("b1u: " + std::string(err));
         return rgb;
     }
+    // the still at time t: the frame the CLI and the HTTP server render for the same t
+    std::vector<uint8_t> render(float t) { return render(t, frame_at(t)); }
+    int frame_at(float t) const { return b1u_engine_frame_at(e_, t); }
     void input(int channel, float v) { b1u_engine_set_input(e_, channel, v); }
     // the engine takes the synthesiser: every frame's final pixels come from its corpus
     void attach(synth &&s) { b1u_engine_set_post_owned(e_, b1u_synth_post, s.release(), b1u_synth_free_void); }

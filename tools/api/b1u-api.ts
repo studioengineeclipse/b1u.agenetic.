@@ -11,7 +11,7 @@ export const CONTRACT_VERSION = 1;
 /** what the prompt renders: shared by stills, streams, video, audio, scene IR and assembly */
 export interface RenderParams {
   prompt: string;
-  seed?: number;          // default 1
+  seed?: number;          // default 0, as the CLI: a request is the CLI render with the same arguments
   w?: number;             // clamped to [64, 1920]
   h?: number;             // clamped to [64, 1080]
   quality?: 0 | 1 | 2;
@@ -135,7 +135,7 @@ export class B1UClient {
     return r.text();
   }
 
-  async quantum(src: string, seed = 1): Promise<QuantumResult> {
+  async quantum(src: string, seed = 0): Promise<QuantumResult> {
     const r = await fetch(`${this.base}${ENDPOINTS.quantum.path}?${query({ json: 1, seed })}`, { method: 'POST', body: src });
     expectType(r, 'application/json', 'quantum');
     const j = (await r.json()) as QuantumResult;

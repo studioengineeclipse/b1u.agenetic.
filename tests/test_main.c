@@ -868,6 +868,19 @@ static void test_trace(void) {
         if (t2.rec[i].op == B1U_OP_STP && t2.rec[i].dst == 4) last = i;
     CHECK(last >= 0 && t2.rec[last].vd == p4[17 * W + 41], "last plane-4 write equals plane 4");
     free(p4);
+    /* a still at time t is the frame on the scene's own timeline: a 24 fps scene's t=1 is
+     * frame 24, not 30 (the HTTP server once assumed 30 and disagreed with the CLI) */
+    {
+        b1u_engine *e24 = b1u_engine_new(W, H, 1);
+        CHECK(b1u_engine_set_prompt(e24, "snowy mountains at dawn", 1, err, sizeof err) == 0, "prompt: %s", err);
+        CHECK(b1u_engine_scene(e24)->fps == 24, "snowy mountains is a 24 fps scene (%g)", (double)b1u_engine_scene(e24)->fps);
+        CHECK(b1u_engine_frame_at(e24, 1.0f) == 24 && b1u_engine_frame_at(e24, 2.5f) == 60 && b1u_engine_frame_at(e24, 0) == 0,
+              "frame_at follows the scene's fps (%d, %d)", b1u_engine_frame_at(e24, 1.0f), b1u_engine_frame_at(e24, 2.5f));
+        b1u_engine *e0 = b1u_engine_new(W, H, 1);
+        CHECK(b1u_engine_frame_at(e0, 1.0f) == 30, "frame_at without a scene: 30 fps");
+        b1u_engine_free(e0);
+        b1u_engine_free(e24);
+    }
     free(t2.rec);
     free(a1);
     free(a2);
@@ -1212,6 +1225,35 @@ static void test_synth(void) {
     size_t diff = 0;
     for (size_t i = 0; i < (size_t)W * H * 3; i++) diff += out[0][i] != guide[i];
     CHECK(diff > (size_t)W * H, "output is not the guide");
+    /* a shared view seeded per request renders as a synthesiser built with that seed (the
+     * server's request = the CLI's render), also when the view already built a frame */
+    {
+        b1u_synth_opts o;
+        b1u_synth_defaults(&o);
+        o.k = 2;
+        o.seed = 7;
+        b1u_synth *ref = b1u_synth_new(&pk2, &o, err, sizeof err);
+        o.seed = 1;
+        b1u_synth *proto = b1u_synth_new(&pk2, &o, err, sizeof err);
+        b1u_synth *view = b1u_synth_share(proto);
+        const char *pr = "a forest glade with old ruins in autumn";
+        b1u_synth_set_prompt(ref, pr);
+        b1u_synth_set_prompt(view, pr);
+        uint8_t *a = malloc((size_t)W * H * 3), *b = malloc((size_t)W * H * 3), *c = malloc((size_t)W * H * 3);
+        b1u_synth_frame(ref, guide, NULL, W, H, a, 0, err, sizeof err);
+        b1u_synth_frame(view, guide, NULL, W, H, c, 0, err, sizeof err); /* seed 1, built */
+        b1u_synth_set_seed(view, 7);
+        b1u_synth_frame(view, guide, NULL, W, H, b, 0, err, sizeof err);
+        CHECK(!memcmp(a, b, (size_t)W * H * 3), "a shared view seeded 7 differs from a synthesiser built with seed 7");
+        CHECK(memcmp(a, c, (size_t)W * H * 3), "the synth seed has no effect on the frame");
+        CHECK(b1u_synth_seed_for(0) == 1 && b1u_synth_seed_for(9) == 9, "synth seed for a render seed");
+        free(a);
+        free(b);
+        free(c);
+        b1u_synth_free(view);
+        b1u_synth_free(proto);
+        b1u_synth_free(ref);
+    }
     /* engine post stage */
     {
         b1u_synth_opts o;

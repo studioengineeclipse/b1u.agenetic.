@@ -43,6 +43,9 @@ int main() {
         auto fa = a.render(1.0f, 30), fb = b.render(1.0f, 30);
         CHECK(fa.size() == (size_t)W * H * 3, "frame size %zu", fa.size());
         CHECK(b1u::sha256(fa) == b1u::sha256(fb), "1 vs 4 threads differ");
+        // the still at t is the frame on the scene's own timeline (this scene: 24 fps)
+        CHECK(a.frame_at(1.0f) == 24, "frame_at(1) = %d", a.frame_at(1.0f));
+        CHECK(b1u::sha256(a.render(1.0f)) == b1u::sha256(a.render(1.0f, 24)), "render(t) is not the frame at t");
     }
     // failures become exceptions
     {
