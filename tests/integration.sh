@@ -58,6 +58,15 @@ if command -v curl >/dev/null 2>&1; then
     fi
     if timeout 4 curl -s -o "$OUT/stream.mjpg" "http://127.0.0.1:$PORT/stream?$Q&fps=6"; [ "$(grep -ac 'image/jpeg' "$OUT/stream.mjpg")" -ge 2 ]; then ok "live MJPEG stream through the corpus"; else bad "live stream with corpus"; fi
     if grep -q "k=2 .*grade=0 " "$OUT/serve.log"; then ok "serve takes the synth options it was given (--k 2 --grade 0)"; else bad "serve synth options"; fi
+    if command -v node >/dev/null 2>&1 && node -e "require('playwright')" >/dev/null 2>&1; then
+        if timeout 600 node tests/js/studio.test.js "http://127.0.0.1:$PORT" >"$OUT/studio.log" 2>&1; then
+            ok "studio JavaScript works in a real browser ($(grep -c '  ok ' "$OUT/studio.log") checks, no page errors)"
+        else
+            bad "studio browser test"; grep -E "FAIL" "$OUT/studio.log" | sed 's/^/       /' | head -5
+        fi
+    else
+        echo "  (node+playwright not found: studio browser test skipped)"
+    fi
     kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
 else
     echo "  (curl not found: serve checks skipped)"
