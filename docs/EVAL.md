@@ -67,4 +67,5 @@ fight benchmarks by 21–25% but cost 1.1–1.3 points of coherence. The hypothe
 coherence loss was confined to smooth regions was tested by adding `coherence_detail`. It
 was falsified: detail coherence fell just as much, while the same metric flags a known-bad
 fill strongly (−6.6 points). So the fill ships as the opt-in `--fill-holes`, and its own
-case tracks it.
+case tracks it. Once `layout` existed, the baseline showed a second cost. On the same corpus the
+fill keeps less of the prompt's composition: layout 20.97 against 39.95 without it.

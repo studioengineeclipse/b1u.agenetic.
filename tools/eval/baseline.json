@@ -12,10 +12,11 @@
    "flicker_median": 11.8755,
    "frames": 96,
    "jumps": 10,
+   "layout": 41.26,
    "patch_error": 0.01232,
-   "peak_rss_mb": 363.3,
+   "peak_rss_mb": 363.2,
    "status": "MEASURED",
-   "wall_s": 147.94
+   "wall_s": 163.77
   },
   "fight-learn": {
    "coherence": 45.2,
@@ -29,10 +30,11 @@
    "flicker_median": 11.5833,
    "frames": 96,
    "jumps": 14,
+   "layout": 39.95,
    "patch_error": 0.01265,
-   "peak_rss_mb": 380.8,
+   "peak_rss_mb": 381.2,
    "status": "MEASURED",
-   "wall_s": 176.86
+   "wall_s": 162.34
   },
   "fight-learn-fill": {
    "coherence": 44.1,
@@ -46,10 +48,11 @@
    "flicker_median": 9.1728,
    "frames": 96,
    "jumps": 2,
+   "layout": 20.97,
    "patch_error": 0.00569,
-   "peak_rss_mb": 380.9,
+   "peak_rss_mb": 381.3,
    "status": "MEASURED",
-   "wall_s": 145.13
+   "wall_s": 155.62
   },
   "forest-540": {
    "coherence": 52.5,
@@ -59,10 +62,11 @@
    "detail": 4.0828,
    "digest": "9657fc21db6e21724a44b353c2bd8f0ad9643a79b72933155c4cd26c7c8ae25d",
    "frames": 1,
+   "layout": 90.5,
    "patch_error": 0.02103,
-   "peak_rss_mb": 328.7,
+   "peak_rss_mb": 335.8,
    "status": "MEASURED",
-   "wall_s": 4.44
+   "wall_s": 5.35
   },
   "syn-chars": {
    "coherence": 62.7,
@@ -76,10 +80,11 @@
    "flicker_median": 1.5299,
    "frames": 8,
    "jumps": 0,
+   "layout": 77.37,
    "patch_error": 0.04245,
-   "peak_rss_mb": 39.7,
+   "peak_rss_mb": 40.1,
    "status": "MEASURED",
-   "wall_s": 1.92
+   "wall_s": 2.22
   },
   "syn-still": {
    "coherence": 33.6,
@@ -89,10 +94,11 @@
    "detail": 17.5271,
    "digest": "3db27d3c26fa3b88eaa4c10ee01b0b5806799eec2fbf85a14150cdaef00372e9",
    "frames": 1,
+   "layout": 97.94,
    "patch_error": 0.0959,
-   "peak_rss_mb": 33.9,
+   "peak_rss_mb": 34.1,
    "status": "MEASURED",
-   "wall_s": 0.33
+   "wall_s": 0.41
   },
   "syn-video": {
    "coherence": 53.5,
@@ -106,10 +112,11 @@
    "flicker_median": 2.2098,
    "frames": 8,
    "jumps": 0,
+   "layout": 98.26,
    "patch_error": 0.09965,
-   "peak_rss_mb": 36.9,
+   "peak_rss_mb": 37.1,
    "status": "MEASURED",
-   "wall_s": 0.71
+   "wall_s": 0.85
   }
  },
  "note": "blessed with tools/eval/b1u_eval.py bless; a case gates only against the corpus it was measured on"
