@@ -57,7 +57,9 @@ The contract also holds across paths and across concurrent callers:
   - The Java, C# and Swift tests render from 8 threads over one shared corpus, the Dart test
     from 8 isolates, and the Kotlin test from 4 threads.
   - The integration suite sends concurrent GIF/AVI/WAV requests to the server.
-  - The unit suite runs clean under ThreadSanitizer (504 checks, no warnings). The one race it had reported, on the lazily cached environment flags, is fixed.
+  - The unit suite runs clean under ThreadSanitizer (541 checks, no warnings), including the
+    8-thread corpus attach and release through the C ABI. The one race it had reported, on the
+    lazily cached environment flags, is fixed.
 
 ## Choreography (fights)
 
