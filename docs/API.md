@@ -80,6 +80,49 @@ checks:
 
 The tests are clean under ASan and UBSan.
 
+`e.render(t)` with no frame number renders the still at time t. That is frame `e.frame_at(t)`
+on the scene's own timeline, the same frame the CLI and the HTTP server render for t.
+
+## Shared library (`make shared` → `build/libb1u.so`)
+
+This is the same library built position-independent, for any foreign-function interface
+(Python ctypes, PHP FFI, Ruby FFI, …). Its pixels are the static library's: the Java test
+below compares them against the CLI.
+
+## Java (`bindings/java`, JNI; JDK 16+)
+
+```java
+try (Synth corpus = Synth.load(Path.of("anime.b1w"), Synth.Options.defaults());
+     Engine e = new Engine(1280, 720, 4)) {
+    e.prompt("a girl with a sword fights a robot in a city arena anime", 7).attach(corpus);
+    BufferedImage still = e.image(1.5f);      // = b1u render ... --seed 7 -t 1.5 --corpus anime.b1w
+    byte[] rgb = e.render(t, frame);          // consecutive frames continue a video
+}
+```
+
+`make java-test` builds `build/libb1u_jni.so` (the JNI glue linked with the library's
+position-independent objects, self-contained) and the classes. Load the library with
+`-Db1u.jni=path/to/libb1u_jni.so`, or put it on `java.library.path`.
+
+- **Engines and corpora.** An `Engine` belongs to one thread at a time. Engines are
+  independent, and any number of them, on any threads, can share one `Synth`. Each engine
+  gets a synthesiser of its own over the shared, read-only corpus, seeded and ranked for its
+  content as the CLI does, the same arrangement `b1u serve` uses.
+- **Lifetimes.** A `Synth` closed while engines still use it is freed when the last one
+  detaches. An engine that is never closed is freed by a `Cleaner`.
+- **Text.** Text crosses JNI as standard UTF-8 bytes. JNI's own "modified UTF-8" would encode
+  characters outside the BMP (emoji, rare kanji) differently from what the CLI receives, and
+  so change the scene.
+
+The test (`bindings/java/test/B1UTest.java`, 14 checks) compares the binding against the real
+CLI. It decodes the CLI's PNGs with the JDK's own reader. It covers:
+
+- prompts, an emoji prompt, `.b1s` scenes and corpus synthesis;
+- re-targeting an attached engine;
+- 8 Java threads × 3 renders over one shared corpus, which must equal the serial renders;
+- a corpus closed mid-use;
+- errors as `B1UException` with the library's message.
+
 ## HTTP (`b1u serve --port 8080 [--host 127.0.0.1]`)
 
 The typed contract is `tools/api/b1u-api.ts` (TypeScript). It describes every endpoint's

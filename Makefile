@@ -49,10 +49,37 @@ bin/b1u-cpp-test: tests/cpp/test_sdk.cpp include/b1u/b1u.hpp build/libb1u.a
 cpp-test: bin/b1u-cpp-test
 	./bin/b1u-cpp-test
 
+# position-independent build of the library: build/libb1u.so for FFI users (`make shared`),
+# and the JNI library of the Java binding (bindings/java), which links the same objects
+OBJ_PIC := $(SRC_LIB:%.c=build/pic/%.o)
+build/pic/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -MMD -MP -c $< -o $@
+
+build/libb1u.so: $(OBJ_PIC)
+	$(CC) $(CFLAGS) -shared $^ -o $@ $(LDLIBS)
+
+shared: build/libb1u.so
+
+JAVA_HOME ?= $(patsubst %/bin/javac,%,$(realpath $(shell command -v javac 2>/dev/null)))
+JAVA_SRC  := $(wildcard bindings/java/src/b1u/*.java) bindings/java/test/B1UTest.java
+B1U_TMP   ?= $(or $(TMPDIR),/tmp)
+build/libb1u_jni.so: bindings/java/native/b1u_jni.c $(OBJ_PIC)
+	$(CC) $(CFLAGS) -fPIC -shared -I$(JAVA_HOME)/include -I$(JAVA_HOME)/include/linux $^ -o $@ $(LDLIBS)
+
+build/java/B1UTest.class: $(JAVA_SRC)
+	@mkdir -p build/java
+	javac --release 16 -Xlint:all -Werror -d build/java $(JAVA_SRC)
+
+# the Java binding against the CLI: same pixels, 8 threads over one shared corpus
+java-test: build/libb1u_jni.so build/java/B1UTest.class bin/b1u
+	java -cp build/java -Db1u.jni=build/libb1u_jni.so B1UTest bin/b1u $(B1U_TMP)
+
 test: bin/b1u-test bin/b1u
 	./bin/b1u-test
 	./tests/integration.sh
 	@if command -v $(CXX) >/dev/null 2>&1; then $(MAKE) --no-print-directory cpp-test; else echo "(no C++ compiler: C++ SDK test skipped)"; fi
+	@if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then $(MAKE) --no-print-directory java-test; else echo "(no JDK: Java binding test skipped)"; fi
 
 # evaluation gate: renders measured against tools/eval/baseline.json (needs python3, numpy,
 # Pillow). Cases on private corpora run when B1U_EVAL_CORPORA points at them, else SKIPPED.
@@ -62,5 +89,5 @@ eval: bin/b1u
 clean:
 	rm -rf build bin
 
-.PHONY: all test clean eval cpp-test
--include $(DEPS) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d
+.PHONY: all test clean eval cpp-test shared java-test
+-include $(DEPS) $(OBJ_PIC:.o=.d) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d
