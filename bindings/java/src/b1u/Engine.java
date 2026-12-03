@@ -102,6 +102,40 @@ public final class Engine implements AutoCloseable {
         return rgb;
     }
 
+    /** frames in a video of this duration, as {@code b1u video -d duration --fps fps} makes it */
+    public static int videoFrames(float duration, float fps) {
+        return Native.videoFrames(duration, fps);
+    }
+
+    /** the time of video frame {@code frame}, in single precision as the CLI computes it */
+    public static float videoTime(int frame, float fps) {
+        return Native.videoTime(frame, fps);
+    }
+
+    /**
+     * the frames of {@code b1u video ... -d duration --fps fps}, rendered in order as they are
+     * iterated: frame i is {@code render(videoTime(i, fps), i)}
+     */
+    public Iterable<byte[]> video(float duration, float fps) {
+        int n = videoFrames(duration, fps);
+        return () -> new java.util.Iterator<>() {
+            int i;
+
+            @Override
+            public boolean hasNext() {
+                return i < n;
+            }
+
+            @Override
+            public byte[] next() {
+                if (i >= n) throw new java.util.NoSuchElementException();
+                byte[] f = render(videoTime(i, fps), i);
+                i++;
+                return f;
+            }
+        };
+    }
+
     /** the still at time t as an image */
     public BufferedImage image(float t) {
         return toImage(render(t), width, height);

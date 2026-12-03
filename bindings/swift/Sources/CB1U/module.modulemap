@@ -1,0 +1,6 @@
+// the flat C ABI of libb1u.so, imported into Swift as module CB1U
+module CB1U [system] {
+    header "../../../../include/b1u/ffi.h"
+    link "b1u"
+    export *
+}

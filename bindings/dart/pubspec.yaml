@@ -1,0 +1,6 @@
+name: b1u
+description: B1U for Dart and Flutter, over libb1u.so's flat C ABI (include/b1u/ffi.h). No dependencies.
+version: 1.0.0
+publish_to: none
+environment:
+  sdk: ">=3.3.0 <4.0.0"

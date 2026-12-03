@@ -76,11 +76,54 @@ build/java/B1UTest.class: $(JAVA_SRC)
 java-test: build/libb1u_jni.so build/java/B1UTest.class bin/b1u
 	java -cp build/java -Db1u.jni=build/libb1u_jni.so B1UTest bin/b1u $(B1U_TMP)
 
+# foreign bindings over the flat C ABI (include/b1u/ffi.h) of build/libb1u.so, and the Kotlin
+# layer over the Java binding. Each is tested against the CLI: same stills, scenes, corpus
+# synthesis and whole videos, a corpus shared across threads, the CLI's own option errors.
+DOTNET  ?= dotnet
+SWIFTC  ?= swiftc
+KOTLINC ?= kotlinc
+LIBSO   := $(abspath build/libb1u.so)
+
+csharp-test: build/libb1u.so bin/b1u
+	DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 $(DOTNET) build bindings/csharp/test --artifacts-path build/csharp -v q -nologo
+	B1U_LIB=$(LIBSO) $(DOTNET) build/csharp/bin/B1UTest/debug/B1UTest.dll bin/b1u $(B1U_TMP)
+
+dart-test: build/libb1u.so bin/b1u
+	B1U_LIB=$(LIBSO) dart run bindings/dart/test/b1u_test.dart bin/b1u $(B1U_TMP)
+
+build/swift/libB1U.so: bindings/swift/Sources/B1U/B1U.swift include/b1u/ffi.h build/libb1u.so
+	@mkdir -p build/swift
+	$(SWIFTC) -swift-version 6 -O -parse-as-library -module-name B1U -emit-library -emit-module \
+	    -emit-module-path build/swift/B1U.swiftmodule -I bindings/swift/Sources/CB1U -L build -lb1u $< -o $@
+
+build/swift/b1u-swift-test: bindings/swift/Tests/B1UTest/main.swift build/swift/libB1U.so
+	$(SWIFTC) -swift-version 6 -O -I build/swift -I bindings/swift/Sources/CB1U -I bindings/swift/Tests/CZlib \
+	    -L build/swift -lB1U -L build -lb1u -Xlinker -rpath -Xlinker $(abspath build/swift) \
+	    -Xlinker -rpath -Xlinker $(abspath build) $< -o $@
+
+swift-test: build/swift/b1u-swift-test bin/b1u
+	./build/swift/b1u-swift-test bin/b1u $(B1U_TMP)
+
+build/kotlin/b1u-kotlin-test.jar: bindings/kotlin/src/B1U.kt bindings/kotlin/test/B1UTest.kt build/java/B1UTest.class
+	@mkdir -p build/kotlin
+	$(KOTLINC) -jvm-target 17 -Werror -cp build/java bindings/kotlin/src/B1U.kt bindings/kotlin/test/B1UTest.kt \
+	    -include-runtime -d $@
+
+kotlin-test: build/kotlin/b1u-kotlin-test.jar build/libb1u_jni.so bin/b1u
+	java -cp build/java:$< -Db1u.jni=build/libb1u_jni.so B1UTestKt bin/b1u $(B1U_TMP)
+
+bindings-test:
+	@if command -v $(DOTNET) >/dev/null 2>&1; then $(MAKE) --no-print-directory csharp-test; else echo "(no .NET SDK: C# binding test skipped)"; fi
+	@if command -v dart >/dev/null 2>&1; then $(MAKE) --no-print-directory dart-test; else echo "(no Dart SDK: Dart binding test skipped)"; fi
+	@if command -v $(SWIFTC) >/dev/null 2>&1; then $(MAKE) --no-print-directory swift-test; else echo "(no Swift toolchain: Swift binding test skipped)"; fi
+	@if command -v $(KOTLINC) >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then $(MAKE) --no-print-directory kotlin-test; else echo "(no Kotlin compiler or JDK: Kotlin test skipped)"; fi
+
 test: bin/b1u-test bin/b1u
 	./bin/b1u-test
 	./tests/integration.sh
 	@if command -v $(CXX) >/dev/null 2>&1; then $(MAKE) --no-print-directory cpp-test; else echo "(no C++ compiler: C++ SDK test skipped)"; fi
 	@if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then $(MAKE) --no-print-directory java-test; else echo "(no JDK: Java binding test skipped)"; fi
+	@$(MAKE) --no-print-directory bindings-test
 
 # evaluation gate: renders measured against tools/eval/baseline.json (needs python3, numpy,
 # Pillow). Cases on private corpora run when B1U_EVAL_CORPORA points at them, else SKIPPED.
@@ -90,5 +133,5 @@ eval: bin/b1u
 clean:
 	rm -rf build bin
 
-.PHONY: all test clean eval cpp-test shared java-test
+.PHONY: all test clean eval cpp-test shared java-test csharp-test dart-test swift-test kotlin-test bindings-test
 -include $(DEPS) $(OBJ_PIC:.o=.d) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d

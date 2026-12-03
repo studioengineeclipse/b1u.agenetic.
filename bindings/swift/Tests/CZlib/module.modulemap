@@ -1,0 +1,6 @@
+// the system zlib: the test decodes the CLI's PNGs independently of B1U's own decoder
+module CZlib [system] {
+    header "shim.h"
+    link "z"
+    export *
+}

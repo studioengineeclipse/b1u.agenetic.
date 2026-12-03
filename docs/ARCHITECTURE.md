@@ -35,7 +35,11 @@ The contract also holds across paths and across concurrent callers:
 - **Same request, every front end.** A still at time t is frame `b1u_engine_frame_at(t)` on
   the scene's own timeline. With a corpus, the synthesiser is seeded from the render seed
   (`b1u_synth_seed_for`). An HTTP request therefore has the CLI's pixels for the same
-  arguments, and so do the C++ and Java SDKs (checked by the PHP and Java tests).
+  arguments. So do the C++ SDK, the Java and Kotlin bindings, and the C#, Dart and Swift
+  bindings over the flat C ABI (`ffi.h`). The PHP test and each binding's test check this,
+  stills and whole videos included. The video timeline (frame count and frame times) is one
+  library function (`b1u_video_frames`, `b1u_video_time`), and so is the synth option parser
+  (`b1u_synth_opts_parse`). No front end re-derives either.
 - **No shared mutable state.** The library keeps none between independent engines. Three
   races were found and removed:
   - a numeral word returned in one static lexicon entry;
@@ -48,7 +52,10 @@ The contract also holds across paths and across concurrent callers:
 - **What checks it.**
   - A unit test runs 8 threads compiling prompts and encoding GIFs and compares them with the
     serial results.
-  - The Java test renders from 8 threads over one shared corpus.
+  - A unit test has 8 threads attach one corpus through the C ABI while its creator releases
+    it, and compares their frames with serial renders.
+  - The Java, C# and Swift tests render from 8 threads over one shared corpus, the Dart test
+    from 8 isolates, and the Kotlin test from 4 threads.
   - The integration suite sends concurrent GIF/AVI/WAV requests to the server.
   - The unit suite runs clean under ThreadSanitizer (504 checks, no warnings). The one race it had reported, on the lazily cached environment flags, is fixed.
 

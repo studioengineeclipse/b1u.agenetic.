@@ -314,11 +314,21 @@ int b1u_export_audio(b1u_engine *e, const char *path, float duration, char *err,
     return rc;
 }
 
+int b1u_video_frames(float duration, float fps) {
+    if (fps <= 0) fps = 30;
+    int n = (int)(duration * fps + 0.5f);
+    return n < 1 ? 1 : n;
+}
+
+float b1u_video_time(int frame, float fps) {
+    if (fps <= 0) fps = 30;
+    return (float)frame / fps;
+}
+
 int b1u_export_frames(b1u_engine *e, const char *prefix, float duration, float fps, int from, int to, b1u_progress_fn cb,
                       void *user, char *err, size_t errn) {
     if (fps <= 0) fps = 30;
-    int nframes = (int)(duration * fps + 0.5f);
-    if (nframes < 1) nframes = 1;
+    int nframes = b1u_video_frames(duration, fps);
     if (from < 0) from = 0;
     if (to < 0 || to > nframes) to = nframes;
     if (from >= to) {
@@ -329,7 +339,7 @@ int b1u_export_frames(b1u_engine *e, const char *prefix, float duration, float f
     int rc = 0;
     for (int fr = from; fr < to && rc == 0; fr++) {
         /* the same instant and frame number a full run gives this frame */
-        float t = (float)fr / fps;
+        float t = b1u_video_time(fr, fps);
         double t0 = b1u_now_ms();
         if (b1u_engine_render(e, t, fr, rgb, err, errn)) { rc = -1; break; }
         b1u_buf pb;
@@ -351,8 +361,7 @@ int b1u_export_frames(b1u_engine *e, const char *prefix, float duration, float f
 int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, float fps, int with_audio,
                      b1u_progress_fn cb, void *user, char *err, size_t errn) {
     if (fps <= 0) fps = 30;
-    int nframes = (int)(duration * fps + 0.5f);
-    if (nframes < 1) nframes = 1;
+    int nframes = b1u_video_frames(duration, fps);
     uint8_t *rgb = b1u_xmalloc((size_t)e->w * e->h * 3);
     b1u_audio au = {0};
     int has_audio = 0;
@@ -376,7 +385,7 @@ int b1u_export_video(b1u_engine *e, const char *path, int fmt, float duration, f
     }
     size_t audio_pos = 0;
     for (int fr = 0; fr < nframes && rc == 0; fr++) {
-        float t = (float)fr / fps;
+        float t = b1u_video_time(fr, fps);
         double t0 = b1u_now_ms();
         if (b1u_engine_render(e, t, fr, rgb, err, errn)) { rc = -1; break; }
         if (avi) {

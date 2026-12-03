@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- B1U for .NET: P/Invoke over libb1u.so's flat C ABI (include/b1u/ffi.h). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>B1U</AssemblyName>
+    <RootNamespace>B1U</RootNamespace>
+  </PropertyGroup>
+</Project>

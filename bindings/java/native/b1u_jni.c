@@ -156,6 +156,33 @@ JNIEXPORT jlong JNICALL Java_b1u_Native_synthLoad(JNIEnv *env, jclass c, jbyteAr
     return (jlong)(intptr_t)s;
 }
 
+/* options as the CLI spells them ("--k 2 --grade 0"), parsed by the library's own parser, so
+ * a bad option fails with the CLI's message */
+JNIEXPORT jlong JNICALL Java_b1u_Native_synthLoadText(JNIEnv *env, jclass c, jbyteArray path, jbyteArray options) {
+    char *p = utf(env, path), *t = options ? utf(env, options) : NULL, err[256] = "";
+    if (!p || (options && !t)) { free(p); free(t); return 0; }
+    b1u_synth_opts o;
+    b1u_synth_defaults(&o);
+    b1u_synth *s = NULL;
+    b1u_tpack pk;
+    if (b1u_synth_opts_parse(&o, t, err, sizeof err) == 0 && b1u_tpack_load(&pk, p, err, sizeof err) == 0) {
+        s = b1u_synth_new(&pk, &o, err, sizeof err);
+        b1u_tpack_free(&pk);
+    }
+    free(p);
+    free(t);
+    if (!s) throw_b1u(env, err);
+    return (jlong)(intptr_t)s;
+}
+
+JNIEXPORT jint JNICALL Java_b1u_Native_videoFrames(JNIEnv *env, jclass c, jfloat duration, jfloat fps) {
+    return b1u_video_frames(duration, fps);
+}
+
+JNIEXPORT jfloat JNICALL Java_b1u_Native_videoTime(JNIEnv *env, jclass c, jint frame, jfloat fps) {
+    return b1u_video_time(frame, fps);
+}
+
 JNIEXPORT void JNICALL Java_b1u_Native_synthFree(JNIEnv *env, jclass c, jlong s) { b1u_synth_free(SYNTH(s)); }
 
 /* the engine takes a view of its own over the shared corpus, seeded and ranked for its

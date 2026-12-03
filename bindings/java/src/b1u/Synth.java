@@ -55,6 +55,16 @@ public final class Synth implements AutoCloseable {
         return new Synth(Native.synthLoad(corpus.toString().getBytes(StandardCharsets.UTF_8), options.toArray()));
     }
 
+    /**
+     * a corpus with options as the CLI spells them, e.g. {@code "--k 2 --grade 0 --fill-holes"}
+     * (null: the defaults). They are parsed by the library, as the CLI parses them, so a bad
+     * option fails with the CLI's own message.
+     */
+    public static Synth load(Path corpus, String options) {
+        return new Synth(Native.synthLoadText(corpus.toString().getBytes(StandardCharsets.UTF_8),
+                                              options == null ? null : options.getBytes(StandardCharsets.UTF_8)));
+    }
+
     synchronized long acquire() {
         if (closed) throw new IllegalStateException("synth is closed");
         users++;

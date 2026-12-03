@@ -23,7 +23,8 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 504 unit/property + 70 end-to-end + 16 C++ SDK + 14 Java checks
+make test            # 541 unit/property + 70 end-to-end + 16 C++ SDK + 14 Java checks, then
+                     # 16 C# + 16 Dart + 16 Swift + 7 Kotlin checks where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
@@ -334,6 +335,11 @@ tools/api-php/   the HTTP API client for PHP (same contract), with an independen
 tools/scene-dsl/ compose .b1s scenes in code (Ruby): named materials, loops, overrides
 include/b1u/b1u.hpp  C++ SDK (header-only RAII; tests in tests/cpp)
 bindings/java/   Java binding (JNI): engines on any thread over one shared corpus; `make shared` builds libb1u.so
+include/b1u/ffi.h  flat C ABI for foreign bindings: handles, numbers, UTF-8 text and bytes, no structs
+bindings/csharp/ C# binding for .NET 8 (P/Invoke over ffi.h)
+bindings/dart/   Dart binding (dart:ffi over ffi.h, no package dependencies)
+bindings/swift/  Swift binding (native C import of ffi.h through a module map; Swift 6 mode)
+bindings/kotlin/ Kotlin layer over the Java binding: engine { }, lazy video frames(), option text
 tests/js/        browser test of the live studio's JavaScript (Playwright, headless Chromium)
 docs/            architecture, ISA, scene format, quantum, tensors/parameters, synth, eval, API
 ```

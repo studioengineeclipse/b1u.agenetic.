@@ -166,6 +166,9 @@ char *b1u_ffi_engine_scene_text(const b1u_ffi_engine *e) {
 
 int b1u_ffi_engine_frame_at(const b1u_ffi_engine *e, float t) { return b1u_engine_frame_at(e->e, t); }
 
+int b1u_ffi_video_frames(float duration, float fps) { return b1u_video_frames(duration, fps); }
+float b1u_ffi_video_time(int frame, float fps) { return b1u_video_time(frame, fps); }
+
 int b1u_ffi_engine_render(b1u_ffi_engine *e, float t, int frame, uint8_t *rgb, size_t rgb_len, char *err,
                           size_t errn) {
     ERRBUF(err, errn);

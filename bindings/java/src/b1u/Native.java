@@ -33,6 +33,9 @@ final class Native {
     static native int synthOptionCount();
     static native double[] synthDefaults();
     static native long synthLoad(byte[] path, double[] opts);
+    static native long synthLoadText(byte[] path, byte[] options);
+    static native int videoFrames(float duration, float fps);
+    static native float videoTime(int frame, float fps);
     static native void synthFree(long s);
     static native long synthAttach(long e, long proto, byte[] prompt, long seed);
     static native void synthRetarget(long view, byte[] prompt, long seed);

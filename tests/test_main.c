@@ -1491,6 +1491,29 @@ static void *conc_worker(void *u) {
     return NULL;
 }
 
+typedef struct {
+    b1u_ffi_corpus *corpus;
+    int w, h;
+    const char *prompt;
+    uint64_t seed;
+    uint8_t *out;
+    int rc;
+    pthread_barrier_t *attached; /* every engine has attached: the owner may release its reference */
+} ffi_job;
+
+/* one engine on the shared corpus: attach (taking its own reference), render, free */
+static void *ffi_render_job(void *arg) {
+    ffi_job *j = arg;
+    char err[256];
+    b1u_ffi_engine *e = b1u_ffi_engine_new(j->w, j->h, 1, err, sizeof err);
+    j->rc = !e || b1u_ffi_engine_prompt(e, j->prompt, j->seed, err, sizeof err) || b1u_ffi_engine_attach(e, j->corpus, err, sizeof err);
+    if (j->attached) pthread_barrier_wait(j->attached);
+    if (!j->rc)
+        j->rc = b1u_ffi_engine_render(e, 1.0f, b1u_ffi_engine_frame_at(e, 1.0f), j->out, (size_t)j->w * j->h * 3, err, sizeof err);
+    b1u_ffi_engine_free(e); /* the last engine to go frees the corpus */
+    return NULL;
+}
+
 /* the flat ABI (b1u/ffi.h) every foreign binding uses: it must give the pixels of the C
  * pipeline the CLI runs, and keep its corpus alive for as long as any engine uses it */
 static void test_ffi(void) {
@@ -1627,6 +1650,36 @@ static void test_ffi(void) {
     CHECK(same, "png round trip");
     b1u_ffi_free(png);
     free(rgba);
+
+    /* 8 threads attach one corpus while this thread drops its own reference: the corpus is
+     * freed by whichever thread detaches last (atomic reference count; run under TSan) */
+    {
+        enum { NT = 8 };
+        ffi_job jobs[NT];
+        pthread_t th[NT];
+        b1u_ffi_corpus *shared = b1u_ffi_corpus_load(cpath, "--k 2 --grade 0", err, sizeof err);
+        CHECK(shared != NULL, "corpus: %s", err);
+        uint8_t *want = malloc(N);
+        ffi_job serial = {shared, W, H, pr, 5, want, 0, NULL};
+        ffi_render_job(&serial);
+        pthread_barrier_t attached;
+        pthread_barrier_init(&attached, NULL, NT + 1);
+        for (int i = 0; i < NT; i++) {
+            jobs[i] = (ffi_job){shared, W, H, pr, 5, malloc(N), 0, &attached};
+            pthread_create(&th[i], NULL, ffi_render_job, &jobs[i]);
+        }
+        pthread_barrier_wait(&attached);
+        b1u_ffi_corpus_release(shared); /* while the threads render: their engines keep it alive */
+        int ok = 1;
+        for (int i = 0; i < NT; i++) {
+            pthread_join(th[i], NULL);
+            ok &= jobs[i].rc == 0 && !memcmp(jobs[i].out, want, N);
+            free(jobs[i].out);
+        }
+        CHECK(serial.rc == 0 && ok, "8 threads over one corpus, released mid-flight = the serial render");
+        pthread_barrier_destroy(&attached);
+        free(want);
+    }
 
     b1u_ffi_engine_free(fe);
     b1u_ffi_engine_free(fs);

@@ -38,6 +38,13 @@ int b1u_engine_set_program(b1u_engine *e, const b1u_program *p, char *err, size_
 /* render one frame (RGB8, w*h*3) at time t */
 int b1u_engine_render(b1u_engine *e, float t, int frame, uint8_t *rgb, char *err, size_t errn);
 
+/* a video's timeline, as every exporter and binding computes it: round(duration x fps)
+ * frames, at least 1; frame i is rendered at time i / fps, as frame number i. fps <= 0
+ * means 30. Single-precision arithmetic, so a binding in a language without floats (Dart,
+ * JavaScript) calls these rather than re-deriving the rounding. */
+int b1u_video_frames(float duration, float fps);
+float b1u_video_time(int frame, float fps);
+
 /* the frame number of time t on the scene's own timeline (t x the scene's fps; 30 without a
  * scene). A still at time t renders this frame wherever it is asked for (CLI, HTTP, tensor
  * snapshot, trace, SDK), so the same request gives the same pixels on every path. */

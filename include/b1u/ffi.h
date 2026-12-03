@@ -50,6 +50,11 @@ int b1u_ffi_engine_frame_at(const b1u_ffi_engine *e, float t);
 int b1u_ffi_engine_render(b1u_ffi_engine *e, float t, int frame, uint8_t *rgb, size_t rgb_len, char *err,
                           size_t errn);
 
+/* ---- video: the timeline of `b1u video` (b1u_video_frames, b1u_video_time). Frame i of a
+ * video of `duration` seconds is render(video_time(i, fps), i) for i < video_frames. */
+int b1u_ffi_video_frames(float duration, float fps);
+float b1u_ffi_video_time(int frame, float fps);
+
 /* ---- corpora: a learned .b1w pack and its synth options, read-only and shared */
 typedef struct b1u_ffi_corpus b1u_ffi_corpus;
 
