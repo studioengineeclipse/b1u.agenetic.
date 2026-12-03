@@ -30,6 +30,28 @@
 - floating-point contraction is disabled (`-ffp-contract=off`), so builds for the native vector unit (default) and `PORTABLE=1` builds round identically;
 - tests compare 1/2/4/7-thread renders and repeat the game twice bit-for-bit.
 
+The contract also holds across paths and across concurrent callers:
+
+- **Same request, every front end.** A still at time t is frame `b1u_engine_frame_at(t)` on
+  the scene's own timeline. With a corpus, the synthesiser is seeded from the render seed
+  (`b1u_synth_seed_for`). An HTTP request therefore has the CLI's pixels for the same
+  arguments, and so do the C++ and Java SDKs (checked by the PHP and Java tests).
+- **No shared mutable state.** The library keeps none between independent engines. Three
+  races were found and removed:
+  - a numeral word returned in one static lexicon entry;
+  - the GIF quantizer's global sort channel;
+  - lazily cached environment flags.
+
+  The CRC table is published with `pthread_once`.
+- **No platform-dependent ordering.** The GIF palette's median cut uses a stable counting sort
+  rather than `qsort`, whose order of ties differs between C libraries.
+- **What checks it.**
+  - A unit test runs 8 threads compiling prompts and encoding GIFs and compares them with the
+    serial results.
+  - The Java test renders from 8 threads over one shared corpus.
+  - The integration suite sends concurrent GIF/AVI/WAV requests to the server.
+  - A ThreadSanitizer run of the unit suite reported one race, the lazily cached environment flags, now read once with `pthread_once`.
+
 ## Choreography (fights)
 
 `src/render/choreo.c` plans attack → defence → counter events. Every counter starts before

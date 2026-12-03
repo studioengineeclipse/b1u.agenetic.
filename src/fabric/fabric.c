@@ -608,6 +608,22 @@ static inline float sample_plane(const float *P, int W, int H, float u, float v)
 
 #define TILE_BUDGET 50000000ULL
 
+/* debugging switches from the environment (B1U_POISON, B1U_PROFILE), read once for the
+ * process: worker threads used to cache them lazily in shared statics (a data race) */
+typedef struct {
+    int poison, profile;
+} env_flags_t;
+static env_flags_t g_env;
+static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
+static void env_read(void) {
+    g_env.poison = getenv("B1U_POISON") != NULL;
+    g_env.profile = getenv("B1U_PROFILE") != NULL;
+}
+static env_flags_t env_flags(void) {
+    pthread_once(&g_env_once, env_read);
+    return g_env;
+}
+
 static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
     b1u_fabric *f = rs->f;
     const b1u_program *p = rs->p;
@@ -629,9 +645,7 @@ static int exec_tile(run_state *rs, exec_ctx *c, int tile) {
      * counts). With uniformity tracking that is just "uniform 0". B1U_POISON=1 fills with
      * NaN instead to expose read-before-write bugs. */
     {
-        static int poison = -1;
-        if (poison < 0) poison = getenv("B1U_POISON") != NULL;
-        if (poison) {
+        if (env_flags().poison) {
             float nanv = nanf("");
             for (int r = 0; r < B1U_NREG; r++) FOR_LANES R[r][i] = nanv;
             memset(c->uni, 0, sizeof c->uni);
@@ -1057,8 +1071,7 @@ int b1u_fabric_run(b1u_fabric *f, const b1u_program *p, char *err, size_t errn) 
     pthread_mutex_init(&rs.err_mu, NULL);
 
     b1u_pool *pl = f->pool;
-    static int profiling = -1;
-    if (profiling < 0) profiling = getenv("B1U_PROFILE") != NULL;
+    int profiling = env_flags().profile;
     for (int i = 0; i <= pl->nworkers; i++) {
         pl->ctx[i]->lane_ops = pl->ctx[i]->scalar_ops = pl->ctx[i]->tile_instr = pl->ctx[i]->skipped = 0;
         pl->ctx[i]->prof = profiling ? b1u_xcalloc((size_t)p->ncode, sizeof(uint64_t)) : NULL;

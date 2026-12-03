@@ -314,7 +314,9 @@ static int tokenize(const char *prompt, char toks[][32], int maxt) {
     return n;
 }
 
-static const b1u_lex *lookup_word(const char *w, char *norm, size_t nn) {
+/* a lexicon entry for w; a numeral is described in *num, which the caller owns (it was one
+ * static entry shared by all threads, so concurrent compiles could swap their counts) */
+static const b1u_lex *lookup_word(const char *w, char *norm, size_t nn, b1u_lex *num) {
     const b1u_lex *e = b1u_lex_find(w);
     snprintf(norm, nn, "%s", w);
     if (e) return e;
@@ -337,11 +339,11 @@ static const b1u_lex *lookup_word(const char *w, char *norm, size_t nn) {
     char *end;
     long v = strtol(w, &end, 10);
     if (*end == 0 && v > 0) {
-        static b1u_lex numlex;
-        numlex.w = "number";
-        numlex.cat = L_NUM;
-        numlex.a = v > 64 ? 64 : (int)v;
-        return &numlex;
+        memset(num, 0, sizeof *num);
+        num->w = "number";
+        num->cat = L_NUM;
+        num->a = v > 64 ? 64 : (int)v;
+        return num;
     }
     return NULL;
 }
@@ -361,6 +363,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
     int last_group = -1, since_group = 99;
     for (int i = 0; i < nt; i++) {
         const b1u_lex *e = NULL;
+        b1u_lex num_e, num_nx; /* storage for a numeral word (this one, the next) */
         char norm[64];
         int used = 1;
         /* try trigram, then bigram with '-' joins */
@@ -374,11 +377,11 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             snprintf(bi, sizeof bi, "%s-%s", toks[i], toks[i + 1]);
             if ((e = b1u_lex_find(bi))) { used = 2; snprintf(norm, sizeof norm, "%s", bi); }
         }
-        if (!e) e = lookup_word(toks[i], norm, sizeof norm);
+        if (!e) e = lookup_word(toks[i], norm, sizeof norm, &num_e);
         /* noun used as a material adjective: "marble statue", "stone tower" */
         if (e && (e->cat == L_SHAPE || e->cat == L_COMP) && i + 1 < nt) {
             char n2[64];
-            const b1u_lex *nx = lookup_word(toks[i + 1], n2, sizeof n2);
+            const b1u_lex *nx = lookup_word(toks[i + 1], n2, sizeof n2, &num_nx);
             int nm = noun_material(norm);
             if (nm >= 0 && nx && (nx->cat == L_SHAPE || nx->cat == L_COMP || nx->cat == L_PERSON)) {
                 pend_mat = nm;
@@ -396,7 +399,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             int before_noun = 0;
             if (i + 1 < nt) {
                 char n2[64];
-                const b1u_lex *nx = lookup_word(toks[i + 1], n2, sizeof n2);
+                const b1u_lex *nx = lookup_word(toks[i + 1], n2, sizeof n2, &num_nx);
                 before_noun = nx && (nx->cat == L_SHAPE || nx->cat == L_COMP || nx->cat == L_PERSON);
             }
             int looks_noun = !before_noun && (pend_color || pend_mat >= 0 || pend_count || pend_scale != 1.0f);

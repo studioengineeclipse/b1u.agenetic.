@@ -2,6 +2,7 @@
  * B1U unit + property tests. Run: ./bin/b1u-test
  */
 #include <complex.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -1435,6 +1436,92 @@ static void test_synth(void) {
     }
 }
 
+/* concurrency: what the server and the Java binding do from many threads at once must give
+ * exactly the serial result. Two races found this way: a numeral in a prompt was returned
+ * in one shared static (another thread's "3" could replace this thread's "5"), and the GIF
+ * quantizer sorted through a global channel index (concurrent encodes changed each other's
+ * palettes). */
+#define CONC_THREADS 8
+#define CONC_ITERS 200
+static const char *conc_prompts[4] = {"5 golden spheres on a marble floor", "3 red cubes in a desert at noon",
+                                      "12 glass rings floating in space", "7 stone pillars in a misty forest"};
+static uint8_t conc_scene_ref[4][32], conc_gif_ref[2][32];
+static uint8_t *conc_frames[2];
+enum { CW = 96, CH = 54 };
+
+static void conc_scene_digest(const char *prompt, uint8_t out[32]) {
+    b1u_scene *sc = malloc(sizeof *sc);
+    b1u_scene_from_prompt(sc, prompt, 1);
+    b1u_scene_finalize(sc);
+    b1u_buf b;
+    b1u_buf_init(&b);
+    b1u_scene_write(sc, &b);
+    b1u_sha256_oneshot(b.data, b.len, out);
+    b1u_buf_free(&b);
+    free(sc);
+}
+
+static void conc_gif_digest(const uint8_t *frames, uint8_t out[32]) {
+    b1u_buf b;
+    b1u_buf_init(&b);
+    b1u_gif *g = b1u_gif_begin(&b, CW, CH, 1);
+    for (int f = 0; f < 3; f++) b1u_gif_frame(g, frames + (size_t)f * CW * CH * 3, 10);
+    b1u_gif_end(g);
+    b1u_sha256_oneshot(b.data, b.len, out);
+    b1u_buf_free(&b);
+}
+
+typedef struct {
+    int id, bad_scene, bad_gif;
+} conc_arg;
+
+static void *conc_worker(void *u) {
+    conc_arg *a = u;
+    for (int it = 0; it < CONC_ITERS; it++) {
+        uint8_t d[32];
+        int k = (a->id + it) % 4;
+        conc_scene_digest(conc_prompts[k], d);
+        a->bad_scene += memcmp(d, conc_scene_ref[k], 32) != 0;
+        if (it % 8 == 0) {
+            conc_gif_digest(conc_frames[it / 8 % 2], d);
+            a->bad_gif += memcmp(d, conc_gif_ref[it / 8 % 2], 32) != 0;
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrency(void) {
+    fprintf(stderr, "[concurrency: %d threads compiling prompts and encoding GIFs = the serial results]\n", CONC_THREADS);
+    char err[256];
+    for (int k = 0; k < 4; k++) conc_scene_digest(conc_prompts[k], conc_scene_ref[k]);
+    for (int v = 0; v < 2; v++) {
+        conc_frames[v] = malloc((size_t)3 * CW * CH * 3);
+        b1u_engine *e = b1u_engine_new(CW, CH, 1);
+        b1u_engine_set_prompt(e, v ? "neon city at night" : "an anime school hallway at sunset", 2, err, sizeof err);
+        for (int f = 0; f < 3; f++) b1u_engine_render(e, f / 8.0f, f, conc_frames[v] + (size_t)f * CW * CH * 3, err, sizeof err);
+        b1u_engine_free(e);
+        conc_gif_digest(conc_frames[v], conc_gif_ref[v]);
+    }
+    /* the numerals reach the scene: 5 and 3 objects differ */
+    CHECK(memcmp(conc_scene_ref[0], conc_scene_ref[1], 32) != 0, "numeral prompts compile alike");
+    pthread_t th[CONC_THREADS];
+    conc_arg args[CONC_THREADS];
+    for (int i = 0; i < CONC_THREADS; i++) {
+        args[i] = (conc_arg){i, 0, 0};
+        pthread_create(&th[i], NULL, conc_worker, &args[i]);
+    }
+    int bad_scene = 0, bad_gif = 0;
+    for (int i = 0; i < CONC_THREADS; i++) {
+        pthread_join(th[i], NULL);
+        bad_scene += args[i].bad_scene;
+        bad_gif += args[i].bad_gif;
+    }
+    CHECK(bad_scene == 0, "%d of %d concurrent prompt compilations differ from the serial scene", bad_scene, CONC_THREADS * CONC_ITERS);
+    CHECK(bad_gif == 0, "%d concurrent GIF encodes differ from the serial bytes", bad_gif);
+    free(conc_frames[0]);
+    free(conc_frames[1]);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -1458,6 +1545,7 @@ int main(void) {
     test_characters();
     test_game();
     test_synth();
+    test_concurrency();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "b1u/core.h"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,8 +177,10 @@ void b1u_hex(const uint8_t *bytes, size_t n, char *out) {
 
 /* ------------------------------------------------------------------ CRC32 / Adler32 */
 
+/* built once; pthread_once publishes the table to every thread (a plain "ready" flag let
+ * another thread, on a weakly ordered CPU, see the flag before the entries) */
 static uint32_t crc_table[256];
-static int crc_ready = 0;
+static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
 
 static void crc_init(void) {
     for (uint32_t n = 0; n < 256; n++) {
@@ -185,11 +188,10 @@ static void crc_init(void) {
         for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320U ^ (c >> 1) : c >> 1;
         crc_table[n] = c;
     }
-    crc_ready = 1;
 }
 
 uint32_t b1u_crc32(uint32_t crc, const void *data, size_t n) {
-    if (!crc_ready) crc_init();
+    pthread_once(&crc_once, crc_init);
     const uint8_t *p = (const uint8_t *)data;
     crc = ~crc;
     for (size_t i = 0; i < n; i++) crc = crc_table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);

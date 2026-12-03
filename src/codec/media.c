@@ -17,10 +17,17 @@ typedef struct {
     int start, count;
 } cbox;
 
-static int cmp_ch;
-static int cmp_col(const void *a, const void *b) {
-    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
-    return (int)x[cmp_ch] - (int)y[cmp_ch];
+/* order n 4-byte colours by channel ch: a stable counting sort (tmp holds n entries). It
+ * replaces qsort with a comparator on one channel through a global, which raced between
+ * concurrent encodes (two identical GIF requests to `b1u serve` came back different) and
+ * left the order of ties to the C library, whose qsort differs between versions: the
+ * palette depended on the platform. This order depends only on the input. */
+static void sort_channel(uint8_t *cols, int n, int ch, uint8_t *tmp) {
+    int at[257] = {0};
+    for (int i = 0; i < n; i++) at[cols[(size_t)i * 4 + ch] + 1]++;
+    for (int v = 0; v < 256; v++) at[v + 1] += at[v];
+    for (int i = 0; i < n; i++) memcpy(tmp + (size_t)at[cols[(size_t)i * 4 + ch]]++ * 4, cols + (size_t)i * 4, 4);
+    memcpy(cols, tmp, (size_t)n * 4);
 }
 
 static void box_bounds(uint8_t *cols, cbox *bx) {
@@ -41,7 +48,7 @@ static void box_bounds(uint8_t *cols, cbox *bx) {
 static int median_cut(const uint8_t *rgb, int npx, uint8_t pal[256][3]) {
     int step = npx > 65536 ? npx / 65536 : 1;
     int n = (npx + step - 1) / step;
-    uint8_t *cols = malloc((size_t)n * 4);
+    uint8_t *cols = malloc((size_t)n * 4), *tmp = malloc((size_t)n * 4);
     for (int i = 0, k = 0; i < npx && k < n; i += step, k++) {
         memcpy(cols + (size_t)k * 4, rgb + (size_t)i * 3, 3);
         cols[(size_t)k * 4 + 3] = 0;
@@ -71,8 +78,7 @@ static int median_cut(const uint8_t *rgb, int npx, uint8_t pal[256][3]) {
                 rr = bx->hi[c] - bx->lo[c];
                 ch = c;
             }
-        cmp_ch = ch;
-        qsort(cols + (size_t)bx->start * 4, (size_t)bx->count, 4, cmp_col);
+        sort_channel(cols + (size_t)bx->start * 4, bx->count, ch, tmp);
         int half = bx->count / 2;
         cbox nbx;
         nbx.start = bx->start + half;
@@ -89,6 +95,7 @@ static int median_cut(const uint8_t *rgb, int npx, uint8_t pal[256][3]) {
         for (int c = 0; c < 3; c++) pal[i][c] = (uint8_t)(boxes[i].count ? s[c] / boxes[i].count : 0);
     }
     free(cols);
+    free(tmp);
     return nb;
 }
 
