@@ -170,6 +170,25 @@ final class B1UClient
         return $r->body;
     }
 
+    /** a rendered video ('gif', or 'avi': MJPEG + PCM) or the scene's audio ('wav'), as bytes */
+    public function media(string $kind, array $p): string
+    {
+        if (!in_array($kind, ['gif', 'avi', 'wav'], true)) throw new \InvalidArgumentException("media: '$kind' is not gif, avi or wav");
+        $r = $this->request($kind, self::render($p));
+        $this->expect($r, self::ENDPOINTS[$kind]['type'], self::ENDPOINTS[$kind]['path']);
+        if (self::mediaKind($r->body) !== $kind) throw new ContractError(self::ENDPOINTS[$kind]['path'] . ": not a $kind file");
+        return $r->body;
+    }
+
+    /** the container bytes are: GIF89a, or RIFF with form type AVI / WAVE (null: neither) */
+    public static function mediaKind(string $b): ?string
+    {
+        if (strlen($b) > 13 && str_starts_with($b, 'GIF89a')) return 'gif';
+        if (strlen($b) > 12 && str_starts_with($b, 'RIFF'))
+            return ['AVI ' => 'avi', 'WAVE' => 'wav'][substr($b, 8, 4)] ?? null;
+        return null;
+    }
+
     public function scene(array $p): string
     {
         $r = $this->request('scene', self::render($p));

@@ -241,14 +241,30 @@ static void h_frame(int fd, const char *q, int jpeg) {
     b1u_engine_free(e);
 }
 
+/* a private file for one export to write: an unpredictable name, created exclusively (mode
+ * 0600) in $TMPDIR or /tmp, so no other user can plant a link there and no two requests
+ * share one (the old name, pid + truncated thread id, allowed both) */
+static int temp_file(char *path, size_t n, const char *ext) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    if ((size_t)snprintf(path, n, "%s/b1u-XXXXXX.%s", dir, ext) >= n) return -1;
+    int tfd = mkstemps(path, (int)strlen(ext) + 1);
+    if (tfd < 0) return -1;
+    close(tfd);
+    return 0;
+}
+
 static void h_file_render(int fd, const char *q, int fmt) {
     char err[256];
     int w, h;
     b1u_engine *e = engine_for(q, &w, &h, err, sizeof err);
     if (!e) { send_text(fd, 400, err); return; }
-    char path[128];
-    snprintf(path, sizeof path, "/tmp/b1u-%d-%ld.%s", (int)getpid(), (long)pthread_self() & 0xFFFFFF,
-             fmt == B1U_FMT_GIF ? "gif" : (fmt == B1U_FMT_AVI ? "avi" : "wav"));
+    char path[4096];
+    if (temp_file(path, sizeof path, fmt == B1U_FMT_GIF ? "gif" : (fmt == B1U_FMT_AVI ? "avi" : "wav"))) {
+        send_text(fd, 500, "cannot create a temporary file (TMPDIR)");
+        b1u_engine_free(e);
+        return;
+    }
     float dur = qfloat(q, "dur", b1u_engine_scene(e)->duration, 0.5f, (float)g_max_seconds);
     float fps = qfloat(q, "fps", fmt == B1U_FMT_GIF ? 15 : 30, 1, 60);
     int rc = fmt == 99 ? b1u_export_audio(e, path, dur, err, sizeof err) : b1u_export_video(e, path, fmt, dur, fps, 1, NULL, NULL, err, sizeof err);

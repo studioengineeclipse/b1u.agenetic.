@@ -139,7 +139,14 @@ check('a still does not depend on what was requested before it', function () use
     return $c->png($q) === $first;
 });
 
-check('frame.jpg is a JPEG', fn() => strlen($c->jpeg(['prompt' => 'planet with rings in space', 'w' => 128, 'h' => 72])) > 100);
+check('media: a GIF, an AVI and a WAV, each the container it claims; the same GIF twice is byte-identical', function () use ($c) {
+    $q = ['prompt' => 'abstract circles grid', 'w' => 128, 'h' => 72, 'dur' => 0.5, 'fps' => 6, 'synth' => 0];
+    $g = $c->media('gif', $q);
+    return $g === $c->media('gif', $q) && strlen($c->media('avi', $q)) > 1000 && strlen($c->media('wav', $q)) > 1000
+        && B1UClient::mediaKind('RIFF....WAVX....') === null;
+});
+
+check('frame.jpg is a JPEG',fn() => strlen($c->jpeg(['prompt' => 'planet with rings in space', 'w' => 128, 'h' => 72])) > 100);
 
 check('scene IR echoes the prompt and is the CLI\'s scene IR', function () use ($c, $bin) {
     $http = $c->scene(['prompt' => 'three marble pillars in a misty forest', 'seed' => 3]);

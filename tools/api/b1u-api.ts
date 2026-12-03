@@ -89,6 +89,16 @@ export function pngSize(b: Uint8Array): [number, number] {
   return [dv.getUint32(16), dv.getUint32(20)];
 }
 
+export type MediaKind = 'gif' | 'avi' | 'wav';
+
+/** the container a media response must be: GIF89a, or RIFF with form type AVI / WAVE */
+export function mediaKind(b: Uint8Array): MediaKind | null {
+  const s = (o: number, n: number) => String.fromCharCode(...b.subarray(o, o + n));
+  if (b.length > 13 && s(0, 6) === 'GIF89a') return 'gif';
+  if (b.length > 12 && s(0, 4) === 'RIFF') return s(8, 4) === 'AVI ' ? 'avi' : s(8, 4) === 'WAVE' ? 'wav' : null;
+  return null;
+}
+
 export function isJpeg(b: Uint8Array): boolean {
   return b.length > 4 && b[0] === 0xff && b[1] === 0xd8 && b[b.length - 2] === 0xff && b[b.length - 1] === 0xd9;
 }
@@ -118,6 +128,16 @@ export class B1UClient {
     expectType(r, 'image/jpeg', 'frame.jpg');
     const b = new Uint8Array(await r.arrayBuffer());
     if (!isJpeg(b)) throw new ContractError('frame.jpg: not a JPEG');
+    return b;
+  }
+
+  /** a rendered video (GIF, or MJPEG + PCM AVI) or the scene's audio (WAV), as bytes */
+  async media(kind: MediaKind, p: StreamParams): Promise<Uint8Array> {
+    const ep = ENDPOINTS[kind];
+    const r = await fetch(`${this.base}${ep.path}?${query(p)}`);
+    expectType(r, ep.type, ep.path);
+    const b = new Uint8Array(await r.arrayBuffer());
+    if (mediaKind(b) !== kind) throw new ContractError(`${ep.path}: not a ${kind.toUpperCase()} file`);
     return b;
   }
 

@@ -146,6 +146,8 @@ The integration suite checks this pixel for pixel. Each case it covers once dive
 scene rendered frame 30, the server's start-up seed replaced the request's, and the default seed
 was 1.
 
+Both clients have `media(kind, params)` for the GIF, AVI and WAV endpoints. It checks the content type and the container signature (GIF89a, or RIFF with form type `AVI ` / `WAVE`).
+
 The PHP client `tools/api-php/B1UClient.php` (PHP 8.1+, core only) speaks the same contract.
 Its test, `tools/api-php/contract_test.php`, checks three things:
 

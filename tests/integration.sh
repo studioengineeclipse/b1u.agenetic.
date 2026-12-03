@@ -47,7 +47,8 @@ if cmp -s "$OUT/syn1.png" "$OUT/syn4.png"; then ok "synth is thread-invariant (b
 run "video with corpus (field carried)" "$B" video "a forest glade with ruins" -w 160 -h 90 -d 0.5 --fps 8 --corpus "$OUT/c.b1w" --k 2 --no-audio -o "$OUT/syn.gif"
 if command -v curl >/dev/null 2>&1; then
     PORT=$((20000 + RANDOM % 20000))
-    "$B" serve --port $PORT --corpus "$OUT/c.b1w" --k 2 --grade 0 -w 320 -h 180 >"$OUT/serve.log" 2>&1 &
+    mkdir -p "$OUT/srvtmp"
+    TMPDIR="$OUT/srvtmp" "$B" serve --port $PORT --corpus "$OUT/c.b1w" --k 2 --grade 0 -w 320 -h 180 >"$OUT/serve.log" 2>&1 &
     SPID=$!
     for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.2; done
     Q="prompt=a%20forest%20glade%20with%20ruins&w=320&h=180&t=1"
@@ -58,6 +59,22 @@ if command -v curl >/dev/null 2>&1; then
     fi
     if timeout 4 curl -s -o "$OUT/stream.mjpg" "http://127.0.0.1:$PORT/stream?$Q&fps=6"; [ "$(grep -ac 'image/jpeg' "$OUT/stream.mjpg")" -ge 2 ]; then ok "live MJPEG stream through the corpus"; else bad "live stream with corpus"; fi
     if grep -q "k=2 .*grade=0 " "$OUT/serve.log"; then ok "serve takes the synth options it was given (--k 2 --grade 0)"; else bad "serve synth options"; fi
+    # media exports, four at once: each renders into a private temporary file of the server's
+    # TMPDIR (created exclusively, unpredictable name) and none is left behind
+    U="http://127.0.0.1:$PORT"
+    MQ="w=128&h=72&dur=0.5&fps=6&synth=0"
+    curl -sf -o "$OUT/m1.gif" "$U/video.gif?prompt=abstract%20circles%20grid&$MQ" & C1=$!
+    curl -sf -o "$OUT/m2.gif" "$U/video.gif?prompt=abstract%20circles%20grid&$MQ" & C2=$!
+    curl -sf -o "$OUT/m.avi" "$U/video.avi?prompt=neon%20city%20at%20night&$MQ" & C3=$!
+    curl -sf -o "$OUT/m.wav" "$U/audio.wav?prompt=calm%20lake%20at%20dawn&$MQ" & C4=$!
+    if wait $C1 && wait $C2 && wait $C3 && wait $C4 &&
+       [ "$(head -c 6 "$OUT/m1.gif")" = "GIF89a" ] && cmp -s "$OUT/m1.gif" "$OUT/m2.gif" &&
+       [ "$(head -c 4 "$OUT/m.avi")" = "RIFF" ] && [ "$(dd if="$OUT/m.avi" bs=1 skip=8 count=4 2>/dev/null)" = "AVI " ] &&
+       [ "$(dd if="$OUT/m.wav" bs=1 skip=8 count=4 2>/dev/null)" = "WAVE" ] && [ -z "$(ls -A "$OUT/srvtmp")" ]; then
+        ok "GIF, AVI and WAV over HTTP, concurrently: valid, identical for identical requests, no temp files left"
+    else
+        bad "HTTP media exports"; ls -la "$OUT/srvtmp" "$OUT"/m*.gif "$OUT/m.avi" "$OUT/m.wav" 2>&1 | sed 's/^/       /' | head -8
+    fi
     if command -v tsc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
         if (cd tools/api && tsc -p tsconfig.json --outDir "$OUT/api") >"$OUT/tsc.log" 2>&1 &&
            timeout 300 node "$OUT/api/contract.test.js" "http://127.0.0.1:$PORT" >"$OUT/contract.log" 2>&1; then

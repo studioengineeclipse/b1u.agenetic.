@@ -30,6 +30,11 @@ async function main(): Promise<void> {
     return a.length === b.length && a.every((v, i) => v === b[i]);
   });
   await check('frame.jpg is a JPEG', async () => (await c.jpeg({ prompt: 'planet with rings in space', w: 128, h: 72 })).length > 100);
+  await check('media: a GIF, an AVI and a WAV, each the container it claims; the same GIF twice is byte-identical', async () => {
+    const q = { prompt: 'abstract circles grid', w: 128, h: 72, dur: 0.5, fps: 6, synth: 0 as const };
+    const [g1, g2, avi, wav] = await Promise.all([c.media('gif', q), c.media('gif', q), c.media('avi', q), c.media('wav', q)]);
+    return g1.length === g2.length && g1.every((v, i) => v === g2[i]) && avi.length > 1000 && wav.length > 1000;
+  });
   await check('scene IR starts with its format header and echoes the prompt', async () =>
     (await c.scene({ prompt: 'snowy mountains' })).includes('prompt "snowy mountains"'));
   await check('asm is an atom program', async () => /barrier|halt/i.test(await c.asm({ prompt: 'golden torus' })));
