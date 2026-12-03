@@ -144,6 +144,16 @@ if command -v go >/dev/null 2>&1 && (cd tools/farm && go build -o "$OUT/b1u-farm
 else
     echo "  (go not found: farm skipped)"
 fi
+echo "[scene DSL (Ruby): scenes composed in code render as composed]"
+if command -v ruby >/dev/null 2>&1; then
+    if B1U_BIN="$B" TMPDIR="$OUT" ruby tools/scene-dsl/test_scene_dsl.rb >"$OUT/dsl.log" 2>&1; then
+        ok "Ruby scene DSL ($(grep -c '  ok ' "$OUT/dsl.log") checks: exact round trip, overrides, named materials)"
+    else
+        bad "Ruby scene DSL"; grep FAIL "$OUT/dsl.log" | sed 's/^/       /' | head -5
+    fi
+else
+    echo "  (ruby not found: scene DSL skipped)"
+fi
 echo "[evaluation gate: synthetic cases against the blessed baseline]"
 if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy, PIL" >/dev/null 2>&1; then
     if python3 tools/eval/b1u_eval.py check --bin "$B" --cases syn-still,syn-video --keep "$OUT/eval" >"$OUT/eval.log" 2>&1; then
