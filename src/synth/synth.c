@@ -728,7 +728,7 @@ void b1u_synth_defaults(b1u_synth_opts *o) {
     o->passes = 4;
     o->structure = 2.0f;
     o->blur = 0;
-    o->coherence = 0.25f;
+    o->coherence = 0.30f;
     o->chroma = 0.35f;
     o->guide_mix = 0.0f;
     o->sharp = 4.0f;

@@ -45,7 +45,7 @@ typedef struct {
     int passes;      /* PatchMatch passes per round (default 4, even) */
     float structure; /* weight of the guide's layout against the corpus texture (default 2) */
     int blur;        /* guide low-pass radius in pixels (0: height / 60) */
-    float coherence; /* bias toward propagated (coherent) matches, 0..0.6 (default 0.25) */
+    float coherence; /* bias toward propagated (coherent) matches, 0..0.9 (default 0.3) */
     float chroma;    /* weight of colour in the match, relative to luminance (default 0.35) */
     float guide_mix; /* how much of the guide's colour is kept in the output (default 0) */
     float sharp;     /* final vote: weight of the atom's own match against its 8 neighbours (default 4) */

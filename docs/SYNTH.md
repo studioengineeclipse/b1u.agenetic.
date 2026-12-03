@@ -220,7 +220,7 @@ live session.
 | `--iters N` | 3 | EM rounds at the coarsest level |
 | `--structure v` | 2 | weight of the guide's layout against the corpus texture |
 | `--blur px` | H/60 | guide low-pass radius |
-| `--coherence v` | 0.25 | bias toward continuing a neighbour's copy |
+| `--coherence v` | 0.3 | bias toward continuing a neighbour's copy |
 | `--place v` | 0.04 | placement prior |
 | `--subject v` | 0.4 | subject channel weight |
 | `--chroma v` | 0.35 | colour weight relative to luminance in the match |

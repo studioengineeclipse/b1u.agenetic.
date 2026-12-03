@@ -69,3 +69,31 @@ was falsified: detail coherence fell just as much, while the same metric flags a
 fill strongly (−6.6 points). So the fill ships as the opt-in `--fill-holes`, and its own
 case tracks it. Once `layout` existed, the baseline showed a second cost. On the same corpus the
 fill keeps less of the prompt's composition: layout 20.97 against 39.95 without it.
+
+## Tuning a default
+
+A default changes only when a candidate passes every gated measure on every case. Nine
+candidates were screened on five cases (`syn-still`, `syn-video`, `syn-chars`, `forest-540` and
+`fight-360`), each against the defaults of the time (coherence 0.25):
+
+| candidate | result | the measure that decided it |
+|---|---|---|
+| background plate 0.8 for scenery too | rejected | layout −27 to −39 points on the scenery cases: the plate's corpus frame replaced the prompt's composition |
+| plate 0.8 + coherence 0.55, and also with structure 0.7 | rejected | layout −27 to −44 points, although patch error fell 32–83% and coherence rose 12–35 points |
+| structure 0.7 (less guide weight) | rejected | coherence −3.1 to −4.4 points on the synthetic scenery cases; `syn-chars` layout −2.45 |
+| coherence 0.55 | rejected | flicker: `syn-video` max +0.84, `fight-360` median +0.32 |
+| coherence 0.45 | rejected | flicker on `syn-video` and `fight-360`, and one more jump |
+| coherence 0.55 at a shot's start, 0.25 within a shot | rejected | the fight camera's cuts make most frames shot starts, so the fight measures as at 0.55 (median flicker +0.32), plus one jump |
+| coherence 0.35 | rejected | `fight-360` median flicker +0.054 (tolerance 0.05) |
+| **coherence 0.30** | **adopted** | passes on all seven cases |
+
+The plate candidates are the reason `layout` exists. By patch error and coherence they were
+the best candidates screened. By eye, a plated forest also looked richer. It was a corpus frame
+drawn over the prompt.
+
+Coherence 0.30 against 0.25, on all seven cases:
+
+- **Better on every case:** patch error (−1.8% to −6.5%), coherence (+2.0 to +3.1 points) and coherence among atoms with drawn detail (+1.9 to +4.3 points).
+- **Within tolerance:** layout moves −0.31 to +0.19 points and jumps are unchanged. Mean flicker falls or stays within +0.006.
+- **Worst flicker margin:** `fight-360`'s median, +0.040 against a 0.05 tolerance.
+- **Real-footage fight corpus:** median flicker falls, 11.58 → 11.44.
