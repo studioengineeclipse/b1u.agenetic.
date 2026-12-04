@@ -62,8 +62,10 @@ typedef struct {
     int ntr;
     plimb lb[24];
     int nlb;
-    pbox bx[12];
+    pbox bx[28];
     int nbx;
+    pbox wl[8];        /* each low wall's whole outline (its blocks are in bx) */
+    int nwl;
     float L[3];        /* direction to the sun (world) */
     float path_phase;
     uint64_t seed;
@@ -92,11 +94,11 @@ static void make_palette(palette *p, const b1u_scene *s, uint64_t seed) {
     /* day: anime summer forest — teal shadows, warm light, saturated greens */
     s3(p->sky_top, 0.397f, 0.820f, 1.000f); s3(p->sky_hor, 0.897f, 1.000f, 1.000f);
     s3(p->sun, 1.000f, 1.000f, 0.989f); s3(p->amb, 0.258f, 0.381f, 0.405f); s3(p->shadow, 0.136f, 0.272f, 0.391f);
-    s3(p->haze, 0.632f, 0.943f, 0.989f);
-    s3(p->leaf_dark, 0.053f, 0.291f, 0.317f); s3(p->leaf_mid, 0.158f, 0.347f, 0.239f); s3(p->leaf_hi, 0.345f, 0.460f, 0.219f);
+    s3(p->haze, 0.537f, 0.802f, 0.841f);
+    s3(p->leaf_dark, 0.061f, 0.335f, 0.365f); s3(p->leaf_mid, 0.209f, 0.459f, 0.316f); s3(p->leaf_hi, 0.604f, 0.805f, 0.383f);
     s3(p->leaf_far, 0.450f, 0.700f, 0.590f);
-    s3(p->grass_dark, 0.100f, 0.300f, 0.200f); s3(p->grass_mid, 0.397f, 0.793f, 0.714f); s3(p->grass_hi, 0.780f, 0.920f, 0.440f);
-    s3(p->stone, 0.966f, 0.943f, 0.828f); s3(p->stone_dark, 0.46f, 0.46f, 0.40f); s3(p->moss, 0.40f, 0.58f, 0.18f);
+    s3(p->grass_dark, 0.100f, 0.300f, 0.200f); s3(p->grass_mid, 0.497f, 0.793f, 0.614f); s3(p->grass_hi, 0.780f, 0.920f, 0.440f);
+    s3(p->stone, 1.016f, 0.943f, 0.778f); s3(p->stone_dark, 0.46f, 0.46f, 0.40f); s3(p->moss, 0.40f, 0.58f, 0.18f);
     s3(p->bark, 0.58f, 0.44f, 0.30f); s3(p->bark_dark, 0.17f, 0.12f, 0.09f); s3(p->soil, 0.28f, 0.24f, 0.17f);
     s3(p->flowers[0], 1.0f, 0.45f, 0.55f); s3(p->flowers[1], 0.98f, 0.62f, 0.78f);
     s3(p->flowers[2], 0.95f, 0.95f, 0.88f); s3(p->flowers[3], 0.62f, 0.48f, 0.92f);
@@ -204,6 +206,30 @@ static void free_voro(b1u_pb *b, int v) { for (int i = 0; i < 5; i++) cg_f(b, v 
 
 static float path_center(const pctx *P, float z) { return 0.55f * sinf(z * 0.09f + P->path_phase) + 0.25f * sinf(z * 0.23f + 1.3f); }
 
+/* a low ruined wall: a row of cut blocks of uneven height with narrow joints, a block missing
+ * here and there (fallen beside the wall), so its top is broken, not a ruled box edge */
+static void ruin_wall(pctx *P, b1u_rng *r, float x0, float x1, float h, float za, float zb) {
+    if (P->nwl < 8) P->wl[P->nwl++] = (pbox){x0, x1, 0, h, za, zb, 1};
+    float z = za;
+    int k = 0;
+    while (z < zb - 0.25f && P->nbx < 24) {
+        float len = b1u_rng_range(r, 0.9f, 1.7f);
+        if (z + len > zb || zb - (z + len) < 0.4f) len = zb - z;
+        float hh = h * b1u_rng_range(r, 0.7f, 1.06f), dx = b1u_rng_range(r, -0.05f, 0.05f);
+        if (k > 0 && len > 0.8f && b1u_rng_int(r, 0, 3) == 0) {
+            /* a gap where a block fell: the block lies tipped at the wall's foot, path side */
+            float side = x0 < 0 ? 1.0f : -1.0f, fx = side > 0 ? x1 + 0.1f : x0 - 0.1f, fw = b1u_rng_range(r, 0.3f, 0.45f);
+            P->bx[P->nbx++] = (pbox){fminf(fx, fx + side * fw * 1.6f), fmaxf(fx, fx + side * fw * 1.6f), 0, fw * 0.75f, z + 0.1f, z + 0.1f + fw * 1.3f, 1};
+            z += len * 0.7f;
+            k++;
+            continue;
+        }
+        P->bx[P->nbx++] = (pbox){x0 + dx, x1 + dx, 0, hh, z, z + len, 1};
+        z += len + b1u_rng_range(r, 0.04f, 0.10f);
+        k++;
+    }
+}
+
 static void build_forest(pctx *P) {
     b1u_rng r;
     b1u_rng_seed(&r, P->seed ^ 0xF0E57ULL);
@@ -215,12 +241,12 @@ static void build_forest(pctx *P) {
     float zmax = (sc->wfeat & B1U_WF_WATER) ? 6.5f : 34.0f; /* trees stay on the near shore */
     /* framing trunks: forests and glades are framed, meadows open, shores half framed */
     if (biome != B1U_BIOME_MEADOW) {
-        float zl = b1u_rng_range(&r, 4.2f, 5.6f);
-        P->tr[P->ntr++] = (ptrunk){path_center(P, zl) - b1u_rng_range(&r, 2.6f, 3.2f), zl, b1u_rng_range(&r, 0.42f, 0.55f), 30, 1};
+        float zl = b1u_rng_range(&r, 6.5f, 8.0f);
+        P->tr[P->ntr++] = (ptrunk){path_center(P, zl) - b1u_rng_range(&r, 3.6f, 4.4f), zl, b1u_rng_range(&r, 0.45f, 0.58f), 30, 1};
     }
     if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) {
-        float zr = b1u_rng_range(&r, 5.0f, 7.0f);
-        P->tr[P->ntr++] = (ptrunk){path_center(P, zr) + b1u_rng_range(&r, 3.0f, 3.8f), zr, b1u_rng_range(&r, 0.48f, 0.62f), 30, b1u_rng_int(&r, 0, 1)};
+        float zr = b1u_rng_range(&r, 4.0f, 5.0f);
+        P->tr[P->ntr++] = (ptrunk){path_center(P, zr) + b1u_rng_range(&r, 3.4f, 4.0f), zr, b1u_rng_range(&r, 0.48f, 0.62f), 30, b1u_rng_int(&r, 0, 1)};
     }
     int nmid = biome == B1U_BIOME_MEADOW ? 0 : (int)(3.0f + dens * 8.0f); /* meadows: no bare poles */
     if (nmid > 10) nmid = 10;
@@ -235,7 +261,8 @@ static void build_forest(pctx *P) {
     P->nlb = 0;
     for (int i = 0; i < P->ntr; i++) {
         ptrunk *T = &P->tr[i];
-        if (T->z > 24.0f) continue;
+        /* a far trunk ends inside its crown (no forks this far out) */
+        if (T->z > 24.0f) { T->h = b1u_rng_range(&r, 5.5f, 8.0f); continue; }
         int nearT = T->r > 0.4f;
         /* a far tree forks low and its limbs end inside its own crown */
         T->h = nearT ? b1u_rng_range(&r, 3.6f, 5.0f) : b1u_rng_range(&r, 2.8f, 3.8f);
@@ -258,22 +285,23 @@ static void build_forest(pctx *P) {
     }
     /* ruins: low walls along the path, a shrine stone, scattered slabs */
     P->nbx = 0;
+    P->nwl = 0;
     if (!(sc->wfeat & B1U_WF_RUINS)) goto light;
-    float z0 = b1u_rng_range(&r, 6.5f, 8.0f);
+    float z0 = b1u_rng_range(&r, 4.6f, 5.6f);
     float pc = path_center(P, z0 + 2);
-    P->bx[P->nbx++] = (pbox){pc - 3.7f, pc - 2.9f, 0, b1u_rng_range(&r, 0.65f, 0.85f), z0, z0 + 3.6f, 1};
-    P->bx[P->nbx++] = (pbox){pc - 3.5f, pc - 2.95f, 0, 0.45f, z0 + 4.0f, z0 + 5.0f, 1};
-    float z1 = b1u_rng_range(&r, 8.5f, 10.5f);
+    ruin_wall(P, &r, pc - 3.15f, pc - 2.25f, b1u_rng_range(&r, 0.8f, 1.0f), z0, z0 + 4.4f);
+    ruin_wall(P, &r, pc - 3.05f, pc - 2.3f, b1u_rng_range(&r, 0.45f, 0.6f), z0 + 4.8f, z0 + 6.4f);
+    float z1 = b1u_rng_range(&r, 6.2f, 7.4f);
     pc = path_center(P, z1 + 2);
-    P->bx[P->nbx++] = (pbox){pc + 2.4f, pc + 3.1f, 0, b1u_rng_range(&r, 0.6f, 0.75f), z1, z1 + 4.2f, 1};
+    ruin_wall(P, &r, pc + 2.25f, pc + 3.1f, b1u_rng_range(&r, 0.75f, 0.9f), z1, z1 + 4.0f);
     float zs = b1u_rng_range(&r, 17.0f, 21.0f);
     pc = path_center(P, zs) + b1u_rng_range(&r, -0.4f, 0.6f);
     P->bx[P->nbx++] = (pbox){pc - 0.22f, pc + 0.22f, 0, 1.45f, zs - 0.2f, zs + 0.2f, 0};      /* shrine pillar */
     P->bx[P->nbx++] = (pbox){pc - 0.32f, pc + 0.32f, 1.45f, 1.62f, zs - 0.3f, zs + 0.3f, 1}; /* cap */
     P->bx[P->nbx++] = (pbox){pc - 0.5f, pc + 0.5f, 0, 0.12f, zs - 0.5f, zs + 0.5f, 1};       /* plinth */
     for (int i = 0; i < 3; i++) {
-        float z = b1u_rng_range(&r, 11.0f, 16.0f);
-        float x = path_center(P, z) + ((i & 1) ? 1.0f : -1.0f) * b1u_rng_range(&r, 1.6f, 2.4f);
+        float z = b1u_rng_range(&r, 12.0f, 17.0f);
+        float x = path_center(P, z) + ((i & 1) ? 1.0f : -1.0f) * b1u_rng_range(&r, 2.0f, 2.7f);
         float w = b1u_rng_range(&r, 0.25f, 0.5f);
         P->bx[P->nbx++] = (pbox){x - w, x + w, 0, b1u_rng_range(&r, 0.15f, 0.35f), z - w * 0.8f, z + w * 0.8f, 1};
     }
@@ -432,7 +460,7 @@ static V3 ground_tex(pctx *P, V3 p, int dist) {
     int ex = cg2(b, OP_(MUL), p.x, C(0.9f)), ez = cg2(b, OP_(MUL), p.z, C(0.9f));
     int edge = cg3(b, OP_(FBM2), ex, ez, C(3.0f));
     cg_op(b, OP_(MAD), off, edge, C(0.55f), off);
-    int inpath = cg3(b, OP_(SSTEP), C(1.35f), C(1.05f), off);
+    int inpath = cg3(b, OP_(SSTEP), C(1.9f), C(1.6f), off); /* a broad paved way, ~3.5 m */
     if (!(P->s->wfeat & B1U_WF_PATH)) cg_op(b, OP_(MOV), inpath, C(0.0f), 0, 0);
     FREE(pc, pc2, off, ex, ez, edge);
     int skip = b1u_pb_label(b);
@@ -510,15 +538,17 @@ static V3 bark_tex(pctx *P, V3 p, V3 n, const ptrunk *t, int dist) {
     c = v3scale(b, c, streak);
     V3 dk = K3(b, pl->bark_dark);
     cg_op(b, OP_(MIX), c.x, c.x, dk.x, fiss); cg_op(b, OP_(MIX), c.y, c.y, dk.y, fiss); cg_op(b, OP_(MIX), c.z, c.z, dk.z, fiss);
-    /* moss: lower trunk, side facing away from the sun */
-    int m = cg3(b, OP_(FBM2), su, fv, C(4.0f));
+    /* moss: climbing streaks up the lower trunk, thickest on the side away from the sun */
+    int m = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), u, C(3.5f)), cg2(b, OP_(MUL), p.y, C(0.28f)), C(4.0f));
     int low = cg3(b, OP_(SSTEP), C(3.5f), C(0.3f), p.y);
-    cg_op(b, OP_(MAD), m, low, C(0.45f), m);
+    cg_op(b, OP_(MAD), m, low, C(0.4f), m);
     int away = cg2(b, OP_(MUL), n.x, C(-P->L[0]));
     cg_op(b, OP_(MAD), away, n.z, C(-P->L[2]), away);
-    cg_op(b, OP_(MAD), m, away, C(0.25f), m);
-    int mossy = cg3(b, OP_(SSTEP), C(0.18f), C(0.38f), m);
-    V3 mo = K3(b, pl->moss);
+    cg_op(b, OP_(MAD), m, away, C(0.2f), m);
+    int mossy = cg3(b, OP_(SSTEP), C(0.3f), C(0.46f), m);
+    cgi2(b, OP_(MUL), mossy, C(0.85f));
+    /* trunk moss is a darker, cooler green than the moss on sunlit stone */
+    V3 mo = v3mix(b, K3(b, pl->moss), K3(b, pl->leaf_dark), C(0.35f));
     cg_op(b, OP_(MIX), c.x, c.x, mo.x, mossy); cg_op(b, OP_(MIX), c.y, c.y, mo.y, mossy); cg_op(b, OP_(MIX), c.z, c.z, mo.z, mossy);
     FREE(ang, lod, fu, fv, rid, fiss, su, svv, streak, m, low, away, mossy);
     if (t->ivy) {
@@ -526,11 +556,18 @@ static V3 bark_tex(pctx *P, V3 p, V3 n, const ptrunk *t, int dist) {
         int im = cg3(b, OP_(FBM2), iu, iv, C(3.0f));
         int hmask = cg3(b, OP_(SSTEP), C(6.0f), C(2.0f), p.y);
         cg_op(b, OP_(MAD), im, hmask, C(0.35f), im);
-        int ivy = cg3(b, OP_(SSTEP), C(0.12f), C(0.26f), im);
+        int ivy = cg3(b, OP_(SSTEP), C(0.2f), C(0.34f), im);
         int lv = b1u_pb_regs(b, 5);
-        int lu = cg2(b, OP_(MUL), u, C(11.0f)), lvv = cg2(b, OP_(MUL), p.y, C(11.0f));
+        int lu = cg2(b, OP_(MUL), u, C(7.5f)), lvv = cg2(b, OP_(MUL), p.y, C(7.5f));
         voro(b, lv, lu, lvv, 0.9f);
-        int leaf = cg3(b, OP_(SSTEP), C(0.45f), C(0.32f), lv);
+        /* an ivy mass is dark between its leaves, so it reads as foliage, not as dots */
+        {
+            V3 ld = K3(b, pl->leaf_dark);
+            int k = cg2(b, OP_(MUL), ivy, C(0.85f));
+            cg_op(b, OP_(MIX), c.x, c.x, ld.x, k); cg_op(b, OP_(MIX), c.y, c.y, ld.y, k); cg_op(b, OP_(MIX), c.z, c.z, ld.z, k);
+            cg_f(b, k);
+        }
+        int leaf = cg3(b, OP_(SSTEP), C(0.5f), C(0.3f), lv);
         cgi2(b, OP_(MUL), ivy, leaf);
         int lit = cg2(b, OP_(MUL), lv + 3, C(-2.0f));
         cg_op(b, OP_(MAD), lit, lv + 2, C(0.4f), lit);
@@ -556,10 +593,10 @@ static V3 bark_shade(pctx *P, V3 p, V3 n, const ptrunk *T, int dist) {
     int ao = cg3(b, OP_(SSTEP), C(-0.2f), C(1.6f), p.y);
     cg_op(b, OP_(MAD), ao, ao, C(0.5f), C(0.5f));
     V3 c = shade(P, alb, n, light, ao);
-    /* the painter's form light: the trunk turns toward the viewer's left and catches
-     * the light there in dappled patches, with green bounce from the ground below */
+    /* the painter's form light: the trunk turns toward the sun's side and catches the light
+     * there in dappled patches (the far side stays in shadow), with green bounce from below */
     {
-        int f = cg2(b, OP_(MUL), n.x, C(-0.62f));
+        int f = cg2(b, OP_(MUL), n.x, C(P->L[0] > 0 ? 0.62f : -0.62f));
         cg_op(b, OP_(MAD), f, n.z, C(-0.78f), f);
         cg_op(b, OP_(SSTEP), f, C(0.05f), C(0.5f), f);
         int dl = cg3(b, OP_(MAD), light, C(0.7f), C(0.3f));
@@ -595,14 +632,46 @@ static V3 masonry_tex(pctx *P, int u, int v, int top, int ytop, int py, int dist
     b1u_pb *b = P->b;
     const palette *pl = &P->pal;
     int lod = cg3(b, OP_(SSTEP), C(28.0f), C(4.0f), dist);
-    int sv = b1u_pb_regs(b, 5);
     int su = cg2(b, OP_(MUL), u, C(2.6f)), svv = cg2(b, OP_(MUL), v, C(3.8f));
-    voro(b, sv, su, svv, 0.55f);
-    int body = cg3(b, OP_(SSTEP), C(0.025f), C(0.07f), sv + 1);
-    int bev = cg3(b, OP_(SSTEP), C(0.02f), C(0.25f), sv + 1);
-    int tint = cg3(b, OP_(MAD), sv + 2, C(0.3f), C(0.66f));
+    /* cut blocks laid in staggered courses (0.31 m high, ~0.66 m long); the joints wander a
+     * little, as hand-cut stone does */
+    int body, bev, hb, fv;
+    {
+        int wob = cg2(b, OP_(NOISE2), cg2(b, OP_(MUL), u, C(3.1f)), cg2(b, OP_(MUL), v, C(3.1f)));
+        int uu = cg3(b, OP_(MAD), wob, C(0.05f), u);
+        int rv = cg2(b, OP_(MUL), v, C(1.0f / 0.31f));
+        int row = cg1(b, OP_(FLOOR), rv);
+        fv = cg2(b, OP_(SUB), rv, row);
+        int par = cg2(b, OP_(MUL), row, C(0.5f));
+        cg_op(b, OP_(FRACT), par, par, 0, 0);
+        int hr = cg2(b, OP_(HASH2), row, C(3.0f));
+        int ru = cg3(b, OP_(MAD), uu, C(1.0f / 0.66f), par);
+        cg_op(b, OP_(MAD), ru, hr, C(0.4f), ru);
+        int col = cg1(b, OP_(FLOOR), ru);
+        int fu = cg2(b, OP_(SUB), ru, col);
+        int ex = cg2(b, OP_(SUB), C(1.0f), fu);
+        cgi2(b, OP_(MIN), ex, fu);
+        cgi2(b, OP_(MUL), ex, C(0.66f));
+        int ey = cg2(b, OP_(SUB), C(1.0f), fv);
+        cgi2(b, OP_(MIN), ey, fv);
+        cgi2(b, OP_(MUL), ey, C(0.31f));
+        int e = cg2(b, OP_(MIN), ex, ey);
+        body = cg3(b, OP_(SSTEP), C(0.012f), C(0.04f), e);
+        bev = cg3(b, OP_(SSTEP), C(0.01f), C(0.09f), e);
+        hb = cg2(b, OP_(HASH2), col, cg2(b, OP_(ADD), row, C(17.0f)));
+        FREE(wob, uu, rv, row, par, hr, ru, col, fu, ex, ey, e);
+    }
+    int tint = cg3(b, OP_(MAD), hb, C(0.3f), C(0.66f));
     cg_op(b, OP_(MAD), tint, bev, C(0.2f), tint);
-    V3 c = K3(b, pl->stone);
+    /* each block's upper arris is worn round and catches the light */
+    {
+        int arr = cg3(b, OP_(SSTEP), C(0.72f), C(0.95f), fv);
+        cgi2(b, OP_(MUL), arr, body);
+        cg_op(b, OP_(MAD), tint, arr, C(0.12f), tint);
+        cg_f(b, arr);
+    }
+    /* standing masonry is more weathered than the paving: a greyer stone */
+    V3 c = v3mix(b, K3(b, pl->stone), K3(b, pl->stone_dark), C(0.25f));
     c = v3scale(b, c, tint);
     int gu = cg2(b, OP_(MUL), u, C(14.0f)), gv = cg2(b, OP_(MUL), v, C(14.0f));
     int grit = cg2(b, OP_(NOISE2), gu, gv);
@@ -614,7 +683,7 @@ static V3 masonry_tex(pctx *P, int u, int v, int top, int ytop, int py, int dist
     cgi2(b, OP_(MUL), mortar, C(0.8f));
     cg_op(b, OP_(MIX), c.x, c.x, sd.x, mortar); cg_op(b, OP_(MIX), c.y, c.y, sd.y, mortar); cg_op(b, OP_(MIX), c.z, c.z, sd.z, mortar);
     /* cracks */
-    int cu = cg3(b, OP_(MAD), sv + 2, C(9.0f), su);
+    int cu = cg3(b, OP_(MAD), hb, C(9.0f), su);
     int ck = cg2(b, OP_(NOISE2), cu, svv);
     cg_op(b, OP_(ABS), ck, ck, 0, 0);
     int crack = cg3(b, OP_(SSTEP), C(0.03f), C(0.0f), ck);
@@ -627,8 +696,10 @@ static V3 masonry_tex(pctx *P, int u, int v, int top, int ytop, int py, int dist
         cg_op(b, OP_(MAD), drip, mv, C(0.35f), drip);
         int m = cg3(b, OP_(SSTEP), C(0.22f), C(0.05f), drip);
         cgi2(b, OP_(MAX), m, top);
-        int m2 = cg3(b, OP_(SSTEP), C(-0.1f), C(0.25f), mv);
-        cg_op(b, OP_(MAX), m2, m2, top, 0);
+        /* in patches, on the top as on the faces: a solid green lid reads as a planter */
+        int m2 = cg3(b, OP_(SSTEP), C(-0.12f), C(0.22f), mv);
+        cg_op(b, OP_(MAD), m2, top, C(0.25f), m2);
+        cg_op(b, OP_(SAT), m2, m2, 0, 0);
         cgi2(b, OP_(MUL), m, m2);
         int mvs = cg1(b, OP_(SAT), mv);
         V3 mo = v3mix(b, K3(b, pl->moss), K3(b, pl->grass_hi), mvs);
@@ -637,8 +708,7 @@ static V3 masonry_tex(pctx *P, int u, int v, int top, int ytop, int py, int dist
         v3free(b, mo);
         FREE(mv, drip, m, m2);
     }
-    FREE(lod, su, svv, body, bev, tint, gu, gv, grit, mortar, cu, ck, crack);
-    free_voro(b, sv);
+    FREE(lod, su, svv, body, bev, hb, fv, tint, gu, gv, grit, mortar, cu, ck, crack);
     return c;
 }
 
@@ -677,6 +747,15 @@ typedef struct {
     float dens;       /* coverage threshold offset (higher = sparser) */
 } leafspec;
 
+/* a block that belongs to one of the low walls (the wall's outline stands for it) */
+static int in_wall(const pctx *P, const pbox *B) {
+    for (int w = 0; w < P->nwl; w++) {
+        const pbox *W = &P->wl[w];
+        if (B->z0 >= W->z0 - 0.01f && B->z1 <= W->z1 + 0.01f && B->x0 >= W->x0 - 0.1f && B->x1 <= W->x1 + 0.1f) return 1;
+    }
+    return 0;
+}
+
 /* three-tier foliage: clumps lit as rounded volumes -> clusters -> leaf speckles, quantised
  * into painterly tones; depth-tested against the opaque geometry (plane 7) */
 static void leaf_layer(pctx *P, const leafspec *L) {
@@ -699,6 +778,23 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     cg_op(b, OP_(ADD), mx, mx, C(L->z * 1.7f), 0);
     int macro = cg3(b, OP_(FBM2), mx, my, C(4.0f));
     cgi2(b, OP_(MUL), macro, C(2.3f));
+    /* mass light: the masses are lit as wholes, not puff by puff. Where the field thins
+     * upward or toward the sun the mass turns its face to the light (sunlit crowns); where it
+     * thickens that way it is the underside or the far flank (cool shadow). */
+    int mlight;
+    {
+        const float dd = 0.18f, sx = P->L[0] >= 0 ? 1.0f : -1.0f;
+        int myu = cg2(b, OP_(ADD), my, C(dd));
+        int mu = cg3(b, OP_(FBM2), mx, myu, C(4.0f));
+        int mxs = cg2(b, OP_(ADD), mx, C(dd * sx));
+        int ms = cg3(b, OP_(FBM2), mxs, my, C(4.0f));
+        cg_op(b, OP_(MAD), mu, mu, C(2.3f), cg2(b, OP_(MUL), macro, C(-1.0f)));
+        cg_op(b, OP_(MAD), ms, ms, C(2.3f), cg2(b, OP_(MUL), macro, C(-1.0f)));
+        mlight = cg2(b, OP_(MUL), mu, C(0.8f));
+        cg_op(b, OP_(MAD), mlight, ms, C(0.5f), mlight);
+        cg_op(b, OP_(SSTEP), mlight, C(0.22f), C(-0.22f), mlight);
+        FREE(myu, mu, mxs, ms);
+    }
     /* low-frequency warp field breaks the clump lattice into organic arrangements */
     int wx = cg2(b, OP_(NOISE2), my, mx);
     FREE(mx, my);
@@ -737,14 +833,15 @@ static void leaf_layer(pctx *P, const leafspec *L) {
         /* the path stays clear */
         int px = cg2(b, OP_(SUB), X, C(path_center(P, L->z)));
         cg_op(b, OP_(ABS), px, px, 0, 0);
-        int off = cg3(b, OP_(SSTEP), C(1.1f), C(2.0f), px);
+        int off = cg3(b, OP_(SSTEP), C(1.7f), C(2.6f), px);
         cg_op(b, OP_(SUB), off, off, C(1.0f), 0);
         cg_op(b, OP_(MAD), reg, off, C(3.0f), reg);
         FREE(nx, top, px, off);
         /* in front of a ruin the growth stays low, tufts at the foot of the stones, so the
          * masonry reads above it */
-        for (int i = 0; i < P->nbx; i++) {
-            const pbox *B = &P->bx[i];
+        for (int i = 0; i < P->nwl + P->nbx; i++) {
+            const pbox *B = i < P->nwl ? &P->wl[i] : &P->bx[i - P->nwl];
+            if (i >= P->nwl && B->y1 >= 0.3f && in_wall(P, B)) continue; /* one of a wall's blocks */
             if (B->z0 <= L->z || B->y1 < 0.3f) continue;
             SCOPE_BEGIN
             /* the box's near face, seen through the camera on this layer's plane */
@@ -961,6 +1058,10 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     /* deep inside a mass is darker (self-shadowing) */
     int deep = cg3(b, OP_(SSTEP), C(th + 0.2f), C(th + 1.0f), macro);
     cg_op(b, OP_(MAD), l0, deep, C(-0.28f), l0);
+    /* the mass's own light: sunlit crowns, cool undersides */
+    cg_op(b, OP_(SUB), mlight, mlight, C(0.5f), 0);
+    cg_op(b, OP_(MAD), l0, mlight, C(0.55f), l0);
+    cg_f(b, mlight);
     FREE(deep, macro, r0, r1);
     /* backlight glow near the sun */
     int gx = cg2(b, OP_(SUB), P->sx, cg_u(PU_SUNSX)), gy = cg2(b, OP_(SUB), P->sy, cg_u(PU_SUNSY));
@@ -2086,6 +2187,20 @@ static void gen_forest(pctx *P) {
             int ao = cg3(b, OP_(SSTEP), C(-0.05f), C(0.5f), p.y);
             cg_op(b, OP_(MAD), ao, ao, C(0.45f), C(0.55f));
             V3 c = shade(P, alb, n, light, ao);
+            /* the faces turned from the sun are filled by light bounced off the sunlit paving
+             * and the sky, so they read as grey stone in shadow, not as black */
+            {
+                int f = cg1(b, OP_(ABS), n.y);
+                cg_op(b, OP_(SUB), f, C(1.0f), f, 0);
+                int hgt = cg3(b, OP_(SSTEP), C(1.4f), C(0.0f), p.y);
+                cg_op(b, OP_(MAD), hgt, hgt, C(0.5f), C(0.5f));
+                cgi2(b, OP_(MUL), f, hgt);
+                cgi2(b, OP_(MUL), f, C(0.12f));
+                cg_op(b, OP_(MAD), c.x, f, cg2(b, OP_(MUL), alb.x, C(pl->hi_tint[0] * 0.9f + pl->amb[0] * 0.6f)), c.x);
+                cg_op(b, OP_(MAD), c.y, f, cg2(b, OP_(MUL), alb.y, C(pl->hi_tint[1] * 0.9f + pl->amb[1] * 0.6f)), c.y);
+                cg_op(b, OP_(MAD), c.z, f, cg2(b, OP_(MUL), alb.z, C(pl->hi_tint[2] * 0.9f + pl->amb[2] * 0.6f)), c.z);
+                FREE(f, hgt);
+            }
             V3 sel = v3sel(b, is, c, G);
             v3into(b, G, sel);
             v3free(b, n); v3free(b, alb); v3free(b, c);
@@ -2117,7 +2232,9 @@ static void gen_forest(pctx *P) {
     /* ---- far forest wall ---- */
     /* far wall: a tall forest edge, or a low distant treeline when the world opens up */
     const int open_world = P->s->biome == B1U_BIOME_MEADOW || P->s->biome == B1U_BIOME_SHORE || (P->s->wfeat & B1U_WF_MOUNTAINS);
-    leafspec far = {46.0f, 1.3f, 0.5f, 1, open_world ? 1.8f : 10.0f, 0.0f};
+    /* a forest's far wall rises well into the frame: sunlit crowns in haze fill the end of the
+     * way, with sky only through its ragged top */
+    leafspec far = {46.0f, 1.3f, 0.5f, 1, open_world ? 1.8f : 17.0f, 0.0f};
     leaf_layer(P, &far);
     DBG("far");
     /* distant thin trunks inside the wall (a tall forest edge only) */
@@ -2157,7 +2274,7 @@ static void gen_forest(pctx *P) {
     if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) leaf_layer(P, &side2);
     leafspec side = {9.5f, 3.0f, 0.04f, 3, -1.7f + db * 0.6f - (biome == B1U_BIOME_SHORE ? 0.6f : 0.0f), 0.08f};
     if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &side);
-    leafspec canopy = {6.5f, 3.4f, 0.0f, 0, 4.9f, 0.0f};
+    leafspec canopy = {6.5f, 3.4f, 0.0f, 0, 4.3f, 0.0f};
     if (biome != B1U_BIOME_MEADOW) leaf_layer(P, &canopy);
     /* undergrowth: bushes, ferns and flowers beside the path, far to near */
     if (biome == B1U_BIOME_GLADE || biome == B1U_BIOME_FOREST) {
@@ -2190,7 +2307,7 @@ static void gen_forest(pctx *P) {
         int glow = cg2(b, OP_(MUL), d, C(-3.2f));
         cg_op(b, OP_(EXP), glow, glow, 0, 0);
         cg_op(b, OP_(MAD), rays, glow, C(0.6f), rays);
-        cgi2(b, OP_(MUL), rays, C(pl->night ? 0.18f : 0.42f));
+        cgi2(b, OP_(MUL), rays, C(pl->night ? 0.18f : 0.34f));
         V3 lc = K3(b, pl->hi_tint);
         acc_add(b, lc, rays);
         cg_op(b, OP_(STP), 12, rays, 0, 0);
@@ -3431,7 +3548,14 @@ static void gen_post(pctx *P, int letterbox) {
         int rad = cg1(b, OP_(SQRT), inv);
         cgi2(b, OP_(MUL), rad, C(0.42f));
         int dot = cg3(b, OP_(SSTEP), rad, cg2(b, OP_(SUB), rad, C(0.12f)), d);
-        cg_op(b, OP_(MAD), dot, dot, C(-pp->halftone), C(1.0f));
+        /* the screen is at the output's pixel scale (as the references' is). In a small frame a
+         * pixel-scale screen is no longer fine texture but a coarse pattern over the picture, and
+         * a synthesiser matching patches of it matches the screen, not the scene: it fades out
+         * below ~480 lines and is gone at 240 */
+        int hs = cg3(b, OP_(SSTEP), C(240.0f), C(480.0f), cg_u(B1U_U_HEIGHT));
+        cgi2(b, OP_(MUL), hs, C(-pp->halftone));
+        cg_op(b, OP_(MAD), dot, dot, hs, C(1.0f));
+        cg_f(b, hs);
         cgi2(b, OP_(MUL), c.x, dot); cgi2(b, OP_(MUL), c.y, dot); cgi2(b, OP_(MUL), c.z, dot);
         /* paper / film grain */
         int g = cg3(b, OP_(HASH3), px, py, cg_u(B1U_U_FRAME));
@@ -3523,14 +3647,14 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         c->sun_slope[1] = 0.58f;
         s3(c->ambient, 0.170f, 0.270f, 0.570f);
         s3(c->bounce, 0.210f, 0.156f, 0.219f);
-        s3(c->wall, 0.592f, 0.556f, 0.506f);
+        s3(c->wall, 0.681f, 0.639f, 0.582f);
         s3(c->wainscot, 0.417f, 0.493f, 0.587f);
-        s3(c->window_wall, 1.186f, 1.125f, 1.065f);
+        s3(c->window_wall, 1.364f, 1.294f, 1.225f);
         s3(c->floor_a, 0.480f, 0.310f, 0.260f);
         s3(c->floor_b, 0.680f, 0.470f, 0.360f);
         s3(c->door, 0.500f, 0.350f, 0.250f);
         s3(c->curtain, 0.97f, 0.91f, 0.80f);
-        s3(c->sky_hor, 0.850f, 0.476f, 0.306f);
+        s3(c->sky_hor, 0.672f, 0.405f, 0.361f);
         s3(c->sky_top, 0.460f, 0.420f, 0.800f);
         s3(c->tree, 0.050f, 0.090f, 0.230f);
         s3(c->tree_rim, 0.950f, 0.520f, 0.300f);
@@ -3543,12 +3667,16 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         s3(c->tile, 0.405f, 0.462f, 0.592f);
         /* the corridor's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.grain = 0.0585f;
-        P->pp.halftone = 0.0910f;
+        P->pp.halftone = 0.338f;
         P->pp.vignette = 0.7150f;
     } else if (P->pal.night == 0 && s->sky != B1U_SKY_SUNSET && s->sky != B1U_SKY_DAWN) {
         /* the day forest's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.saturation = 1.4560f;
         P->pp.vignette = 1.2084f;
+        /* the reference's screen-tone print texture (static per pixel; the grain, which moves
+         * every frame, is left at the shared default so clips do not flicker). Fitted; it still
+         * leaves less fine texture than the reference has (docs/EVAL.md) */
+        P->pp.halftone = 0.338f;
         P->pp.bloom = 0.0780f;
     }
     pspec sp[MAX_SPECS];
@@ -3718,7 +3846,9 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         U[B1U_U_CAMX] = 0.15f * sinf(t * 0.21f);
         U[B1U_U_CAMY] = 1.45f + 0.03f * sinf(t * 0.5f);
         U[B1U_U_CAMZ] = 0.0f + 0.22f * t * spd;
-        U[PU_FOCAL] = 1.2f;
+        /* a normal lens (about 80 degrees across), as background painters frame a path:
+         * the trees stand at the edges and the far end of the way is large enough to read */
+        U[PU_FOCAL] = 1.8f;
         U[PU_HZ] = -0.16f;
         if (fight) {
             /* the fight on the path: a medium-wide shot that tracks the pair */
@@ -3768,7 +3898,9 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         }
     }
     U[PU_WIND] = t * 0.9f;
-    U[PU_SUNSX] = s->sky == B1U_SKY_SUNSET || s->sky == B1U_SKY_DAWN ? -0.6f : 0.12f;
-    U[PU_SUNSY] = s->sky == B1U_SKY_SUNSET || s->sky == B1U_SKY_DAWN ? 0.25f : 0.95f;
+    /* the day sun stands high and to the right, just out of frame: soft shafts slant in from
+     * the upper right instead of a starburst over the middle of the way */
+    U[PU_SUNSX] = s->sky == B1U_SKY_SUNSET || s->sky == B1U_SKY_DAWN ? -0.6f : 0.95f;
+    U[PU_SUNSY] = s->sky == B1U_SKY_SUNSET || s->sky == B1U_SKY_DAWN ? 0.25f : 1.15f;
     U[PU_FLICK] = sinf(t * 2.3f) * sinf(t * 1.7f + 1.0f);
 }

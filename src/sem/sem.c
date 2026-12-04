@@ -282,6 +282,7 @@ typedef struct {
     int action;
     int paint;   /* -1 none, else B1U_PT_* */
     int season, biome; /* world grammar hints, -1 unset */
+    int trees;          /* a season word that names trees (cherry, sakura, maple) */
     int mtn, ter_kind;  /* mountains named; last non-mountain terrain word (0 none) */
     char_hints ch;      /* character traits named in the prompt (the first person) */
     char_hints ch2;     /* the second person's traits, in fights and pairs */
@@ -600,8 +601,10 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_VOICE: s->voice = 1; break;
         case L_PAINT: P->paint = e->a; break;
         case L_WORLD:
-            if (e->a == 0) P->season = (int)e->f0;
-            else if (e->f0 >= 0) P->biome = (int)e->f0;
+            if (e->a == 0) {
+                P->season = (int)e->f0;
+                if (e->f1 > 0) P->trees = 1;
+            } else if (e->f0 >= 0) P->biome = (int)e->f0;
             break;
         case L_ACTION:
             P->action = e->a;
@@ -1520,7 +1523,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
      * light come from its words; everything it leaves open is composed from the seed. Words
      * B1U has no model for no longer become sculptures: they perturb the seed of a world. */
     {
-        int has_forest = 0, has_ruins = 0, has_path = 0, has_flowers = 0;
+        int has_forest = P.trees, has_ruins = 0, has_path = 0, has_flowers = 0;
         for (int gi = 0; gi < P.ng; gi++) {
             const group_t *g = &P.g[gi];
             int k = g->kind;

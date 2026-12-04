@@ -21,13 +21,14 @@
 #define ADJ(w) {w, L_ADJ, 0, 0, 0, 0}
 
 static const b1u_lex LEX[] = {
-    /* world grammar: a = 0 season (f0 = B1U_SEASON_*), 1 biome (f0 = B1U_BIOME_*) */
-    {"spring", L_WORLD, 0, 1, 0, 0}, {"springtime", L_WORLD, 0, 1, 0, 0}, {"sakura", L_WORLD, 0, 1, 0, 0},
-    {"cherry", L_WORLD, 0, 1, 0, 0}, {"cherry-blossom", L_WORLD, 0, 1, 0, 0}, {"cherry-blossoms", L_WORLD, 0, 1, 0, 0},
+    /* world grammar: a = 0 season (f0 = B1U_SEASON_*; f1 = 1 when the word names trees, so the
+     * world has them), 1 biome (f0 = B1U_BIOME_*) */
+    {"spring", L_WORLD, 0, 1, 0, 0}, {"springtime", L_WORLD, 0, 1, 0, 0}, {"sakura", L_WORLD, 0, 1, 1, 0},
+    {"cherry", L_WORLD, 0, 1, 1, 0}, {"cherry-blossom", L_WORLD, 0, 1, 1, 0}, {"cherry-blossoms", L_WORLD, 0, 1, 1, 0},
     {"blossoms", L_WORLD, 0, 1, 0, 0}, {"blooming", L_WORLD, 0, 1, 0, 0},
     {"summer", L_WORLD, 0, 0, 0, 0}, {"summertime", L_WORLD, 0, 0, 0, 0},
     {"autumn", L_WORLD, 0, 2, 0, 0}, {"autumnal", L_WORLD, 0, 2, 0, 0}, {"fall", L_WORLD, 0, 2, 0, 0},
-    {"maple", L_WORLD, 0, 2, 0, 0}, {"momiji", L_WORLD, 0, 2, 0, 0},
+    {"maple", L_WORLD, 0, 2, 1, 0}, {"momiji", L_WORLD, 0, 2, 1, 0},
     {"lakeside", L_WORLD, 1, 3, 0, 0}, {"shore", L_WORLD, 1, 3, 0, 0}, {"shoreline", L_WORLD, 1, 3, 0, 0},
     {"waterside", L_WORLD, 1, 3, 0, 0}, {"nature", L_WORLD, 1, -1, 0, 0}, {"outdoors", L_WORLD, 1, -1, 0, 0},
     {"wilderness", L_WORLD, 1, 1, 0, 0},

@@ -135,7 +135,7 @@ school hallway at sunset), then its named parameters were fitted to them.
 
 The fit traded the forest's **tone** for the other four measures (forest −9.1 points,
 second forest prompt −1.4). The frames cover a narrower range of values than the reference,
-with few bright sunlit areas. That loss is still open.
+with few bright sunlit areas. Round 2 (below) made most of it up.
 
 ## Re-blessing after the painter change: the guide changed again
 
@@ -180,6 +180,112 @@ What got worse, and is now what the next changes are measured against:
 Likeness depends on the render size: the fit ran at 480×270 and the cases measure at
 960×540. The hallway's texture is 93.1 at the small size and 72.7 at the large one, so the
 fit should be repeated at the size people watch.
+
+## Round 2: the reference's layout, refitted at the size people watch
+
+The forest was laid out like the reference, then both scenes were refitted at 960×540.
+
+- **Camera:** the scenery camera has a normal lens (focal 1.8, about 80° across); it was a
+  wide one (1.2).
+- **Forest layout:**
+  - a broad paved way, about 3.5 m;
+  - framing trunks at the frame's edges;
+  - low ruin walls lining the path, the shrine stone down its middle;
+  - far crowns in haze filling the middle distance;
+  - the sun high to the upper right, its shafts coming in from there.
+- **Foliage:**
+  - each leaf mass is lit as a volume, bright on the side toward the sun;
+  - trunk moss climbs in streaks;
+  - ivy is dark between its leaves.
+- **Ruin walls:** rows of cut blocks of uneven height, laid in staggered courses, with narrow
+  joints. Here and there a block has fallen and lies at the wall's foot. Moss grows in patches
+  on the tops as on the faces. Light bounced off the paving fills the faces turned from the
+  sun. Before, a wall was one box with a solid green top and near-black ends.
+- **Prompt words:** sakura, cherry blossom, maple and momiji now imply trees, so "cherry
+  blossoms" alone paints a grove, not an empty field.
+- **Refit:** the colours and the screen tone, now at 960×540, the size the likeness cases
+  measure:
+  - forest: dark and highlight foliage, stone;
+  - hallway: wall, window-wall light, sunset horizon.
+
+  The grain moves every frame, so it stayed out of the fit: raising it would add flicker.
+- **The screen tone fades on small frames.** The fit raised the static dot screen to 0.338 on
+  both scenes. That is not the measure being gamed: the references carry a printed screen of
+  their own, a 45° lattice on a 4-pixel cell. Their fine texture is still stronger than ours:
+  high-pass energy in flat areas is 18–21 in the references and 13–14 in our frames.
+
+  At full strength on every frame size, though, the screen broke synthesis on the small cases:
+  `syn-chars` coherence fell to 57.0%, `syn-still` to 27.3%. In a 320×180 frame a
+  pixel-scale screen is no longer fine texture but a coarse pattern over the picture, and
+  patches are matched on it instead of on the scene. So the screen now:
+  - is at full strength from 480 lines up;
+  - fades between 480 and 240 lines;
+  - is gone at 240 lines and below.
+
+Rejected in this round, because the measure did not show them helping:
+
+- **Ivy on the near framing trunk:** −0.56 on the second forest prompt, and it turned the
+  trunk into a mottled column.
+- **A sky-lit edge on the trunks facing the path:** −0.25 forest, −0.02 second prompt, and
+  barely visible.
+- **A stronger, warmer wall fill (0.3):** −0.45 and −0.66. The fill was kept at 0.12, where it
+  measures −0.27 on the second prompt (within the spread between seeds) and +0.03 on the
+  forest. The cut blocks alone measure level with the plain boxes: −0.01 and −0.12.
+
+On seeds the fit never saw (3, 5, 19, 77), at 960×540, the committed painter against the new
+one:
+
+| prompt | palette | hue | tone | texture | spectrum | mean |
+|---|---|---|---|---|---|---|
+| forest with ruins in sunlight | 61.94 → 68.55 | 93.82 → 94.56 | 71.44 → 82.16 | 89.31 → 90.79 | 94.84 → 99.00 | 82.27 → 87.01 |
+| forest path with ruins (second prompt) | 42.02 → 48.06 | 59.58 → 61.23 | 72.33 → 80.82 | 83.86 → 87.44 | 94.81 → 97.24 | 70.52 → 74.96 |
+| school hallway at sunset | 70.28 → 70.45 | 78.37 → 79.14 | 85.76 → 85.02 | 73.28 → 93.50 | 87.16 → 89.09 | 78.97 → 83.44 |
+
+The forest's tone loss from the first fit is mostly made up: +10.7 points, and +8.5 on the
+second prompt. The hallway's tone fell 0.7.
+
+Re-blessed on the same corpora:
+
+| measure | `syn-still` | `syn-video` | `syn-chars` | `forest-540` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|---|---|---|
+| flicker median | — | 1.90 → 1.74 | 2.06 → 1.86 | — | 8.32 → 8.36 | 4.63 → 4.64 | 4.98 → 5.00 |
+| flicker max | — | 4.16 → 4.18 | 14.91 → 9.84 | — | 32.15 → 31.92 | 33.37 → 33.43 | 31.23 → 31.45 |
+| jumps | — | 0 → 0 | 0 → 0 | — | 13 → 13 | 7 → 7 | 7 → 7 |
+| patch error | 0.0709 → 0.0762 | 0.0758 → 0.0870 | 0.0512 → 0.0482 | 0.0174 → 0.0153 | 0.0146 → 0.0149 | 0.0192 → 0.0192 | 0.0163 → 0.0163 |
+| coherence | 38.1 → 41.0 | 54.9 → 58.3 | 77.0 → 61.8 | 55.0 → 52.8 | 40.1 → 39.9 | 45.0 → 44.5 | 44.9 → 44.8 |
+| coherence among detail | 48.4 → 47.6 | 64.1 → 64.5 | 87.8 → 68.1 | 57.8 → 55.9 | 44.9 → 44.0 | 52.1 → 51.5 | 52.4 → 51.9 |
+| layout | 98.56 → 97.60 | 98.72 → 98.26 | 73.76 → 71.90 | 94.20 → 94.25 | 53.14 → 51.94 | 54.84 → 55.73 | 49.24 → 49.42 |
+
+The likeness cases at their own settings (960×540, the fit's seeds):
+
+| case | palette | hue | tone | texture | spectrum |
+|---|---|---|---|---|---|
+| `ref-forest` | 62.89 → 69.75 | 93.48 → 93.31 | 74.88 → 83.52 | 88.44 → 93.14 | 94.44 → 99.08 |
+| `ref-hallway` | 70.09 → 70.22 | 78.11 → 78.94 | 85.49 → 84.69 | 72.73 → 93.70 | 87.09 → 89.10 |
+
+What got better:
+
+- **Forest likeness:** palette, tone, texture and spectrum.
+- **Hallway likeness:** texture +21.0, the gap left open by the first fit.
+- **`syn-chars` flicker:** its maximum 14.9 → 9.8, its median 2.06 → 1.86.
+- **`syn-video`:** flicker median 1.90 → 1.74; coherence +3.4.
+- **`syn-still`:** coherence +2.9.
+- **`forest-540`:** patch error −12%.
+
+What got worse, and is now what the next changes are measured against:
+
+- **`syn-chars` coherence −15.2, among detail −19.7, layout −1.9.** It is the layout's doing,
+  not the colours' or the screen's: the round-2 layout alone, before any refit, already
+  measures 62.0 / 70.6 / 69.99.
+
+  The case's corpus has three frames: the ruins (painted in winter at its seed), the girl,
+  and the boy. The synthesiser takes most of the girl's spring forest from the winter frame,
+  which it already did before. With the new layout, that patchwork is blotchier.
+- **Patch error:** `syn-video` +15%, `syn-still` +7.5%.
+- **Small drops:**
+  - `forest-540` coherence −2.2;
+  - `fight-360` layout −1.2;
+  - `fight-360` and `fight-learn` coherence among detail −0.9 and −0.6.
 
 ## Tuning a default
 
