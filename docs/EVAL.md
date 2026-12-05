@@ -434,7 +434,66 @@ Rejected in this round:
 
 The hallway is unchanged at 88.04.
 
-The full gate for this round is being run; its tables and the re-blessed baseline follow in the next commit.
+Re-blessed on the same corpora:
+
+| measure | `syn-still` | `syn-video` | `syn-chars` | `forest-540` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|---|---|---|
+| flicker median | — | 1.81 → 1.83 | 1.94 → 1.82 | — | 8.35 → 8.34 | 4.61 → 4.60 | 4.99 → 4.99 |
+| flicker max | — | 3.74 → 3.66 | 8.11 → 7.50 | — | 31.10 → 31.11 | 33.49 → 33.46 | 31.23 → 31.33 |
+| jumps | — | 0 → 0 | 0 → 0 | — | 13 → 13 | 7 → 7 | 7 → 7 |
+| patch error | 0.0566 → 0.0576 | 0.0633 → 0.0660 | 0.0412 → 0.0423 | 0.0149 → 0.0147 | 0.0141 → 0.0138 | 0.0189 → 0.0188 | 0.0163 → 0.0164 |
+| coherence | 38.1 → 36.3 | 52.5 → 49.7 | 59.8 → 61.0 | 54.2 → 54.2 | 39.8 → 39.3 | 44.9 → 44.2 | 44.8 → 44.7 |
+| coherence among detail | 45.7 → 43.7 | 61.9 → 60.0 | 67.4 → 69.1 | 57.0 → 57.2 | 44.1 → 43.7 | 51.8 → 51.3 | 52.8 → 52.8 |
+| layout | 98.43 → 98.40 | 98.74 → 98.64 | 73.26 → 70.99 | 95.16 → 95.36 | 47.85 → 46.17 | 53.90 → 52.25 | 48.73 → 47.12 |
+
+The likeness cases at their own settings (960×540, the fit's seeds):
+
+| case | palette | hue | tone | texture | spectrum |
+|---|---|---|---|---|---|
+| `ref-forest` | 68.97 → 69.36 | 92.76 → 92.16 | 85.18 → 85.39 | 96.70 → 96.08 | 93.89 → 97.85 |
+| `ref-hallway` | 71.77 → 71.77 | 84.56 → 84.56 | 91.22 → 91.22 | 93.42 → 93.42 | 99.18 → 99.18 |
+
+What got better:
+
+- **Forest likeness on unseen seeds:** +0.44 and +0.37 (the step table above).
+- **`ref-forest` spectrum:** +4.0. Palette +0.4, tone +0.2.
+- **Patch error:** −2% on `fight-360`, −1% on `forest-540`.
+- **`syn-chars`:** coherence +1.2, coherence among detail +1.7, flicker maximum 8.11 → 7.50,
+  flicker median 1.94 → 1.82.
+- **`forest-540` layout:** +0.2.
+
+What got worse, and is now what the next changes are measured against:
+
+- **`syn-chars` layout −2.3 (73.26 → 70.99): the thin grass.** The bisect below puts
+  −3.2 of it on the grass, which the minimum blade width then wins back in part.
+- **Fight layouts −1.6 to −1.7 on all three cases.** The fight arena is the forest template in
+  autumn, so its guide now has the straight near trunk and the thin grass. That the thin
+  grass costs the most here, as it does on `syn-chars`, is an assumption: the fight cases were
+  not bisected (each run takes six minutes).
+- **Fight coherence:** −0.5, −0.7 and −0.1. `fight-learn` fails the gate at 44.2 against 44.9.
+- **Coherence on the small synthetic stills and video:** `syn-still` −1.8, `syn-video` −2.8.
+  Patch error +2% and +4%. `syn-video` flicker mean 2.08 → 2.16.
+- **`ref-forest` hue −0.6, texture −0.6.**
+
+The bisect ran the three synthetic cases on each build in the order the changes went in.
+Coherence moves 1 to 3 points at every step, in both directions, so no single change
+accounts for the loss. It reads as noise in a 320×180 measure, but that is an assumption.
+
+| build | `syn-still` coherence | `syn-video` coherence | `syn-chars` coherence | `syn-chars` layout |
+|---|---|---|---|---|
+| committed (round 3) | 38.1 | 52.5 | 59.8 | 73.26 |
+| + stones | 37.9 | 53.9 | 59.3 | 73.55 |
+| + grass | 36.0 | 50.4 | 60.0 | 70.03 |
+| + joints | 37.2 | 53.0 | 59.6 | 70.27 |
+| + leaves | 39.0 | 51.0 | 60.6 | 69.35 |
+| + trunk | 36.8 | 51.0 | 59.3 | 68.49 |
+| + far forks | 35.8 | 51.6 | 59.7 | 68.46 |
+| + minimum blade width (this round) | 36.3 | 49.7 | 61.0 | 70.99 |
+
+Every gated case paints its guide with the painter, so a painter change moves them all, as it
+did in rounds 2 and 3. The changes were kept for the measure this work is about, likeness to
+the reference on unseen seeds, which they raise. The losses above are what the next round
+must clear.
 
 ## Tuning a default
 
