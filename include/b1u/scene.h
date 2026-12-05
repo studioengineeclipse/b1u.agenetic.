@@ -259,6 +259,8 @@ int  b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t e
 /* every PAINT parameter for this scene, resolved (template defaults + overrides), in a
  * stable order; returns the count. b1u_paint_param_known tells a valid name and its arity. */
 int  b1u_paint_params(const b1u_scene *s, b1u_param *out, int max);
+/* 1 when a painted frame has letterbox bars (the post.letterbox parameter; off by default) */
+int  b1u_paint_letterbox(const b1u_scene *s);
 int  b1u_paint_param_known(const b1u_scene *s, const char *name);
 /* append the finish passes (oil strokes / sketch) for s->finish to a compiled program */
 int  b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn);

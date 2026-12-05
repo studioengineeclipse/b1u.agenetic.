@@ -156,7 +156,8 @@ fabric's budget on pixel density instead of geometry. Every atom shoots one exac
 analytic primitives (ground, cylinders, boxes, interior planes), so all texture sits in true
 perspective. It then layers procedural micro-detail on the hit, with anti-aliasing widths
 taken from the pixel's world footprint. A second pass reads neighbours to add bloom,
-chromatic fringe, split-tone grading, screen-tone halftone, film grain, and letterbox.
+chromatic fringe, split-tone grading, screen-tone halftone and film grain. Letterbox bars are
+off by default (the painted references have none); `--param post.letterbox=1` adds them.
 
 - **Forest template:** framing trunks with bark fissures, moss, and ivy, each forking into spreading limbs (oblique cylinders traced like the trunks) that climb into its crown. Mossy masonry ruins and a shrine, with the undergrowth kept low in front of them. A winding path of stones with mortar, cracks, and moss. Grass blades and flower clusters. Canopy dapple, cast trunk shadows, god rays, and drifting pollen. Rounded anime leaf clumps in depth-tested layers, built from the new `voro` cellular op.
 - **Corridor template:** a school hallway in low sun. Sunlight is traced from every point back through the window wall, so frames, meeting rails, and swaying pleated curtains print exact light patches, with penumbra that grows away from the glass. The same test, integrated along each view ray, gives volumetric light shafts and the dust motes floating in them. Other detail:

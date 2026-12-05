@@ -287,6 +287,98 @@ What got worse, and is now what the next changes are measured against:
   - `fight-360` layout −1.2;
   - `fight-360` and `fight-learn` coherence among detail −0.9 and −0.6.
 
+## Round 3: no letterbox, a hall with an end, refitted
+
+- **No letterbox bars by default.** The painted references have none. The bars had been
+  flattering the spectrum measure: two black bands add contrast at the largest scale, which
+  steepens the spectral slope. The reference's slope is −2.50; ours was −2.49 with the bars
+  and −2.36 without them. `--param post.letterbox=1` still adds them.
+- **The hall has an end.** Before, the corridor ran on into darkness. Now, 34 m down, it
+  closes in a wall with a tall window full of evening light (mullions every 0.775 m, a
+  transom), as in the reference.
+- **A normal lens indoors.** The corridor's focal length is now 1.55, up from 1.05, so the
+  end of the hall is not a pin-prick.
+- **Softer reflections in the floor.** A ceiling light seen in the polished floor is a soft
+  glow drawn out along the hall. Before, it was a sharp dash, and a row of them read as
+  road markings.
+- **Refit at 960×540, on the fit's seeds:**
+  - hallway: window-wall light, floor tile, haze, vignette;
+  - forest: haze and the highlight foliage.
+
+  The paler window wall alone is worth +1.35 on the hallway, mostly in hue; the reference's
+  right-hand wall is a pale lilac grey. The geometry alone (end wall, lens, reflections) took
+  the hallway from 83.79 to 85.94, on the build without bars.
+
+Rejected in this round, because the measure did not show them helping:
+
+- **Foreground plants in the near corners,** five variants: −0.21 to −1.12 on the forest. The
+  reference's corner foliage is a light green, about (77, 125, 94); ours came out darker and
+  more teal, and brightening it did not help.
+- **Finer foliage** (smaller leaf masses at every depth): −0.83 with the bars, −0.92 without.
+
+On seeds the fit never saw (3, 5, 19, 77), at 960×540, the committed painter against the new
+one:
+
+| prompt | palette | hue | tone | texture | spectrum | mean |
+|---|---|---|---|---|---|---|
+| forest with ruins in sunlight | 68.55 → 68.13 | 94.56 → 94.06 | 82.16 → 84.02 | 90.79 → 94.87 | 99.00 → 95.65 | 87.01 → 87.35 |
+| forest path with ruins (second prompt) | 48.06 → 47.72 | 61.23 → 62.12 | 80.82 → 81.20 | 87.44 → 90.45 | 97.24 → 95.36 | 74.96 → 75.37 |
+| school hallway at sunset | 70.45 → 71.72 | 79.14 → 84.64 | 85.02 → 91.36 | 93.50 → 93.31 | 89.09 → 99.18 | 83.44 → 88.04 |
+
+**What the bars are worth now.** Dropping the bars alone, before the refit, cost the forest
+0.69 and the second prompt 0.18. After the refit they no longer help. The same new painter
+with `post.letterbox=1` measures 87.36, 75.19 and 86.93 against 87.35, 75.37 and 88.04
+without them. So the likeness measure no longer favours the bars, and the references have
+none.
+
+Re-blessed on the same corpora:
+
+| measure | `syn-still` | `syn-video` | `syn-chars` | `forest-540` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|---|---|---|
+| flicker median | — | 1.74 → 1.81 | 1.86 → 1.94 | — | 8.36 → 8.35 | 4.64 → 4.61 | 5.00 → 4.99 |
+| flicker max | — | 4.18 → 3.74 | 9.84 → 8.11 | — | 31.92 → 31.10 | 33.43 → 33.49 | 31.45 → 31.23 |
+| jumps | — | 0 → 0 | 0 → 0 | — | 13 → 13 | 7 → 7 | 7 → 7 |
+| patch error | 0.0762 → 0.0566 | 0.0870 → 0.0633 | 0.0482 → 0.0412 | 0.0153 → 0.0149 | 0.0149 → 0.0141 | 0.0192 → 0.0189 | 0.0163 → 0.0163 |
+| coherence | 41.0 → 38.1 | 58.3 → 52.5 | 61.8 → 59.8 | 52.8 → 54.2 | 39.9 → 39.8 | 44.5 → 44.9 | 44.8 → 44.8 |
+| coherence among detail | 47.6 → 45.7 | 64.5 → 61.9 | 68.1 → 67.4 | 55.9 → 57.0 | 44.0 → 44.1 | 51.5 → 51.8 | 51.9 → 52.8 |
+| layout | 97.60 → 98.43 | 98.26 → 98.74 | 71.90 → 73.26 | 94.25 → 95.16 | 51.94 → 47.85 | 55.73 → 53.90 | 49.42 → 48.73 |
+
+The likeness cases at their own settings (960×540, the fit's seeds):
+
+| case | palette | hue | tone | texture | spectrum |
+|---|---|---|---|---|---|
+| `ref-forest` | 69.75 → 68.97 | 93.31 → 92.76 | 83.52 → 85.18 | 93.14 → 96.70 | 99.08 → 93.89 |
+| `ref-hallway` | 70.22 → 71.77 | 78.94 → 84.56 | 84.69 → 91.22 | 93.70 → 93.42 | 89.10 → 99.18 |
+
+What got better:
+
+- **Hallway likeness:** +4.6 on unseen seeds. Hue +5.5, tone +6.3 and spectrum +10.1, from
+  the hall's end, the lens and the paler window wall.
+- **Forest texture:** +4.1 and +3.0 on unseen seeds; tone +1.9 on the first prompt.
+- **Patch error:** −26% on `syn-still`, −27% on `syn-video`, −15% on `syn-chars`, −5% on
+  `fight-360`.
+- **Layout:** `syn-chars` +1.4, `forest-540` +0.9.
+- **`forest-540` coherence:** +1.4.
+- **Flicker maximum:** `syn-chars` 9.84 → 8.11, `syn-video` 4.18 → 3.74.
+
+What got worse, and is now what the next changes are measured against:
+
+- **`fight-360` layout −4.1 (51.94 → 47.85): the bars.** The layout score is the
+  correlation between the output and its own guide. Two black bands in both images were
+  correlation the synthesiser got for free. The same build with `post.letterbox=1` measures
+  exactly 51.94. The city arena itself is unchanged.
+- **The forest's spectrum: −5.2 on `ref-forest`, −3.3 and −1.9 on unseen seeds.** This is
+  also the bars, for the reason given at the top of this section.
+- **Coherence on the small synthetic cases:** `syn-video` −5.8, `syn-still` −2.9, `syn-chars`
+  −2.0. Neither change explains it on its own.
+  - With the bars back: 39.1, 52.1 and 61.8.
+  - With the old forest colours instead: 38.0, 54.4 and 60.6.
+
+  These cases draw from a corpus of two 320×180 renders, so any change to the painted forest
+  moves them by a few points. Their patch error fell by a quarter at the same time.
+- **Flicker median:** `syn-video` +0.07, `syn-chars` +0.07.
+- **`fight-learn` layout −1.8.**
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

@@ -50,6 +50,7 @@ typedef struct {
 /* post-pass grading parameters (post.*), shared by every template */
 typedef struct {
     float bloom, saturation, grain, halftone, vignette, fringe;
+    float letterbox; /* 1 = black bars top and bottom (off by default: the references have none) */
 } postp;
 
 typedef struct {
@@ -94,8 +95,8 @@ static void make_palette(palette *p, const b1u_scene *s, uint64_t seed) {
     /* day: anime summer forest — teal shadows, warm light, saturated greens */
     s3(p->sky_top, 0.397f, 0.820f, 1.000f); s3(p->sky_hor, 0.897f, 1.000f, 1.000f);
     s3(p->sun, 1.000f, 1.000f, 0.989f); s3(p->amb, 0.258f, 0.381f, 0.405f); s3(p->shadow, 0.136f, 0.272f, 0.391f);
-    s3(p->haze, 0.537f, 0.802f, 0.841f);
-    s3(p->leaf_dark, 0.061f, 0.335f, 0.365f); s3(p->leaf_mid, 0.209f, 0.459f, 0.316f); s3(p->leaf_hi, 0.604f, 0.805f, 0.383f);
+    s3(p->haze, 0.618f, 0.922f, 0.967f);
+    s3(p->leaf_dark, 0.061f, 0.335f, 0.365f); s3(p->leaf_mid, 0.209f, 0.459f, 0.316f); s3(p->leaf_hi, 0.513f, 0.684f, 0.326f);
     s3(p->leaf_far, 0.450f, 0.700f, 0.590f);
     s3(p->grass_dark, 0.100f, 0.300f, 0.200f); s3(p->grass_mid, 0.497f, 0.793f, 0.614f); s3(p->grass_hi, 0.780f, 0.920f, 0.440f);
     s3(p->stone, 1.016f, 0.943f, 0.778f); s3(p->stone_dark, 0.46f, 0.46f, 0.40f); s3(p->moss, 0.40f, 0.58f, 0.18f);
@@ -2429,6 +2430,7 @@ static void gen_forest(pctx *P) {
 #define CW 2.1f
 #define CH 3.0f
 #define BAY 3.2f    /* window bay / ceiling beam period */
+#define ZEND 34.0f  /* the end wall of the hall */
 #define SUNDY (P->cp.sun_slope[0]) /* toward the sun: dy per unit +x */
 #define SUNDZ (P->cp.sun_slope[1]) /* toward the sun: dz per unit +x */
 
@@ -2805,10 +2807,12 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     cgi2(b, OP_(DIV), tl, rd.x);
     int tr = cg2(b, OP_(SUB), C(CW), ro.x);
     cgi2(b, OP_(DIV), tr, rd.x);
+    int te = cg2(b, OP_(SUB), C(ZEND), ro.z);
+    cgi2(b, OP_(DIV), te, rd.z);
     {
         int pos = cg_r(b);
-        int ts[4] = {tf, tc, tl, tr};
-        for (int k = 0; k < 4; k++) {
+        int ts[5] = {tf, tc, tl, tr, te};
+        for (int k = 0; k < 5; k++) {
             cg_op(b, OP_(GT), pos, ts[k], C(0.0f), 0);
             cg_op(b, OP_(SEL), ts[k], pos, ts[k], C(1e9f));
         }
@@ -2817,8 +2821,10 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     int t = cg2(b, OP_(MIN), tf, tc);
     cgi2(b, OP_(MIN), t, tl);
     cgi2(b, OP_(MIN), t, tr);
+    cgi2(b, OP_(MIN), t, te);
     int isf = cg2(b, OP_(EQ), t, tf), isc = cg2(b, OP_(EQ), t, tc), isl = cg2(b, OP_(EQ), t, tl), isr = cg2(b, OP_(EQ), t, tr);
-    FREE(tf, tc, tl, tr);
+    int ise = cg2(b, OP_(EQ), t, te);
+    FREE(tf, tc, tl, tr, te);
     V3 p = v3mad(b, rd, t, ro);
     int dist = cg2(b, OP_(MUL), t, rd.z);
     cg_op(b, OP_(MOV), depth_out, dist, 0, 0);
@@ -2969,7 +2975,17 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         cg_op(b, OP_(ABS), zb, zb, 0, 0);
         cgi2(b, OP_(MUL), zb, C(BAY));
         int house = rect(b, ax, zb, -1.0f, 0.15f, -1.0f, 0.62f, aa);
-        int tube = rect(b, ax, zb, -1.0f, 0.075f, -1.0f, 0.57f, aa);
+        int tube;
+        if (is_reflection) {
+            /* seen in the polished floor a fitting is a soft glow drawn out along the hall,
+             * not a sharp dash (a row of sharp dashes reads as road markings) */
+            tube = cg3(b, OP_(SSTEP), C(0.4f), C(0.04f), ax);
+            int tz = cg3(b, OP_(SSTEP), C(1.5f), C(0.25f), zb);
+            cgi2(b, OP_(MUL), tube, tz);
+            cgi2(b, OP_(MUL), tube, C(0.55f));
+            cg_f(b, tz);
+        } else
+            tube = rect(b, ax, zb, -1.0f, 0.075f, -1.0f, 0.57f, aa);
         c_mix(b, c, 0.62f, 0.64f, 0.70f, house);
         c_mix(b, c, 0.0f, 0.0f, 0.0f, tube);
         c_sel(b, alb, isc, c);
@@ -3311,6 +3327,44 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         b1u_pb_place(b, sk);
         SCOPE_END
     }
+    DBG("c-end");
+    /* --- the end of the hall: a wall with a tall window full of the evening's light --- */
+    {
+        SCOPE_BEGIN
+        int sk = b1u_pb_label(b);
+        b1u_pb_jmp(b, OP_(JNONE), ise, sk);
+        V3 c = v3mov(b, K3(b, P->cp.wall));
+        int ax = cg1(b, OP_(ABS), p.x);
+        int win = rect(b, ax, p.y, -1.0f, 1.55f, 0.35f, 2.65f, aa);
+        /* mullions every 0.775 m and a transom */
+        int mx = cg2(b, OP_(MUL), ax, C(1.0f / 0.775f));
+        cg_op(b, OP_(FRACT), mx, mx, 0, 0);
+        int dm = cg2(b, OP_(SUB), C(1.0f), mx);
+        cgi2(b, OP_(MIN), dm, mx);
+        cgi2(b, OP_(MUL), dm, C(0.775f));
+        int bar = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.035f)), C(0.035f), dm);
+        int ty = cg2(b, OP_(SUB), p.y, C(2.05f));
+        cg_op(b, OP_(ABS), ty, ty, 0, 0);
+        int tb = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.03f)), C(0.03f), ty);
+        cgi2(b, OP_(MAX), bar, tb);
+        int fr = cg2(b, OP_(MUL), win, bar);
+        int glass = cg2(b, OP_(SUB), win, fr);
+        c_mix(b, c, 0.30f, 0.30f, 0.36f, fr);
+        c_mix(b, c, 0.0f, 0.0f, 0.0f, glass);
+        c_sel(b, alb, ise, c);
+        v3free(b, c);
+        /* the glass glows: brighter toward the top, where the sky is */
+        int up = cg3(b, OP_(SSTEP), C(0.35f), C(2.65f), p.y);
+        cg_op(b, OP_(MAD), up, up, C(0.35f), C(0.85f));
+        cgi2(b, OP_(MUL), glass, up);
+        V3 e = v3mov(b, v3c(b, 0, 0, 0));
+        c_addk(b, e, 1.55f, 1.42f, 1.38f, glass);
+        c_sel(b, emis, ise, e);
+        v3free(b, e);
+        FREE(ax, win, mx, dm, bar, ty, tb, fr, glass, up);
+        b1u_pb_place(b, sk);
+        SCOPE_END
+    }
     DBG("c-light");
     /* --- lighting: cool fill + warm bounce off the sunlit floor + sun through the bays --- */
     int sv = sun_vis(P, p, aa);
@@ -3328,7 +3382,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
     cgi2(b, OP_(ADD), c.y, emis.y);
     cgi2(b, OP_(ADD), c.z, emis.z);
     v3free(b, lt); v3free(b, alb); v3free(b, emis);
-    FREE(sv, bnc, ndl, ao, isc, isl, isr);
+    FREE(sv, bnc, ndl, ao, isc, isl, isr, ise);
     /* far haze: the end of the hall dissolves into warm glare */
     {
         int hz = cg2(b, OP_(MUL), dist, C(-P->cp.haze[3]));
@@ -3624,6 +3678,7 @@ static int param_specs(pctx *P, pspec *o) {
     PS("post.exposure", &p->exposure, 1); PS("post.hi_tint", p->hi_tint, 3); PS("post.lo_tint", p->lo_tint, 3);
     PS("post.bloom", &q->bloom, 1); PS("post.saturation", &q->saturation, 1); PS("post.grain", &q->grain, 1);
     PS("post.halftone", &q->halftone, 1); PS("post.vignette", &q->vignette, 1); PS("post.fringe", &q->fringe, 1);
+    PS("post.letterbox", &q->letterbox, 1);
 #undef PS
     return k;
 }
@@ -3635,7 +3690,7 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
     P->s = s;
     P->seed = s->seed;
     make_palette(&P->pal, s, s->seed);
-    P->pp = (postp){0.06f, 1.12f, 0.045f, 0.07f, 0.55f, 0.0025f};
+    P->pp = (postp){0.06f, 1.12f, 0.045f, 0.07f, 0.55f, 0.0025f, 0.0f};
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
         P->pal.exposure = 1.3650f;
         s3(P->pal.hi_tint, 1.000f, 0.860f, 0.800f);
@@ -3649,7 +3704,7 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         s3(c->bounce, 0.210f, 0.156f, 0.219f);
         s3(c->wall, 0.681f, 0.639f, 0.582f);
         s3(c->wainscot, 0.417f, 0.493f, 0.587f);
-        s3(c->window_wall, 1.364f, 1.294f, 1.225f);
+        s3(c->window_wall, 2.074f, 1.968f, 1.863f);
         s3(c->floor_a, 0.480f, 0.310f, 0.260f);
         s3(c->floor_b, 0.680f, 0.470f, 0.360f);
         s3(c->door, 0.500f, 0.350f, 0.250f);
@@ -3659,16 +3714,16 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         s3(c->tree, 0.050f, 0.090f, 0.230f);
         s3(c->tree_rim, 0.950f, 0.520f, 0.300f);
         c->shaft[0] = 0.950f; c->shaft[1] = 0.540f; c->shaft[2] = 0.310f; c->shaft[3] = 0.0450f;
-        c->haze[0] = 1.069f; c->haze[1] = 0.805f; c->haze[2] = 0.747f; c->haze[3] = 0.0240f;
+        c->haze[0] = 1.019f; c->haze[1] = 0.805f; c->haze[2] = 0.797f; c->haze[3] = 0.0240f;
         c->motes = 0.9f;
         c->gloss = 1.3f;
         /* glossy vinyl tiles (1) or waxed boards (0) */
         c->floor_tile = 1.0f;
-        s3(c->tile, 0.405f, 0.462f, 0.592f);
+        s3(c->tile, 0.466f, 0.531f, 0.681f);
         /* the corridor's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.grain = 0.0585f;
         P->pp.halftone = 0.338f;
-        P->pp.vignette = 0.7150f;
+        P->pp.vignette = 0.9295f;
     } else if (P->pal.night == 0 && s->sky != B1U_SKY_SUNSET && s->sky != B1U_SKY_DAWN) {
         /* the day forest's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.saturation = 1.4560f;
@@ -3686,6 +3741,11 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         if (!o) continue;
         for (int k = 0; k < sp[i].n && k < o->n; k++) sp[i].v[k] = o->v[k];
     }
+}
+
+int b1u_paint_letterbox(const b1u_scene *s) {
+    const b1u_param *o = b1u_scene_param_find(s, "post.letterbox");
+    return o && o->n > 0 && o->v[0] > 0.5f;
 }
 
 int b1u_paint_params(const b1u_scene *s, b1u_param *out, int max) {
@@ -3735,7 +3795,7 @@ int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t er
     }
     b1u_pb_op(&pb, OP_(BARRIER), 0, 0, 0, 0);
     pb.regs_used = 0;
-    gen_post(&P, 1);
+    gen_post(&P, P.pp.letterbox > 0.5f);
     b1u_pb_op(&pb, OP_(HALT), 0, 0, 0, 0);
     int rc = b1u_pb_finish(&pb);
     if (rc) snprintf(err, errn, "compile_paint: %s", pb.errmsg);
@@ -3815,7 +3875,9 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
         U[B1U_U_CAMX] = 0.35f + 0.05f * sinf(t * 0.3f);
         U[B1U_U_CAMY] = 1.45f;
         U[B1U_U_CAMZ] = 0.5f + 0.35f * t * spd;
-        U[PU_FOCAL] = 1.05f;
+        /* a normal lens, as the hall's painters frame it: the walls do not crowd the frame
+         * and the end of the hall is large enough to read */
+        U[PU_FOCAL] = 1.55f;
         U[PU_HZ] = -0.02f;
         if (s->nfigures > 0) {
             /* the cast in the hall: a fight across it, or characters standing in it */

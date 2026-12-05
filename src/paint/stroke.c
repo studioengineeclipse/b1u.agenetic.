@@ -402,7 +402,7 @@ static void pass_layer(b1u_pb *b, int li, uint64_t seed) {
 }
 
 /* impasto relief + canvas weave + sheen */
-/* PAINT templates frame the picture with letterbox bars: keep them clean */
+/* a PAINT frame drawn with letterbox bars (post.letterbox): keep them clean */
 static void letterbox(b1u_pb *b, V3 c) {
     int v = cg1(b, OP_(ATTR), B1U_ATTR_V);
     int top = cg2(b, OP_(LT), v, C(0.03f)), bot = cg2(b, OP_(GT), v, C(0.985f));
@@ -704,7 +704,7 @@ int b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn
     pass_source(b);
     barrier(b);
     if (s->finish == B1U_FINISH_FILM) {
-        pass_film(b, s->seed, s->mode == B1U_MODE_PAINT);
+        pass_film(b, s->seed, s->mode == B1U_MODE_PAINT && b1u_paint_letterbox(s));
         b1u_pb_op(b, OP_(HALT), 0, 0, 0, 0);
         int rc = b1u_pb_finish(b);
         if (rc) snprintf(err, errn, "finish: %s", pb.errmsg);
@@ -725,9 +725,9 @@ int b1u_finish_append(const b1u_scene *s, b1u_program *p, char *err, size_t errn
             pass_layer(b, li, s->seed);
             barrier(b);
         }
-        pass_impasto(b, s->mode == B1U_MODE_PAINT);
+        pass_impasto(b, s->mode == B1U_MODE_PAINT && b1u_paint_letterbox(s));
     } else {
-        pass_sketch(b, s->seed, s->finish == B1U_FINISH_SKETCH ? 0.28f : 0.0f, s->mode == B1U_MODE_PAINT);
+        pass_sketch(b, s->seed, s->finish == B1U_FINISH_SKETCH ? 0.28f : 0.0f, s->mode == B1U_MODE_PAINT && b1u_paint_letterbox(s));
     }
     b1u_pb_op(b, OP_(HALT), 0, 0, 0, 0);
     int rc = b1u_pb_finish(b);
