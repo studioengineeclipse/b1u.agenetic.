@@ -379,6 +379,63 @@ What got worse, and is now what the next changes are measured against:
 - **Flicker median:** `syn-video` +0.07, `syn-chars` +0.07.
 - **`fight-learn` layout −1.8.**
 
+## Round 4: the forest's shapes
+
+Side by side with the reference, the forest's colours were close but its shapes read as
+rendered rather than painted:
+
+- the ruins were ruled boxes;
+- the near grass was a row of even dark spikes;
+- the paving joints were dark lines, like ink;
+- leaf masses broke at their edges into round dots;
+- the near trunk forked into a Y of two thick, straight limbs.
+
+The changes, each measured on seeds the fit never saw (3, 5, 19, 77) at 960×540 and listed
+in the order they were added:
+
+| change | forest | second prompt |
+|---|---|---|
+| committed (round 3) | 87.35 | 75.37 |
+| **weathered stones:** each ruin block is a distance field, its arrises worn round, its faces eroded in broad shallow hollows and finely pitted; lit by the field's own gradient | 87.15 | 75.21 |
+| **thin grass in clumps:** blades a third as wide, of uneven height, a few catching the sun; few stand on the paved way | 87.51 | 75.55 |
+| **grassy joints:** a hand wide and green, not dark lines | 87.71 | 75.75 |
+| **pointed leaves:** each fine cell of a leaf mass holds one pointed leaf turned its own way, not a round dot | 87.79 | 75.83 |
+| **a straight near trunk:** it forks above the frame, so it rises out of the picture as the reference's do | 87.77 | 75.73 |
+| **slimmer forks on the farther trees:** they fork inside their crowns | 87.79 | 75.74 |
+
+The stones alone measure a little lower (−0.20 and −0.16). The last two changes measure level,
+within the spread between seeds. They were kept because the reference's trunks are straight
+and its branches slender. The likeness measure works on colour and texture statistics at
+320×180, where it cannot see a shape.
+
+**A blade is at least about a pixel wide at its foot.** At 320×180 the thin blades came out
+under a pixel wide and vanished. That cost `syn-chars` 3.5 points of layout on its own: the
+bold dark spikes had been shapes the synthesiser could copy. A painter working that small lays
+fewer, bolder strokes, so a blade's foot is now at least 1.6 / (frame height) of the screen
+across. At 540 lines and up nothing changes. The minimum takes `syn-chars` layout back from
+68.46 to 70.99.
+
+Rejected in this round:
+
+- **A stronger leaf fringe** (leaves weigh 0.28 in a mass's edge instead of 0.18): −0.33
+  and −0.49.
+- **Bushes far down the way** (at 22 and 32 m), so no bare ground meets the sky between the
+  trunks. Three variants, all lower:
+  - dark: −0.53, −0.87;
+  - hazed: −0.17, −0.28;
+  - the far band only: −0.35, −0.13.
+- **Softer dark gaps inside the leaf masses:** +0.01 and −0.01, level.
+- **Thin spreading branches under the middle-distance crowns:** they drew in front of their
+  own crowns as straight sticks. Rejected on sight.
+- **A colour refit** of the stone, the grass and the moss for the new shapes: no move gained
+  more than 0.15, so the colours stay.
+- **In the hallway, no dust motes** (−0.46: the measure likes their fine texture) and **a
+  glossier floor** (+0.09, within noise).
+
+The hallway is unchanged at 88.04.
+
+The full gate for this round is being run; its tables and the re-blessed baseline follow in the next commit.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

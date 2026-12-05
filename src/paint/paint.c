@@ -266,13 +266,14 @@ static void build_forest(pctx *P) {
         if (T->z > 24.0f) { T->h = b1u_rng_range(&r, 5.5f, 8.0f); continue; }
         int nearT = T->r > 0.4f;
         /* a far tree forks low and its limbs end inside its own crown */
-        T->h = nearT ? b1u_rng_range(&r, 3.6f, 5.0f) : b1u_rng_range(&r, 2.8f, 3.8f);
+        T->h = nearT ? b1u_rng_range(&r, 6.5f, 8.0f) : b1u_rng_range(&r, 3.8f, 4.8f);
         /* the limbs lean apart, the pair turned at random about the trunk */
         float az = b1u_rng_range(&r, 0, 6.2832f);
         for (int k = 0; k < 2 && P->nlb < 24; k++) {
             float tilt = b1u_rng_range(&r, 0.32f, 0.6f), phi = az + (float)k * 3.1416f + b1u_rng_range(&r, -0.5f, 0.5f);
             float ax = sinf(tilt) * cosf(phi), ay = cosf(tilt), azz = sinf(tilt) * sinf(phi);
-            float lr = T->r * (k ? 0.58f : 0.68f), len = (nearT ? 7.5f : 3.0f) * b1u_rng_range(&r, 0.8f, 1.15f);
+            /* a far tree's limbs are slender: a thick stick out of a crown reads as a post */
+            float lr = T->r * (k ? 0.58f : 0.68f) * (nearT ? 1.0f : 0.6f), len = (nearT ? 7.5f : 3.0f) * b1u_rng_range(&r, 0.8f, 1.15f);
             int li = P->nlb;
             P->lb[P->nlb++] = (plimb){{T->x, T->h - T->r * 1.2f, T->z}, {ax, ay, azz}, len, lr, i};
             if (!nearT || P->nlb >= 24) continue;
@@ -472,7 +473,8 @@ static V3 ground_tex(pctx *P, V3 p, int dist) {
         int sxp = cg2(b, OP_(MUL), p.x, C(1.9f)), szp = cg2(b, OP_(MUL), p.z, C(1.9f));
         voro(b, sv, sxp, szp, 0.8f);
         /* stone body with bevel, per-stone tint, micro grit, cracks, moss */
-        int stone = cg3(b, OP_(SSTEP), C(0.03f), C(0.075f), sv + 1);
+        /* joints a hand wide, grown over with grass, not inked lines */
+        int stone = cg3(b, OP_(SSTEP), C(0.05f), C(0.11f), sv + 1);
         int bevel = cg3(b, OP_(SSTEP), C(0.03f), C(0.22f), sv + 1);
         int tint = cg3(b, OP_(MAD), sv + 2, C(0.28f), C(0.74f));
         cg_op(b, OP_(MAD), tint, bevel, C(0.18f), tint);
@@ -496,7 +498,7 @@ static V3 ground_tex(pctx *P, V3 p, int dist) {
         V3 mo = K3(b, pl->moss);
         cg_op(b, OP_(MIX), sc.x, sc.x, mo.x, mossy); cg_op(b, OP_(MIX), sc.y, sc.y, mo.y, mossy); cg_op(b, OP_(MIX), sc.z, sc.z, mo.z, mossy);
         /* mortar gaps: soil with grass tufts */
-        V3 gap = v3mix(b, K3(b, pl->soil), K3(b, pl->grass_dark), C(0.55f));
+        V3 gap = v3mix(b, K3(b, pl->grass_dark), K3(b, pl->grass_mid), C(0.6f));
         V3 pathc = v3mix(b, gap, sc, stone);
         int amt = cg1(b, OP_(MOV), inpath);
         V3 ng = v3mix(b, g, pathc, amt);
@@ -1004,7 +1006,25 @@ static void leaf_layer(pctx *P, const leafspec *L) {
     cg_op(b, OP_(ADD), sx2, sx2, C(5.3f), 0);
     voro(b, v2, sx2, sy2, 1.0f);
     FREE(lx, ly, sx2, sy2);
-    int leaf = cg3(b, OP_(SSTEP), C(0.55f), C(0.3f), v2);
+    /* each fine cell holds one pointed leaf, a lens turned its own way, so a mass's edge
+     * breaks into leaves, not into round dots */
+    int leaf;
+    {
+        int an = cg2(b, OP_(MUL), v2 + 2, C(6.2832f));
+        int ca = cg1(b, OP_(COS), an), sa = cg1(b, OP_(SIN), an);
+        int lu = cg2(b, OP_(MUL), v2 + 3, ca);
+        cg_op(b, OP_(MAD), lu, v2 + 4, sa, lu);
+        int lw = cg2(b, OP_(MUL), v2 + 4, ca);
+        cg_op(b, OP_(MUL), sa, v2 + 3, sa, 0);
+        cgi2(b, OP_(SUB), lw, sa);
+        cg_op(b, OP_(ABS), lw, lw, 0, 0);
+        cgi2(b, OP_(MUL), lu, C(1.0f / 0.62f));
+        cgi2(b, OP_(MUL), lu, lu);
+        cg_op(b, OP_(SUB), lu, C(1.0f), lu, 0);
+        cg_op(b, OP_(MAD), lw, lu, C(-0.27f), lw);
+        leaf = cg3(b, OP_(SSTEP), C(0.04f), C(-0.04f), lw);
+        FREE(an, ca, sa, lu, lw);
+    }
     /* coverage: mass + puffs + cluster bulges + a leafy fringe */
     int inC = cg2(b, OP_(MAX), in0, inB);
     int a = cg3(b, OP_(MAD), inC, C(0.42f), macro);
@@ -1155,26 +1175,52 @@ static void leaf_layer(pctx *P, const leafspec *L) {
 static void fg_grass(pctx *P) {
     b1u_pb *b = P->b;
     const palette *pl = &P->pal;
-    for (int row = 0; row < 3; row++) {
+    /* thin blades in clumps, as a painter flicks them in: of uneven height, curving, most in
+     * the shade of the trees with a few catching the light; few stand on the paved way */
+    int onpath = cg1(b, OP_(MOV), C(0.0f));
+    for (int row = 0; row < 4; row++) {
         SCOPE_BEGIN
-        float sc = 26.0f - row * 6.0f, base = -1.02f + row * 0.03f, hmax = 0.16f + row * 0.07f;
+        float sc = 30.0f - row * 6.0f, base = -1.02f + row * 0.025f, hmax = 0.14f + row * 0.06f;
+        if (P->s->wfeat & B1U_WF_PATH) {
+            /* where the blade's foot meets the ground, and how far that is from the way */
+            int ry = cg2(b, OP_(SUB), C(base), cg_u(PU_HZ));
+            int down = cg2(b, OP_(LT), ry, C(-1e-3f));
+            cg_op(b, OP_(MIN), ry, ry, C(-1e-3f), 0);
+            int t = cg2(b, OP_(DIV), P->ro.y, ry);
+            cg_op(b, OP_(NEG), t, t, 0, 0);
+            int gx = cg3(b, OP_(MAD), P->sx, t, P->ro.x);
+            int gz = cg3(b, OP_(MAD), cg_u(PU_FOCAL), t, P->ro.z);
+            int pc = cg3(b, OP_(MAD), gz, C(0.09f), C(P->path_phase));
+            cg_op(b, OP_(SIN), pc, pc, 0, 0);
+            cgi2(b, OP_(MUL), pc, C(0.55f));
+            int pc2 = cg3(b, OP_(MAD), gz, C(0.23f), C(1.3f));
+            cg_op(b, OP_(SIN), pc2, pc2, 0, 0);
+            cg_op(b, OP_(MAD), pc, pc2, C(0.25f), pc);
+            cg_op(b, OP_(SUB), pc, gx, pc, 0);
+            cg_op(b, OP_(ABS), pc, pc, 0, 0);
+            cg_op(b, OP_(SSTEP), onpath, C(1.9f), C(1.2f), pc);
+            cgi2(b, OP_(MUL), onpath, down);
+            FREE(ry, down, t, gx, gz, pc, pc2);
+        }
         int x = cg2(b, OP_(MUL), P->sx, C(sc));
         cg_op(b, OP_(MAD), x, cg_u(B1U_U_CAMX), C(-sc * 0.25f * (row + 1)), x);
         cg_op(b, OP_(ADD), x, x, C(row * 17.3f), 0);
         int cell = cg1(b, OP_(FLOOR), x);
         int fu = cg2(b, OP_(SUB), x, cell);
         int h = cg2(b, OP_(HASH2), cell, C(row * 3.0f + 1.0f));
-        int clumpn = cg2(b, OP_(MUL), cell, C(0.13f));
+        int clumpn = cg2(b, OP_(MUL), cell, C(0.11f));
         int cl = cg2(b, OP_(NOISE2), clumpn, C(row * 7.0f));
-        cg_op(b, OP_(MAD), h, cl, C(0.9f), h);
-        int present = cg2(b, OP_(GT), h, C(0.35f - row * 0.1f));
+        cg_op(b, OP_(MAD), h, cl, C(1.1f), h);
+        int thr = cg3(b, OP_(MAD), onpath, C(0.7f), C(0.42f - row * 0.08f));
+        int present = cg2(b, OP_(GT), h, thr);
         int lean = cg2(b, OP_(HASH2), C(row * 5.0f + 2.0f), cell);
-        cg_op(b, OP_(MAD), lean, lean, C(1.6f), C(-0.8f));
+        cg_op(b, OP_(MAD), lean, lean, C(0.74f), C(-0.37f));
         int sway = cg3(b, OP_(MAD), cell, C(0.7f), cg_u(PU_WIND));
         cg_op(b, OP_(SIN), sway, sway, 0, 0);
-        cg_op(b, OP_(MAD), lean, sway, C(0.25f), lean);
+        cg_op(b, OP_(MAD), lean, sway, C(0.08f), lean);
+        int hv = cg2(b, OP_(HASH2), cell, C(row * 11.0f + 5.0f));
+        int ht = cg3(b, OP_(MAD), hv, C(hmax * 0.9f), C(hmax * 0.35f));
         int v = cg2(b, OP_(SUB), P->sy, C(base));
-        int ht = cg3(b, OP_(MAD), h, C(hmax), C(hmax * 0.15f));
         int vn = cg2(b, OP_(DIV), v, ht);
         /* curvature: lateral offset grows with the square of the height */
         int curve = cg2(b, OP_(MUL), vn, vn);
@@ -1182,25 +1228,35 @@ static void fg_grass(pctx *P) {
         int du = cg2(b, OP_(SUB), fu, ctr);
         cg_op(b, OP_(ABS), du, du, 0, 0);
         int w = cg2(b, OP_(SUB), C(1.0f), vn);
-        cgi2(b, OP_(MUL), w, C(0.32f));
-        int in = cg3(b, OP_(SSTEP), w, cg2(b, OP_(MUL), w, C(0.5f)), du);
+        /* a blade is never drawn under about a pixel wide at its foot: on a small frame a
+         * painter lays fewer, bolder strokes rather than hairlines that vanish */
+        int wmin = cg2(b, OP_(DIV), C(1.6f * sc), cg_u(B1U_U_HEIGHT));
+        cg_op(b, OP_(MAX), wmin, wmin, C(0.12f), 0);
+        cgi2(b, OP_(MUL), w, wmin);
+        cg_f(b, wmin);
+        /* edges a pixel soft, whatever the blade's scale */
+        int px = cg2(b, OP_(DIV), C(1.4f * sc), cg_u(B1U_U_HEIGHT));
+        int in = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), w, px), cg2(b, OP_(SUB), w, px), du);
         int inv = cg2(b, OP_(GT), vn, C(0.0f));
         int top = cg2(b, OP_(LT), vn, C(1.0f));
         cgi2(b, OP_(MUL), in, inv);
         cgi2(b, OP_(MUL), in, top);
         cgi2(b, OP_(MUL), in, present);
-        /* colour: dark root -> mid -> sunlit tip, per-blade variation */
+        /* colour: dark root -> mid -> tip; one blade in four catches the sun */
         int tc = cg2(b, OP_(MUL), vn, C(0.85f));
         int var = cg2(b, OP_(HASH2), cell, C(77.0f + row));
         cg_op(b, OP_(MAD), tc, var, C(0.25f), tc);
         V3 c = ramp3(b, pl->grass_dark, pl->grass_mid, pl->grass_hi, tc);
-        V3 dk = v3scale(b, c, C(0.42f + 0.2f * row));
+        int lit = cg2(b, OP_(GT), var, C(0.75f));
+        int k = cg3(b, OP_(MAD), lit, C(0.5f), C(0.4f + 0.12f * row));
+        V3 dk = v3scale(b, c, k);
         acc_over(b, in, dk);
         int occ = cg1(b, OP_(LDP), 13);
         cg_op(b, OP_(MAX), occ, occ, in, 0);
         cg_op(b, OP_(STP), 13, occ, 0, 0);
         SCOPE_END
     }
+    cg_f(b, onpath);
 }
 
 /* ------------------------------------------------------------------ forest program */
@@ -1855,6 +1911,40 @@ static V3 sky_color(pctx *P, V3 rd) {
     return sky;
 }
 
+/* a ruin stone as a distance field: its block with the arrises worn round, the faces eroded
+ * in broad shallow hollows and pitted finely (weathered stone, not a cut box). A stone on the
+ * ground runs on below it, so its foot is buried, not rounded off. */
+#define STONE_A1 0.05f  /* broad erosion, metres */
+#define STONE_A2 0.012f /* pitting */
+static int stone_sdf(pctx *P, const pbox *B, int px, int py, int pz) {
+    b1u_pb *b = P->b;
+    float y0 = B->y0 <= 0.001f ? -0.3f : B->y0;
+    float cx = 0.5f * (B->x0 + B->x1), cy = 0.5f * (y0 + B->y1), cz = 0.5f * (B->z0 + B->z1);
+    float hx = 0.5f * (B->x1 - B->x0), hy = 0.5f * (B->y1 - y0), hz = 0.5f * (B->z1 - B->z0);
+    float rr = fminf(0.09f, 0.35f * fminf(hx, fminf(hy, hz)));
+    int qx = cg2(b, OP_(SUB), px, C(cx)), qy = cg2(b, OP_(SUB), py, C(cy)), qz = cg2(b, OP_(SUB), pz, C(cz));
+    cg_op(b, OP_(ABS), qx, qx, 0, 0); cg_op(b, OP_(ABS), qy, qy, 0, 0); cg_op(b, OP_(ABS), qz, qz, 0, 0);
+    cgi2(b, OP_(SUB), qx, C(hx - rr)); cgi2(b, OP_(SUB), qy, C(hy - rr)); cgi2(b, OP_(SUB), qz, C(hz - rr));
+    int in = cg2(b, OP_(MAX), qy, qz);
+    cgi2(b, OP_(MAX), in, qx);
+    cgi2(b, OP_(MIN), in, C(0.0f));
+    cgi2(b, OP_(MAX), qx, C(0.0f)); cgi2(b, OP_(MAX), qy, C(0.0f)); cgi2(b, OP_(MAX), qz, C(0.0f));
+    int d = cg3(b, OP_(LEN3), qx, qy, qz);
+    cgi2(b, OP_(ADD), d, in);
+    cgi2(b, OP_(SUB), d, C(rr));
+    /* erosion only eats in (noise3 lies within about +-0.7), so the stone stays inside its box */
+    cg_op(b, OP_(MUL), qx, px, C(1.9f), 0); cg_op(b, OP_(MUL), qy, py, C(1.9f), 0); cg_op(b, OP_(MUL), qz, pz, C(1.9f), 0);
+    int n = cg3(b, OP_(NOISE3), qx, qy, qz);
+    cg_op(b, OP_(ADD), n, n, C(0.7f), 0);
+    cg_op(b, OP_(MAD), d, n, C(STONE_A1), d);
+    cgi2(b, OP_(MUL), qx, C(3.3f)); cgi2(b, OP_(MUL), qy, C(3.3f)); cgi2(b, OP_(MUL), qz, C(3.3f));
+    cg_op(b, OP_(NOISE3), n, qx, qy, qz);
+    cg_op(b, OP_(ADD), n, n, C(0.7f), 0);
+    cg_op(b, OP_(MAD), d, n, C(STONE_A2), d);
+    FREE(qx, qy, qz, in, n);
+    return d;
+}
+
 static void gen_forest(pctx *P) {
     b1u_pb *b = P->b;
     const palette *pl = &P->pal;
@@ -1985,8 +2075,33 @@ static void gen_forest(pctx *P) {
         int closer = cg2(b, OP_(LT), tn, tb);
         cgi2(b, OP_(AND), ok, front);
         cgi2(b, OP_(AND), ok, closer);
-        cg_op(b, OP_(SEL), tb, ok, tn, tb);
-        cg_op(b, OP_(SEL), id, ok, C((float)(100 + i)), id);
+        /* inside the block's box, march to the weathered stone; a ray that only grazes a
+         * worn edge passes on to whatever lies behind */
+        int sk = b1u_pb_label(b);
+        b1u_pb_jmp(b, OP_(JNONE), ok, sk);
+        {
+            int il = cg3(b, OP_(LEN3), P->rd.x, P->rd.y, P->rd.z);
+            cg_op(b, OP_(RCP), il, il, 0, 0);
+            int t = cg1(b, OP_(MOV), tn);
+            int dd = cg1(b, OP_(MOV), C(1.0f));
+            for (int k = 0; k < 14; k++) {
+                SCOPE_BEGIN
+                V3 q = v3mad(b, P->rd, t, P->ro);
+                int dk = stone_sdf(P, B, q.x, q.y, q.z);
+                cg_op(b, OP_(MOV), dd, dk, 0, 0);
+                cgi2(b, OP_(MUL), dk, il);
+                cg_op(b, OP_(MAD), t, dk, C(0.9f), t);
+                SCOPE_END
+            }
+            int got = cg2(b, OP_(LT), dd, C(0.012f));
+            cgi2(b, OP_(AND), ok, got);
+            cgi2(b, OP_(AND), ok, cg2(b, OP_(LT), t, tf));
+            cgi2(b, OP_(AND), ok, cg2(b, OP_(LT), t, tb));
+            cg_op(b, OP_(SEL), tb, ok, t, tb);
+            cg_op(b, OP_(SEL), id, ok, C((float)(100 + i)), id);
+            FREE(il, t, dd, got);
+        }
+        b1u_pb_place(b, sk);
         FREE(tn, tf, ok, front, closer);
         SCOPE_END
     }
@@ -2182,6 +2297,29 @@ static void gen_forest(pctx *P) {
                 u = cg3(b, OP_(SEL), xf, p.z, p.x);
                 v = cg3(b, OP_(SEL), yf, p.z, p.y);
                 FREE(ax, ay, az, aax, aay, aaz, xf, tmp, zf);
+            }
+            /* light the stone by its worn surface: the field's gradient, by four samples */
+            {
+                static const float E[4][3] = {{1, -1, -1}, {-1, -1, 1}, {-1, 1, -1}, {1, 1, 1}};
+                V3 g = v3c(b, 0, 0, 0);
+                g = v3mov(b, g);
+                for (int k = 0; k < 4; k++) {
+                    SCOPE_BEGIN
+                    int qx = cg2(b, OP_(ADD), p.x, C(E[k][0] * 0.012f));
+                    int qy = cg2(b, OP_(ADD), p.y, C(E[k][1] * 0.012f));
+                    int qz = cg2(b, OP_(ADD), p.z, C(E[k][2] * 0.012f));
+                    int dk = stone_sdf(P, B, qx, qy, qz);
+                    cg_op(b, OP_(MAD), g.x, dk, C(E[k][0]), g.x);
+                    cg_op(b, OP_(MAD), g.y, dk, C(E[k][1]), g.y);
+                    cg_op(b, OP_(MAD), g.z, dk, C(E[k][2]), g.z);
+                    SCOPE_END
+                }
+                V3 gn = v3norm(b, g);
+                v3free(b, g);
+                v3free(b, n);
+                n = gn;
+                /* the top is wherever the worn surface faces up, rounding over the arrises */
+                cg_op(b, OP_(SSTEP), yf, C(0.45f), C(0.85f), n.y);
             }
             V3 alb = masonry_tex(P, u, v, yf, cg_c(b, B->y1), p.y, dist, B->moss);
             int light = dapple(P, p);
