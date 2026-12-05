@@ -45,6 +45,7 @@ typedef struct {
     float wall[3], wainscot[3], window_wall[3], floor_a[3], floor_b[3], door[3], curtain[3];
     float sky_hor[3], sky_top[3], tree[3], tree_rim[3];
     float shaft[4], haze[4], motes, gloss, floor_tile, tile[3];
+    float left_glass; /* 1 = the left wall is glazed too (an open walkway's shaded side) */
 } cparams;
 
 /* post-pass grading parameters (post.*), shared by every template */
@@ -2566,9 +2567,11 @@ static void gen_forest(pctx *P) {
  * (one bounce).
  */
 #define CW 2.1f
-#define CH 3.0f
+#define CH 3.45f
 #define BAY 3.2f    /* window bay / ceiling beam period */
-#define ZEND 34.0f  /* the end wall of the hall */
+#define ZEND 21.5f  /* the end wall of the hall */
+#define FLOOR_MIRROR 0.3f /* how much of the floor's reflection is a true mirror (else lighten) */
+#define WIN_LO 0.5f /* the window bays come down low; a handrail crosses them */
 #define SUNDY (P->cp.sun_slope[0]) /* toward the sun: dy per unit +x */
 #define SUNDZ (P->cp.sun_slope[1]) /* toward the sun: dz per unit +x */
 
@@ -2624,12 +2627,12 @@ static int win_tx(pctx *P, int z, int y, int aa, int *glass_o, int *frame_o, int
     int bay = cg1(b, OP_(FLOOR), zl);
     cg_op(b, OP_(FRACT), zl, zl, 0, 0);
     cgi2(b, OP_(MUL), zl, C(BAY));
-    int open = rect(b, zl, y, 0.22f, BAY - 0.22f, 0.9f, 2.62f, aa);
+    int open = rect(b, zl, y, 0.22f, BAY - 0.22f, WIN_LO, 2.62f, aa);
     /* distance to the nearest frame member: opening border, meeting rail, transom bar */
     int d0 = cg2(b, OP_(SUB), zl, C(0.22f));
     int d1 = cg2(b, OP_(SUB), C(BAY - 0.22f), zl);
     cgi2(b, OP_(MIN), d0, d1);
-    cg_op(b, OP_(SUB), d1, y, C(0.9f), 0);
+    cg_op(b, OP_(SUB), d1, y, C(WIN_LO), 0);
     cgi2(b, OP_(MIN), d0, d1);
     cg_op(b, OP_(SUB), d1, C(2.62f), y, 0);
     cgi2(b, OP_(MIN), d0, d1);
@@ -2639,6 +2642,11 @@ static int win_tx(pctx *P, int z, int y, int aa, int *glass_o, int *frame_o, int
     cgi2(b, OP_(MIN), d0, d1);
     cg_op(b, OP_(SUB), d1, y, C(2.12f), 0);
     cg_op(b, OP_(ABS), d1, d1, 0, 0);
+    cgi2(b, OP_(MIN), d0, d1);
+    /* the handrail across the low glass (a frame member, so it shades the floor too) */
+    cg_op(b, OP_(SUB), d1, y, C(0.89f), 0);
+    cg_op(b, OP_(ABS), d1, d1, 0, 0);
+    cg_op(b, OP_(SUB), d1, d1, C(0.004f), 0);
     cgi2(b, OP_(MIN), d0, d1);
     cg_op(b, OP_(ADD), d1, C(0.034f), aa, 0);
     int fr = cg3(b, OP_(SSTEP), d1, C(0.034f), d0);
@@ -2686,7 +2694,9 @@ static int sun_vis(pctx *P, V3 p, int aa) {
 }
 
 /* the view through the glass from wall point p along rd (rd.x > 0), into o (in place) */
-static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
+/* shade = 1: the view out of the hall's other side, away from the sun: no sun in the sky,
+ * and the trees are lit from in front instead of seen against the glow */
+static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite, int shade) {
     b1u_pb *b = P->b;
     SCOPE_BEGIN
     int irx = cg2(b, OP_(MAX), rd.x, C(0.03f));
@@ -2706,7 +2716,7 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
     cgi2(b, OP_(MUL), halo, C(0.7f));
     int disc = cg3(b, OP_(SSTEP), C(0.07f), C(0.05f), gd);
     cg_op(b, OP_(MAD), halo, disc, C(1.6f), halo);
-    c_addk(b, o, 1.0f, 0.66f, 0.40f, halo);
+    if (!shade) c_addk(b, o, 1.0f, 0.66f, 0.40f, halo);
     FREE(gz, gy, gd, disc, halo);
     /* stratus streaks, pink-lit undersides */
     if (!lite) {
@@ -2872,9 +2882,12 @@ static void outside_view(pctx *P, V3 p, V3 rd, V3 o, int lite) {
         free_voro(b, vf);
         free_voro(b, v);
         FREE(w, el);
-        V3 tcol = v3mov(b, K3(b, P->cp.tree));
+        V3 tcol = v3mov(b, shade ? v3c(b, 0.16f, 0.36f, 0.30f) : K3(b, P->cp.tree));
         c_mul(b, tcol, tone);
-        c_mix(b, tcol, P->cp.tree_rim[0], P->cp.tree_rim[1], P->cp.tree_rim[2], rim);
+        if (shade)
+            c_mix(b, tcol, 0.52f, 0.66f, 0.36f, rim);
+        else
+            c_mix(b, tcol, P->cp.tree_rim[0], P->cp.tree_rim[1], P->cp.tree_rim[2], rim);
         c_mixv(b, o, tcol, crown);
         SCOPE_END
     }
@@ -3141,6 +3154,86 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         SCOPE_END
     }
     DBG("c-left");
+    if (P->cp.left_glass >= 0.5f) {
+        /* --- left wall, glazed: bays of glass in dark frames down to a low dark panel,
+         * a handrail across them; through the glass the shaded side of the school, its
+         * trees lit from in front --- */
+        SCOPE_BEGIN
+        int sk = b1u_pb_label(b);
+        b1u_pb_jmp(b, OP_(JNONE), isl, sk);
+        int y = p.y;
+        int zl = cg3(b, OP_(MAD), p.z, C(1.0f / BAY), C(0.5f));
+        cg_op(b, OP_(FRACT), zl, zl, 0, 0);
+        cgi2(b, OP_(MUL), zl, C(BAY));
+        int open = rect(b, zl, y, 0.10f, BAY - 0.10f, 0.32f, 2.35f, aa);
+        int d0 = cg2(b, OP_(SUB), zl, C(0.10f));
+        int d1 = cg2(b, OP_(SUB), C(BAY - 0.10f), zl);
+        cgi2(b, OP_(MIN), d0, d1);
+        cg_op(b, OP_(SUB), d1, y, C(0.32f), 0);
+        cgi2(b, OP_(MIN), d0, d1);
+        cg_op(b, OP_(SUB), d1, C(2.35f), y, 0);
+        cgi2(b, OP_(MIN), d0, d1);
+        cg_op(b, OP_(SUB), d1, zl, C(BAY * 0.5f), 0); /* the mullion between two doors */
+        cg_op(b, OP_(ABS), d1, d1, 0, 0);
+        cgi2(b, OP_(SUB), d1, C(0.01f));
+        cgi2(b, OP_(MIN), d0, d1);
+        cg_op(b, OP_(SUB), d1, y, C(2.02f), 0); /* transom */
+        cg_op(b, OP_(ABS), d1, d1, 0, 0);
+        cgi2(b, OP_(MIN), d0, d1);
+        cg_op(b, OP_(ADD), d1, C(0.035f), aa, 0);
+        int fr = cg3(b, OP_(SSTEP), d1, C(0.035f), d0);
+        cgi2(b, OP_(MUL), fr, open);
+        int rail = band(b, y, 0.87f, 0.91f, aa);
+        cgi2(b, OP_(MUL), rail, open);
+        cg_op(b, OP_(MAX), d1, fr, rail, 0);
+        int glass = cg2(b, OP_(SUB), open, d1);
+        cg_op(b, OP_(MAX), glass, glass, C(0.0f), 0);
+        FREE(d0, d1, zl, rail);
+        /* (registers are short around the view out: open and the rail are recomputed below) */
+        /* emission first: the view out */
+        {
+            SCOPE_BEGIN
+            V3 o = v3r(b);
+            c_set(b, o, 0, 0, 0);
+            int sk2 = b1u_pb_label(b);
+            b1u_pb_jmp(b, OP_(JNONE), glass, sk2);
+            V3 rm = {cg1(b, OP_(NEG), rd.x), rd.y, rd.z};
+            outside_view(P, p, rm, o, is_reflection, 1);
+            cg_f(b, rm.x);
+            b1u_pb_place(b, sk2);
+            /* the shaded side's sky is the east's: blue, the sunset only a blush on it */
+            cgi2(b, OP_(MUL), o.x, C(0.85f * 0.55f));
+            cgi2(b, OP_(MUL), o.y, C(0.85f * 0.74f));
+            cgi2(b, OP_(MUL), o.z, C(0.85f * 1.05f));
+            c_mul(b, o, glass);
+            c_sel(b, emis, isl, o);
+            SCOPE_END
+        }
+        /* plaster above; below the glass a dark low panel on a thin warm skirting; dark
+         * frames, a warm handrail */
+        V3 c = v3mov(b, K3(b, P->cp.wall));
+        int m = band(b, y, -1.0f, 0.32f, aa);
+        c_mix(b, c, P->cp.wainscot[0] * 0.45f, P->cp.wainscot[1] * 0.45f, P->cp.wainscot[2] * 0.5f, m);
+        cg_f(b, m);
+        m = band(b, y, -1.0f, 0.07f, aa);
+        c_mix(b, c, 0.55f, 0.30f, 0.22f, m);
+        cg_f(b, m);
+        c_mix(b, c, 0.14f, 0.16f, 0.27f, fr);
+        rail = band(b, y, 0.87f, 0.91f, aa);
+        cgi2(b, OP_(MUL), rail, open);
+        c_mix(b, c, 0.66f, 0.40f, 0.28f, rail);
+        int ng = cg2(b, OP_(SUB), C(1.0f), glass);
+        c_mul(b, c, ng);
+        c_sel(b, alb, isl, c);
+        v3free(b, c);
+        cg_op(b, OP_(SEL), ndl, isl, C(0.86f), ndl);
+        int a = cg3(b, OP_(SSTEP), C(0.0f), C(0.4f), y);
+        cg_op(b, OP_(MAD), a, a, C(0.45f), C(0.55f));
+        cg_op(b, OP_(SEL), ao, isl, a, ao);
+        FREE(open, fr, rail, glass, ng, a);
+        b1u_pb_place(b, sk);
+        SCOPE_END
+    } else
     /* --- left wall: the classroom side --- */
     {
         SCOPE_BEGIN
@@ -3404,7 +3497,7 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             c_set(b, o, 0, 0, 0);
             int sk2 = b1u_pb_label(b);
             b1u_pb_jmp(b, OP_(JNONE), glass, sk2);
-            outside_view(P, p, rd, o, is_reflection);
+            outside_view(P, p, rd, o, is_reflection, 0);
             b1u_pb_place(b, sk2);
             c_mul(b, o, glass);
             c_sel(b, emis, isr, o);
@@ -3416,12 +3509,10 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
             int n = cg3(b, OP_(FBM2), cg2(b, OP_(MUL), p.z, C(2.5f)), cg2(b, OP_(MUL), p.y, C(2.5f)), C(4.0f));
             cg_op(b, OP_(MAD), n, n, C(0.10f), C(1.0f));
             c_mul(b, c, n);
-            int m = cg2(b, OP_(ADD), C(0.88f), aa);
-            cg_op(b, OP_(SSTEP), m, m, C(0.88f), p.y);
-            c_mix(b, c, P->cp.wainscot[0] * 1.03f, P->cp.wainscot[1] * 1.03f, P->cp.wainscot[2] * 1.03f, m);
-            cg_f(b, m);
-            m = band(b, p.y, 0.84f, 0.92f, aa);
-            c_mix(b, c, 0.88f, 0.86f, 0.82f, m);
+            /* the low wall under the glass faces away from the sun: deep blue shadow */
+            int m = cg2(b, OP_(ADD), C(WIN_LO), aa);
+            cg_op(b, OP_(SSTEP), m, m, C(WIN_LO), p.y);
+            c_mix(b, c, P->cp.wainscot[0] * 0.45f, P->cp.wainscot[1] * 0.45f, P->cp.wainscot[2] * 0.5f, m);
             cg_f(b, m);
             m = band(b, p.y, -1.0f, 0.1f, aa);
             c_mix(b, c, 0.20f, 0.20f, 0.27f, m);
@@ -3474,16 +3565,21 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         V3 c = v3mov(b, K3(b, P->cp.wall));
         int ax = cg1(b, OP_(ABS), p.x);
         int win = rect(b, ax, p.y, -1.0f, 1.55f, 0.35f, 2.65f, aa);
-        /* mullions every 0.775 m and a transom */
+        /* glazed double doors between glass side panels: mullions every 0.775 m, a transom
+         * and the doors' push rail; members broad enough to read twenty metres off */
         int mx = cg2(b, OP_(MUL), ax, C(1.0f / 0.775f));
         cg_op(b, OP_(FRACT), mx, mx, 0, 0);
         int dm = cg2(b, OP_(SUB), C(1.0f), mx);
         cgi2(b, OP_(MIN), dm, mx);
         cgi2(b, OP_(MUL), dm, C(0.775f));
-        int bar = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.035f)), C(0.035f), dm);
+        int bar = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.05f)), C(0.05f), dm);
         int ty = cg2(b, OP_(SUB), p.y, C(2.05f));
         cg_op(b, OP_(ABS), ty, ty, 0, 0);
-        int tb = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.03f)), C(0.03f), ty);
+        int tb = cg3(b, OP_(SSTEP), cg2(b, OP_(ADD), aa, C(0.045f)), C(0.045f), ty);
+        cgi2(b, OP_(MAX), bar, tb);
+        cg_op(b, OP_(SUB), ty, p.y, C(1.0f), 0);
+        cg_op(b, OP_(ABS), ty, ty, 0, 0);
+        cg_op(b, OP_(SSTEP), tb, cg2(b, OP_(ADD), aa, C(0.035f)), C(0.035f), ty);
         cgi2(b, OP_(MAX), bar, tb);
         int fr = cg2(b, OP_(MUL), win, bar);
         int glass = cg2(b, OP_(SUB), win, fr);
@@ -3491,12 +3587,13 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         c_mix(b, c, 0.0f, 0.0f, 0.0f, glass);
         c_sel(b, alb, ise, c);
         v3free(b, c);
-        /* the glass glows: brighter toward the top, where the sky is */
+        /* the glass glows, brighter toward the top where the sky is, but not to white: the
+         * doors stay readable against it */
         int up = cg3(b, OP_(SSTEP), C(0.35f), C(2.65f), p.y);
         cg_op(b, OP_(MAD), up, up, C(0.35f), C(0.85f));
         cgi2(b, OP_(MUL), glass, up);
         V3 e = v3mov(b, v3c(b, 0, 0, 0));
-        c_addk(b, e, 1.55f, 1.42f, 1.38f, glass);
+        c_addk(b, e, 0.72f, 0.68f, 0.76f, glass);
         c_sel(b, emis, ise, e);
         v3free(b, e);
         FREE(ax, win, mx, dm, bar, ty, tb, fr, glass, up);
@@ -3538,7 +3635,9 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         {
             SCOPE_BEGIN
             const int N = 14;
-            int tm = cg2(b, OP_(MIN), t, C(16.0f));
+            /* the beams near the windows, not summed down the whole hall: looking along it
+             * they would pile up into a white glare where the reference shows the far doors */
+            int tm = cg2(b, OP_(MIN), t, C(9.0f));
             int dt = cg2(b, OP_(MUL), tm, C(1.0f / N));
             int acc = cg1(b, OP_(MOV), C(0.0f));
             int s = cg_r(b);
@@ -3643,6 +3742,14 @@ static void gen_corridor_shade(pctx *P, V3 ro, V3 rd, V3 out, int depth_out, int
         gen_corridor_shade(P, p, rd, out, gloss, 1);
         b1u_pb_place(b, skr);
         c = (V3){cg1(b, OP_(LDP), 4), cg1(b, OP_(LDP), 5), cg1(b, OP_(LDP), 6)};
+        /* painted the way hall floors are painted: what is brighter than the floor shows in
+         * it (the windows, the lights), what is darker only shades it a little */
+        cg_op(b, OP_(MAX), rd.x, c.x, out.x, 0);
+        cg_op(b, OP_(MIX), out.x, rd.x, out.x, C(FLOOR_MIRROR));
+        cg_op(b, OP_(MAX), rd.x, c.y, out.y, 0);
+        cg_op(b, OP_(MIX), out.y, rd.x, out.y, C(FLOOR_MIRROR));
+        cg_op(b, OP_(MAX), rd.x, c.z, out.z, 0);
+        cg_op(b, OP_(MIX), out.z, rd.x, out.z, C(FLOOR_MIRROR));
         c_mixv(b, c, out, fr);
         cg_f(b, fr);
         v3set(b, out, c);
@@ -3803,6 +3910,7 @@ static int param_specs(pctx *P, pspec *o) {
         PS("corr.sky_horizon", c->sky_hor, 3); PS("corr.sky_zenith", c->sky_top, 3); PS("corr.tree", c->tree, 3);
         PS("corr.tree_rim", c->tree_rim, 3); PS("corr.shaft", c->shaft, 4); PS("corr.haze", c->haze, 4);
         PS("corr.motes", &c->motes, 1); PS("corr.floor_tile", &c->floor_tile, 1); PS("corr.tile", c->tile, 3);
+        PS("corr.left_glass", &c->left_glass, 1);
     } else {
         PS("pal.sky_top", p->sky_top, 3); PS("pal.sky_horizon", p->sky_hor, 3); PS("pal.sun", p->sun, 3);
         PS("pal.ambient", p->amb, 3); PS("pal.shadow", p->shadow, 3); PS("pal.haze", p->haze, 3);
@@ -3835,33 +3943,35 @@ static void paint_setup(pctx *P, const b1u_scene *s) {
         s3(P->pal.lo_tint, 0.100f, 0.180f, 0.520f);
         P->pp.bloom = 0.04f;
         cparams *c = &P->cp;
-        s3(c->sun, 1.517f, 0.809f, 0.376f);
+        s3(c->sun, 1.100f, 0.585f, 0.323f);
         c->sun_slope[0] = 0.27f;
         c->sun_slope[1] = 0.58f;
-        s3(c->ambient, 0.170f, 0.270f, 0.570f);
-        s3(c->bounce, 0.210f, 0.156f, 0.219f);
-        s3(c->wall, 0.681f, 0.639f, 0.582f);
+        s3(c->ambient, 0.070f, 0.270f, 0.670f);
+        s3(c->bounce, 0.178f, 0.133f, 0.186f);
+        s3(c->wall, 0.783f, 0.735f, 0.669f);
         s3(c->wainscot, 0.417f, 0.493f, 0.587f);
         s3(c->window_wall, 2.074f, 1.968f, 1.863f);
         s3(c->floor_a, 0.480f, 0.310f, 0.260f);
         s3(c->floor_b, 0.680f, 0.470f, 0.360f);
         s3(c->door, 0.500f, 0.350f, 0.250f);
         s3(c->curtain, 0.97f, 0.91f, 0.80f);
-        s3(c->sky_hor, 0.672f, 0.405f, 0.361f);
+        s3(c->sky_hor, 0.672f, 0.405f, 0.481f);
         s3(c->sky_top, 0.460f, 0.420f, 0.800f);
         s3(c->tree, 0.050f, 0.090f, 0.230f);
         s3(c->tree_rim, 0.950f, 0.520f, 0.300f);
-        c->shaft[0] = 0.950f; c->shaft[1] = 0.540f; c->shaft[2] = 0.310f; c->shaft[3] = 0.0450f;
-        c->haze[0] = 1.019f; c->haze[1] = 0.805f; c->haze[2] = 0.797f; c->haze[3] = 0.0240f;
+        c->shaft[0] = 0.807f; c->shaft[1] = 0.459f; c->shaft[2] = 0.264f; c->shaft[3] = 0.0450f;
+        c->haze[0] = 0.866f; c->haze[1] = 0.684f; c->haze[2] = 0.677f; c->haze[3] = 0.0240f;
         c->motes = 0.9f;
-        c->gloss = 1.3f;
+        c->gloss = 1.690f;
         /* glossy vinyl tiles (1) or waxed boards (0) */
         c->floor_tile = 1.0f;
-        s3(c->tile, 0.466f, 0.531f, 0.681f);
+        c->left_glass = 1.0f;
+        s3(c->tile, 0.346f, 0.451f, 0.629f);
         /* the corridor's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.grain = 0.0585f;
         P->pp.halftone = 0.338f;
         P->pp.vignette = 0.9295f;
+        P->pp.saturation = 0.8400f;
     } else if (P->pal.night == 0 && s->sky != B1U_SKY_SUNSET && s->sky != B1U_SKY_DAWN) {
         /* the day forest's finish, fitted to a painted reference (docs/EVAL.md, likeness) */
         P->pp.saturation = 1.4560f;
@@ -4010,13 +4120,13 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     const int fight = s->nfigures == 2 && s->fig_mode == 0;
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
         /* slow push down the hall */
-        U[B1U_U_CAMX] = 0.35f + 0.05f * sinf(t * 0.3f);
-        U[B1U_U_CAMY] = 1.45f;
+        U[B1U_U_CAMX] = -0.43f + 0.05f * sinf(t * 0.3f);
+        U[B1U_U_CAMY] = 0.75f;
         U[B1U_U_CAMZ] = 0.5f + 0.35f * t * spd;
         /* a normal lens, as the hall's painters frame it: the walls do not crowd the frame
          * and the end of the hall is large enough to read */
         U[PU_FOCAL] = 1.55f;
-        U[PU_HZ] = -0.02f;
+        U[PU_HZ] = 0.02f;
         if (s->nfigures > 0) {
             /* the cast in the hall: a fight across it, or characters standing in it */
             U[B1U_U_CAMY] = 1.15f;

@@ -105,7 +105,7 @@ b1u render "an anime school hallway at sunset" --params hall.b1w --param corr.su
 ```
 
 - **Forest template:** `pal.*`, covering the sky, sun, ambient, shadow, haze, four leaf tones, three grass tones, stone, moss, bark, soil, and flowers.
-- **Corridor template:** `corr.*`, covering the sun colour and slope, ambient, bounce, wall, wainscot, floor (tiles or boards, their colours and gloss), door, curtain, sky, trees, shafts (colour + density), haze (colour + rate), and motes.
+- **Corridor template:** `corr.*`, covering the sun colour and slope, ambient, bounce, wall, wainscot, floor (tiles or boards, their colours and gloss), door, curtain, sky, trees, shafts (colour + density), haze (colour + rate), motes, and whether the other wall is glazed (`corr.left_glass`).
 - **Both templates:** `post.*`, covering exposure, highlight and shadow tints, bloom, saturation, grain, halftone, vignette, chromatic fringe, and letterbox bars (`post.letterbox`, 0 or 1; off by default).
 
 Snapshots store parameters as `param.<name>`, so passing a snapshot to `--params`

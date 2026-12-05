@@ -183,14 +183,55 @@ def learned_corpus(b1u, work, spec, name):
     return out, "src:" + ident.hexdigest()
 
 
-LIKENESS = ("palette", "hue", "tone", "texture", "spectrum")
+LIKENESS = ("palette", "hue", "tone", "texture", "spectrum", "framing")
+
+
+def _bars_cropped(a):
+    """the picture without the near-black bands a reference may carry at its top and bottom"""
+    L = a.mean(axis=(1, 2))
+    top, bot = 0, len(L)
+    while top < len(L) // 8 and L[top] < 20:
+        top += 1
+    while bot > len(L) - len(L) // 8 and L[bot - 1] < 20:
+        bot -= 1
+    return a[top:bot]
+
+
+def framing_score(img, ref):
+    """how much a render is framed like a reference: where its light and dark masses lie
+    (correlation of 16x9 luminance maps) and which way its main lines run where (cosine of
+    gradient-orientation energy in 8x5 cells, 8 directions, at 160x90). 0..100; the
+    reference's thin black bands, if any, are cropped first."""
+    def lum(a, w, h):
+        im = Image.fromarray(a.astype(np.uint8)).resize((w, h), Image.BOX)
+        return np.asarray(im, dtype=np.float64) @ [0.299, 0.587, 0.114]
+
+    def orient(L, cw=8, ch=5, nb=8):
+        gy, gx = np.gradient(L)
+        mag = np.hypot(gx, gy)
+        b = np.minimum((np.mod(np.arctan2(gy, gx), np.pi) / np.pi * nb).astype(int), nb - 1)
+        H, W = L.shape
+        yi = np.repeat((np.arange(H) * ch // H)[:, None], W, 1)
+        xi = np.repeat((np.arange(W) * cw // W)[None, :], H, 0)
+        out = np.zeros((ch, cw, nb))
+        np.add.at(out, (yi, xi, b), mag)
+        return out.ravel()
+
+    r = _bars_cropped(ref)
+    a16, r16 = lum(img, 16, 9), lum(r, 16, 9)
+    a16, r16 = a16 - a16.mean(), r16 - r16.mean()
+    corr = float((a16 * r16).sum() / np.sqrt((a16 * a16).sum() * (r16 * r16).sum() + 1e-12))
+    oa, orr = orient(lum(img, 160, 90)), orient(lum(r, 160, 90))
+    cos = float(oa @ orr / (np.linalg.norm(oa) * np.linalg.norm(orr) + 1e-12))
+    return 50.0 * (max(0.0, corr) + cos)
 
 
 def likeness_scores(img, ref):
     """how much a render looks like a reference image, by statistics that do not depend on
     where things are: palette (RGB histogram), hue (of the saturated pixels), tone (luminance
     histogram), texture (distribution of gradient strength) and spectrum (fall-off of the
-    luminance power spectrum). Each is 0..100, 100 = the reference's own statistics."""
+    luminance power spectrum). Each is 0..100, 100 = the reference's own statistics. A sixth,
+    framing, does depend on where things are (see framing_score)."""
     def prep(a):
         im = Image.fromarray(a.astype(np.uint8)).resize((320, 180), Image.BOX)
         return np.asarray(im, dtype=np.float64)
@@ -232,6 +273,7 @@ def likeness_scores(img, ref):
         k = np.arange(2, min(h, w) // 2)
         return float(np.polyfit(np.log(k), np.log(prof[k] + 1e-9), 1)[0])
     out["spectrum"] = max(0.0, 100.0 - 50.0 * abs(slope(la) - slope(lr)))
+    out["framing"] = framing_score(img, ref)
     return {k: round(v, 2) for k, v in out.items()}
 
 

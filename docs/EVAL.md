@@ -31,14 +31,29 @@ synthetic corpora are identified by their recipe in the same way.
 
 **Likeness cases** (`ref-forest`, `ref-hallway`) need no corpus. They render the prompt
 alone at four seeds and score how much the frames look like a reference image, a painted
-background from `B1U_EVAL_SOURCES`. The scores do not depend on where things are in the
-frame. They measure what B1U's own painter makes, before any synthesis:
+background from `B1U_EVAL_SOURCES`. They measure what B1U's own painter makes, before any
+synthesis. The first five scores do not depend on where things are in the frame:
 
 - **palette**: overlap of the 8×8×8 RGB histograms;
 - **hue**: overlap of the hue histograms of the saturated pixels;
 - **tone**: overlap of the luminance histograms;
 - **texture**: overlap of the histograms of gradient strength (how busy, how soft);
 - **spectrum**: how closely the luminance power spectrum falls off, 100 − 50 × |slope difference|.
+
+The sixth does:
+
+- **framing**: whether the frame is composed like the reference. It is the mean of two
+  parts, ×100:
+  - where the masses of light and dark lie: the correlation of the two 16×9 luminance
+    maps, negative values counted as 0;
+  - which way the main lines run, and where: the cosine of the two gradient-orientation
+    energy maps (8 directions in 8×5 cells, at 160×90).
+
+  A reference's thin black bands at its top or bottom are cropped off first: they are not
+  part of the picture. (The hallway reference has 23 rows at the top and 4 at the bottom;
+  the forest's has 10 at the top. Earlier sections say the references have no bars. Those
+  bands are too thin to frame a picture, but they are there, and the five statistics above
+  still see them.)
 
 Each is 0..100, averaged over the seeds, so one lucky seed does not decide. Each may not
 drop by more than 1 point.
