@@ -62,6 +62,9 @@ static const b1u_lex LEX[] = {
     {"wizard", L_PERSON, 0, 0, 0, 0}, {"witch", L_PERSON, 0, 0, 0, 0}, {"mage", L_PERSON, 0, 0, 0, 0},
     {"princess", L_PERSON, 0, 0, 0, 0}, {"lady", L_PERSON, 0, 0, 0, 0}, {"knight", L_PERSON, 0, 0, 0, 0},
     {"swordsman", L_PERSON, 0, 0, 0, 0}, {"swordswoman", L_PERSON, 0, 0, 0, 0},
+    {"schoolgirl", L_PERSON, 0, 0, 0, 0}, {"schoolboy", L_PERSON, 0, 0, 0, 0}, {"student", L_PERSON, 0, 0, 0, 0},
+    {"students", L_PERSON, 0, 0, 0, 0}, {"classmate", L_PERSON, 0, 0, 0, 0}, {"classmates", L_PERSON, 0, 0, 0, 0},
+    {"seifuku", L_TRAIT, 5, 1, 0, 0}, {"gakuran", L_TRAIT, 5, 1, 0, 0},
     /* ---------------- colours (sRGB) ---------------- */
     C("red", 0.85f, 0.12f, 0.1f), C("crimson", 0.75f, 0.06f, 0.15f), C("scarlet", 0.95f, 0.15f, 0.05f),
     C("maroon", 0.45f, 0.05f, 0.08f), C("pink", 0.98f, 0.62f, 0.75f), C("rose", 0.95f, 0.45f, 0.58f),
@@ -203,6 +206,7 @@ static const b1u_lex LEX[] = {
     CAM("handheld", B1U_CAM_HANDHELD), CAM("shaky", B1U_CAM_HANDHELD), CAM("static", B1U_CAM_STATIC),
     CAM("still", B1U_CAM_STATIC), CAM("locked", B1U_CAM_STATIC),
     {"close-up", L_ARRANGE, 100, 0.55f, 0, 0}, {"closeup", L_ARRANGE, 100, 0.55f, 0, 0},
+    {"portrait", L_ARRANGE, 100, 0.55f, 0, 0}, {"medium-shot", L_ARRANGE, 100, 0.8f, 0, 0},
     {"macro", L_ARRANGE, 100, 0.45f, 0, 0}, {"wide", L_ARRANGE, 100, 1.5f, 0, 0},
     {"panorama", L_ARRANGE, 100, 1.8f, 0, 0}, {"panoramic", L_ARRANGE, 100, 1.8f, 0, 0},
     {"aerial", L_ARRANGE, 101, 55, 0, 0}, {"birds-eye", L_ARRANGE, 101, 65, 0, 0},

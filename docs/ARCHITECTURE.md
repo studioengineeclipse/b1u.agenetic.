@@ -72,7 +72,14 @@ separation, and the overlap rule.
 The painter stages a fight for its camera (`stage_fight` in `src/paint/paint.c`). It turns the
 pair about its centre so the camera sees it from the side at three-quarters, keeps the pair
 centred as the camera tracks it, and scales each fighter to its height. The two characters
-are then drawn like any other: projected joints, tapered strokes, cel shadow, ink. The visuals
+are then drawn like any other character, from the projected joints. The painter draws each
+one as an anime character (`fig_style`, `fig_back`, `fig_legs`, `fig_skirt`, `fig_torso`,
+`fig_outfit`, `fig_arms` and `fig_head` in the same file):
+- each body part and garment is a distance field in a frame that rides its bones;
+- the parts are laid back to front, each with a flat cel colour, a shadow band away from the sun, and ink;
+- a mask stops the far arm and the far leg from painting over the body in front of them.
+
+The visuals
 and the audio plan the same exchange (same seed, energy and arena), and the plan is
 prefix-stable: a clip shorter than the scene has the same contacts at the same times.
 

@@ -118,31 +118,50 @@ unknown words included. A world grammar composes it.
 
 **Characters are generated too.** Each person in a world comes from a genome sampled from
 the prompt and seed:
-- body plan (adult, chibi, plush, muscular) and anime proportions;
+- body plan (adult, chibi, plush, muscular), anime proportions, and a feminine or masculine build;
 - hair style (spiky, short, bob, long, ponytail, bun, bald) and colour;
 - species features: elf, cat or fox ears, bear ears, horns, tail;
 - face: eye size and colour, brow angle;
-- a layered outfit: jacket, kimono robe with wide sleeves, trousers, skirt or hakama, belt with knot and tails, cape, hood;
+- a layered outfit: jacket or blouse, kimono robe with wide sleeves, trousers, skirt or hakama, belt with knot and tails, cape, hood;
+- school uniforms: the sailor uniform (seifuku) and the boys' high-collared uniform (gakuran);
 - garment patterns: koi, stripes, checks, dots, seigaiha.
 
 Words bind traits. Colours and patterns attach to the next garment ("red robe", "koi pants"),
-and archetypes imply outfits (samurai, ninja, monk, wizard, witch, karate). The seed samples
-everything else, so every seed is a different person. The painter compiles the genome into
-a drawing (body, layered garments, hair, ears, horns, tail) and paints it
-inside the world, but it is drawn rather than modelled. The host projects the pose onto the
-screen with the world's camera. Every atom then paints the illustration in screen space, back
-to front, the way an animator lays a cel:
-- each part is a tapered stroke shape with a flat colour fill, a cel shadow band on the side away from the sun, hatching in the shadow, and an inked outline whose weight varies with pressure;
-- hair is tapered locks (fringe, spikes, falling strands) with the anime highlight ring;
-- the face uses anime conventions: lash line, iris gradient, pupil, two highlights, brows, nose, mouth, and blush;
-- clothes are silhouettes with crease, collar, and pleat lines.
+and archetypes imply outfits (samurai, ninja, monk, wizard, witch, karate). School words
+("schoolgirl", "schoolboy", "student", "classmates", "school uniform", "seifuku", "gakuran")
+dress people in school uniforms. The seed samples everything else, so every seed is a
+different person.
+
+The painter draws the genome as an anime character. It is not a model, and not capsules or
+shapes in motion. The host projects the pose onto the screen with the world's camera. Every
+atom then paints the illustration in screen space, back to front, the way an animator lays
+a cel:
+- **Body.** A neck, a torso with chest, waist and hips, shoulders, thighs and calves, and hands.
+- **Garments.** Each is cut to the body:
+  - the sailor collar has its V, white stripe and back flap, with a red scarf bow;
+  - the pleated skirt has alternating pleat shading and a zigzag hem, worn with knee socks and school shoes;
+  - the gakuran has a standing collar, a front opening and brass buttons;
+  - sleeves have cuffs, trousers have a crease, and wrap robes have lapels.
+- **Head.** A round cranium tapers to a pointed anime chin that turns with the head. The eyes have:
+  - lids;
+  - a thick upper lash line that flicks at the outer corner;
+  - an iris gradient, a pupil and two highlights;
+  - a lid shadow, a blink every few seconds, and a narrower far eye when the head turns.
+- **Face.** A small nose shade, a mouth that smiles or shouts in a fight, blush, and brows over the hair.
+- **Hair.** A fringe of pointed locks fanning from the crown casts a shadow on the forehead. The hair over the crown has partings. Back hair falls in pointed strands, or ties into a ponytail or bun. The highlight is the broken anime ring on the lit side.
+- **Shading.** Flat cel colour, a shadow band on the side away from the sun, a lit rim on dark cloth, and an inked outline whose weight follows the figure's size.
+- **Grounding.** A contact shadow grounds the figure, and the halftone finish stays off the character.
 
 The figure is depth-tested into the world, so trunks and foreground grass can overlap it. It
-stands three-quarter to the camera or walks toward a tracking camera.
+stands three-quarter to the camera, faces whoever it talks to, or walks toward a tracking
+camera. Framing words move the camera: "close-up" or "portrait" frames the head and
+shoulders, and "medium shot" frames the waist up.
 
 ```sh
 ./bin/b1u render "a catgirl with koi pants by a lake" -o cat.png
 ./bin/b1u video  "a samurai girl walking in a cherry blossom forest" -d 8 -o samurai.avi
+./bin/b1u render "close-up of a girl in a school uniform standing in a forest" -o seifuku.png
+./bin/b1u video  "a boy and a girl talking in a school hallway at sunset" -d 3 --fps 16 -o hall.gif
 ```
 
 Prompt words fix what they name, such as "snowy mountains at dawn", "cherry blossoms by a

@@ -67,7 +67,7 @@ void b1u_fig_build(const b1u_scene *s, float *U, float t) {
             int hp = l ? 13 : 10, kn = l ? 14 : 11, ft = l ? 15 : 12;
             cue += (J[kn][0] - 0.5f * (J[hp][0] + J[ft][0])) * f[0] + (J[kn][2] - 0.5f * (J[hp][2] + J[ft][2])) * f[2];
         }
-        if (s->nfigures == 2) {
+        if (s->nfigures == 2 && s->fig_mode == 0) { /* fighters face each other */
             int op = 1 - fg;
             float dx = U[B1U_R3_FIG + (op * B1U_FIG_JOINTS) * 3] - J[0][0], dz = U[B1U_R3_FIG + (op * B1U_FIG_JOINTS) * 3 + 2] - J[0][2];
             cue = dx * f[0] + dz * f[2];

@@ -81,7 +81,7 @@ static const fdesc fig_fields[] = {GF(skin, F_FLOAT, 3), GF(cloth, F_FLOAT, 3), 
                                    GF(girth, F_FLOAT, 1), GF(hair_style, F_INT, 1), GF(hair_len, F_FLOAT, 1), GF(ears, F_INT, 1),
                                    GF(horns, F_INT, 1), GF(horn_len, F_FLOAT, 1), GF(tail, F_FLOAT, 1), GF(eye_size, F_FLOAT, 1),
                                    GF(brow, F_FLOAT, 1), GF(eye_color, F_FLOAT, 3), GF(ngarm, F_INT, 1),
-                                   GF(garm, F_FLOAT, B1U_MAX_GARM * B1U_GARM_FLOATS)};
+                                   GF(garm, F_FLOAT, B1U_MAX_GARM * B1U_GARM_FLOATS), GF(fem, F_INT, 1), GF(outfit, F_INT, 1)};
 
 #define NF(a) ((int)(sizeof a / sizeof a[0]))
 

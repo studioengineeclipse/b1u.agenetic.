@@ -86,6 +86,9 @@ enum { B1U_HAIR_SPIKY = 0, B1U_HAIR_SHORT, B1U_HAIR_BOB, B1U_HAIR_LONG, B1U_HAIR
 enum { B1U_EARS_NONE = 0, B1U_EARS_ELF, B1U_EARS_CAT, B1U_EARS_BEAR, B1U_EARS_COUNT };
 enum { B1U_GARM_NONE = 0, B1U_GARM_JACKET, B1U_GARM_ROBE, B1U_GARM_PANTS, B1U_GARM_SKIRT, B1U_GARM_BELT, B1U_GARM_CAPE,
        B1U_GARM_HOOD, B1U_GARM_COUNT };
+/* whole outfits the drawn characters know (the garments still carry the colours) */
+enum { B1U_OUTFIT_NONE = 0, B1U_OUTFIT_SAILOR /* sailor-collar school uniform */, B1U_OUTFIT_GAKURAN /* standing-collar school uniform */,
+       B1U_OUTFIT_COUNT };
 enum { B1U_CPAT_SOLID = 0, B1U_CPAT_STRIPES, B1U_CPAT_KOI, B1U_CPAT_CHECK, B1U_CPAT_DOTS, B1U_CPAT_WAVES, B1U_CPAT_COUNT };
 #define B1U_MAX_GARM 6
 /* one garment; all floats so a whole outfit serialises as one numeric field */
@@ -114,6 +117,8 @@ typedef struct {
     float eye_color[3];
     int ngarm;
     b1u_garment garm[B1U_MAX_GARM]; /* inner to outer */
+    int fem;             /* build: 1 feminine, 2 masculine, 0 unrecorded (read from the outfit) */
+    int outfit;          /* B1U_OUTFIT_* */
 } b1u_figure_look;
 
 typedef struct {

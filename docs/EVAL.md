@@ -510,6 +510,44 @@ did in rounds 2 and 3. The changes were kept for the measure this work is about,
 the reference on unseen seeds, which they raise. The losses above are what the next round
 must clear.
 
+## Drawn anime characters: the fight guides changed
+
+Characters are now drawn as anime characters rather than stroked limbs. The drawing has:
+- a neck, a torso with chest, waist and hips, thighs and calves, and hands;
+- an anime head: a cranium tapering to a pointed chin, lidded eyes with lashes, iris, pupil, highlights and blinks;
+- a fringe of pointed locks and falling back hair;
+- garments cut to the body, including the sailor uniform and the gakuran.
+
+The scenery cases and the forest reference stay **IDENTICAL**. The cases whose guide draws a
+character were re-blessed on the same corpora:
+
+| measure | `syn-chars` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|
+| flicker median | 1.82 → 1.94 | 8.34 → 4.45 | 4.60 → 9.48 | 4.99 → 9.39 |
+| flicker max | 7.50 → 7.66 | 31.11 → 32.90 | 33.46 → 28.53 | 31.33 → 27.41 |
+| jumps | 0 → 0 | 13 → 5 | 7 → 15 | 7 → 13 |
+| patch error | 0.0423 → 0.0415 | 0.0138 → 0.0144 | 0.0188 → 0.0150 | 0.0164 → 0.0095 |
+| coherence | 61.0 → 60.2 | 39.3 → 39.0 | 44.2 → 38.6 | 44.7 → 38.9 |
+| coherence among detail | 69.1 → 68.7 | 43.7 → 43.4 | 51.3 → 43.1 | 52.8 → 44.4 |
+| layout | 70.99 → 71.15 | 46.17 → 42.71 | 52.25 → 32.05 | 47.12 → 27.40 |
+
+What got better:
+- **`fight-360` is steadier.** Median flicker fell 47% and jumps fell from 13 to 5.
+- **The learned fights match the corpus more closely.** Patch error fell 20% and 42%, and maximum flicker fell by 4–5.
+- **`syn-chars`.** Patch error fell 2% and layout rose 0.2.
+
+What got worse, and is what the next change to the fight cases is measured against:
+- **The fights learned from the source clips flicker twice as much.** Their median rose 4.6 → 9.5 and 5.0 → 9.4. Jumps rose from 7 to 15 and 13, coherence fell about 6 points, and layout fell 20 points.
+  - The painted guide itself is no less steady. A 4 s, 12 fps render of the fight prompt changes by a median of 10.65 per frame before and 10.54 after.
+  - The loss is therefore in how the synthesiser follows the new drawing. It now copies full-body fighters from the clips where it used to copy one large head (seen in the kept frames, not measured), and it switches between source shots more often.
+  - Keeping full-body fighters on a steady reference is the open character-slot work.
+- **`fight-360`.** Layout −3.5, maximum flicker +1.8, patch error +4%.
+- **`syn-chars`.** Median flicker +0.12 and coherence −0.8.
+
+Two other results from this round:
+- **The hallway colour refit was rejected.** It was a colour refit for the round-5 framing (`corr.ambient`, `corr.wall`, `corr.window_wall`, `corr.haze`, `corr.floor_gloss` and others). On the gate's unseen seeds it raised tone (+3.2), texture (+2.4) and spectrum (+3.3), but lowered hue (−6.2), palette (−1.8) and framing (−8.3). Its mean fell, so the committed values stay. `ref-hallway` renders identically to the previous commit and is still not re-blessed while round 5 continues.
+- **A bug the gate caught.** While this work was in progress, the word "school" in "an anime school hallway at sunset" put a uniformed student into an empty hall. "School" is a place: only a named person, or a garment such as "uniform", brings a character in.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

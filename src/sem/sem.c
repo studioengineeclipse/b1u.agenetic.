@@ -281,6 +281,8 @@ typedef struct {
     int ncolors;
     int action;
     int paint;   /* -1 none, else B1U_PT_* */
+    int paint_weak;     /* the interior came only from "school" (a "school uniform" can stand in a forest) */
+    int school;         /* school words: the people wear school uniforms */
     int season, biome; /* world grammar hints, -1 unset */
     int trees;          /* a season word that names trees (cherry, sakura, maple) */
     int mtn, ter_kind;  /* mountains named; last non-mountain terrain word (0 none) */
@@ -556,9 +558,13 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             pend_count = 0;
             char_hints *h = P->subj ? &P->ch2 : &P->ch;
             if (!strcmp(norm, "girl") || !strcmp(norm, "woman") || !strcmp(norm, "lady") || !strcmp(norm, "princess") ||
-                !strcmp(norm, "witch") || !strcmp(norm, "swordswoman"))
+                !strcmp(norm, "witch") || !strcmp(norm, "swordswoman") || !strcmp(norm, "schoolgirl"))
                 h->fem = 1;
-            else if (!strcmp(norm, "boy") || !strcmp(norm, "man") || !strcmp(norm, "swordsman")) h->fem = 0;
+            else if (!strcmp(norm, "boy") || !strcmp(norm, "man") || !strcmp(norm, "swordsman") || !strcmp(norm, "schoolboy")) h->fem = 0;
+            if (!strcmp(norm, "schoolgirl") || !strcmp(norm, "schoolboy") || !strcmp(norm, "student") || !strcmp(norm, "students") ||
+                !strcmp(norm, "classmate") || !strcmp(norm, "classmates"))
+                P->school = 1;
+            if ((!strcmp(norm, "students") || !strcmp(norm, "classmates")) && P->persons < 2) P->persons = 2;
             if (!strcmp(norm, "samurai")) h->archetype = 1;
             else if (!strcmp(norm, "ninja")) h->archetype = 2;
             else if (!strcmp(norm, "monk")) h->archetype = 3;
@@ -575,6 +581,8 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             case 3: h->horns = 1; if (e->f1 > 0) h->tail = 1; break;
             case 4: h->tail = 1; break;
             case 5:
+                if (!strcmp(norm, "uniform") || !strcmp(norm, "seifuku") || !strcmp(norm, "gakuran") || !strcmp(norm, "sailor"))
+                    P->school = 1;
                 if (h->ngarm < B1U_MAX_GARM) {
                     int gi = h->ngarm++;
                     h->garm[gi].type = (int)e->f0;
@@ -599,7 +607,15 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
         case L_SPEED: P->speed = P->speed > 0 ? P->speed * e->f0 : e->f0; break;
         case L_QUALITY: s->quality = e->a; break;
         case L_VOICE: s->voice = 1; break;
-        case L_PAINT: P->paint = e->a; break;
+        case L_PAINT:
+            if (!strcmp(norm, "school")) {
+                P->school = 1;
+                if (P->paint < 0) P->paint_weak = 1;
+            } else {
+                P->paint_weak = 0;
+            }
+            P->paint = e->a;
+            break;
         case L_WORLD:
             if (e->a == 0) {
                 P->season = (int)e->f0;
@@ -633,6 +649,12 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
     if (!P->fight && P->persons == 0 &&
         (P->ch.ngarm || P->ch.ears > 0 || P->ch.horns > 0 || P->ch.tail > 0 || P->ch.body >= 0 || P->ch.hair >= 0 || P->ch.archetype))
         P->persons = 1;
+    /* school words dress the cast in school uniforms (unless a person is a samurai, ninja ...).
+     * "school" alone is a place: an empty school hallway stays empty */
+    if (P->school && (P->persons > 0 || P->fight)) {
+        if (!P->ch.archetype) P->ch.archetype = 7;
+        if (!P->ch2.archetype) P->ch2.archetype = 7;
+    }
     if (pend_mat >= 0) P->leftover_mat = pend_mat + 1;
     if (pend_color) {
         cp3(P->leftover, pc);
@@ -1360,6 +1382,7 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
     float keep_h = L->height;
     memset(L, 0, sizeof *L);
     int fem = h->fem >= 0 ? h->fem : (int)(b1u_rng_next(r) & 1);
+    L->fem = fem ? 1 : 2;
     int body = h->body >= 0 ? h->body : (fight ? (b1u_rng_unit(r) < 0.25 ? B1U_BODY_HEAVY : B1U_BODY_ADULT)
                                                 : (b1u_rng_unit(r) < 0.12 ? B1U_BODY_CHIBI : B1U_BODY_ADULT));
     L->body = body;
@@ -1418,6 +1441,21 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
             add_garm(L, B1U_GARM_BELT, dark, 0, 0, 0, 0); add_garm(L, B1U_GARM_CAPE, cape, 0, 0.8f, 0, 0); break;
     case 6: add_garm(L, B1U_GARM_PANTS, white, 0, 0.85f, 0.02f, 0); add_garm(L, B1U_GARM_JACKET, white, 0, 0.24f, 0.02f, 0.85f);
             add_garm(L, B1U_GARM_BELT, idx ? dark : acc, 0, 0, 0, 0); break;
+    case 7: /* school uniform: a sailor suit (white blouse, navy collar, pleated skirt) or a gakuran */
+        if (fem) {
+            static const float navy[3] = {0.13f, 0.16f, 0.32f}, blouse[3] = {0.95f, 0.95f, 0.93f};
+            add_garm(L, B1U_GARM_SKIRT, navy, 0, b1u_rng_range(r, 0.33f, 0.4f), b1u_rng_range(r, 0.07f, 0.1f), 0);
+            add_garm(L, B1U_GARM_JACKET, blouse, 0, 0.04f, 0.0f, 1.0f);
+            cp3(L->garm[L->ngarm - 1].color2, navy);
+            L->outfit = B1U_OUTFIT_SAILOR;
+            if (h->hair < 0 && L->hair_style == B1U_HAIR_BUN) L->hair_style = B1U_HAIR_LONG;
+        } else {
+            static const float black[3] = {0.12f, 0.12f, 0.18f};
+            add_garm(L, B1U_GARM_PANTS, black, 0, 0.92f, 0.01f, 0);
+            add_garm(L, B1U_GARM_JACKET, black, 0, 0.2f, 0.0f, 1.0f);
+            L->outfit = B1U_OUTFIT_GAKURAN;
+        }
+        break;
     default: break;
     }
     /* garments the prompt named (colours and patterns bound to them) */
@@ -1450,7 +1488,7 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
             if (b1u_rng_unit(r) < 0.3) add_garm(L, B1U_GARM_ROBE, top, b1u_rng_unit(r) < 0.25 ? B1U_CPAT_WAVES : 0, b1u_rng_range(r, 0.3f, 1.0f), 0.05f, 0.95f);
             else add_garm(L, B1U_GARM_JACKET, top, 0, b1u_rng_range(r, 0.18f, 0.3f), 0.02f, b1u_rng_range(r, 0.45f, 1.0f));
         }
-        if (!find_garm(L, B1U_GARM_BELT) && b1u_rng_unit(r) < 0.45) add_garm(L, B1U_GARM_BELT, acc, 0, 0, 0, 0);
+        if (!find_garm(L, B1U_GARM_BELT) && b1u_rng_unit(r) < 0.45 && h->archetype != 7) add_garm(L, B1U_GARM_BELT, acc, 0, 0, 0, 0);
     }
     /* inner to outer: legs, tops, belt, cape, hood */
     static const int order[B1U_GARM_COUNT] = {9, 2, 2, 0, 1, 3, 4, 5};
@@ -1537,6 +1575,10 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
          * the outdoor world. People are drawn characters inside it; a fight or two people named
          * gives a cast of two, animated by the fight choreography. */
         int want = P.paint >= 0 ? P.paint : B1U_PT_FOREST;
+        /* "a girl in a school uniform standing in a forest": the school is her uniform, the
+         * place is the forest */
+        if (want == B1U_PT_CORRIDOR && P.paint_weak && (has_forest || P.biome >= 0 || P.water || P.trees || P.season >= 0))
+            want = B1U_PT_FOREST;
         if (P.space && !P.sky_set) { sky_preset(s, B1U_SKY_NIGHT); P.sky_set = 1; }
         {
             s->mode = B1U_MODE_PAINT;
@@ -1625,6 +1667,7 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                     if (top) dress_top(&s->figs[f], top);
                 }
             }
+            if (P.frame_mul > 0) s->cam_dist = P.frame_mul; /* close-up / wide framing */
             s->duration = 8.0f;
             s->fps = 24.0f;
             s->music_mode = want == B1U_PT_CORRIDOR ? 3 : (s->season == B1U_SEASON_AUTUMN || s->season == B1U_SEASON_WINTER ? 1 : 0);
