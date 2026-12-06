@@ -2250,6 +2250,20 @@ static void fig_outfit(fdr *D, const fsty *S, int tcov) {
 }
 
 /* ---- arms: the bare arm and hand, the sleeve over it, cuffs; the far arm goes behind the body ---- */
+static void fig_weapon(fdr *D, const fsty *S);
+
+/* the held weapon goes in before the arms, so the hands close over its grip; held in the far
+ * hand it is hidden where the body is in front of it */
+static void arms_weapon(fdr *D, const fsty *S, int zf, int tcov) {
+    if (S->L->weapon <= B1U_WPN_NONE) return;
+    b1u_pb *b = D->P->b;
+    D->mask = cg2(b, OP_(MUL), zf, tcov);
+    cg_op(b, OP_(MAD), D->mask, D->mask, C(-1.0f), C(1.0f));
+    fig_weapon(D, S);
+    cg_f(b, D->mask);
+    D->mask = -1;
+}
+
 static void fig_arms(fdr *D, const fsty *S, int tcov) {
     b1u_pb *b = D->P->b;
     int f = D->f;
@@ -2257,6 +2271,7 @@ static void fig_arms(fdr *D, const fsty *S, int tcov) {
     float Lm = S->Lm;
     int zf = cg2(b, OP_(SUB), djz(D, 7), djz(D, 4));
     cg_op(b, OP_(SSTEP), zf, C(0.0f), C(0.05f), zf); /* 1: the right arm is behind */
+    arms_weapon(D, S, zf, tcov);
     for (int side = 0; side < 2; side++) {
         int sh = side ? 7 : 4, el = side ? 8 : 5, ha = side ? 9 : 6;
         int slv = DP(side ? B1U_FP_SLVR : B1U_FP_SLVL), fist = DP(side ? B1U_FP_FISTR : B1U_FP_FISTL);
@@ -2969,6 +2984,184 @@ static void dglow(fdr *D, int d, float r, const float *g, float gain) {
     SCOPE_END
 }
 
+/* ---- the held weapon (B1U_WPN_*), from the points the host puts in the right fist: the grip
+ * (a katana's dark cord wrap with its diamonds, a sword's leather, a pole's wooden shaft),
+ * the blade in painted steel (a katana bowed through its middle point, a sword with a fuller,
+ * a leaf-shaped spearhead) or of light, and the guard over the blade's root ---- */
+static void fig_weapon(fdr *D, const fsty *S) {
+    b1u_pb *b = D->P->b;
+    const int wp = S->L->weapon;
+    if (wp <= B1U_WPN_NONE || wp >= B1U_WPN_COUNT) return;
+    const int f = D->f;
+    const int WB = DP(B1U_FP_WPNB), WG = DP(B1U_FP_WPNG), WM = DP(B1U_FP_WPNM), WT = DP(B1U_FP_WPNT);
+    const float hs = S->hs;
+    const int pole = wp == B1U_WPN_SPEAR || wp == B1U_WPN_STAFF;
+    float steel[3], grip[3], fit[3], dark[3], glow[3];
+    static const float c_steel[3] = {0.80f, 0.84f, 0.90f}, c_wrap[3] = {0.13f, 0.12f, 0.21f}, c_leather[3] = {0.36f, 0.22f, 0.14f},
+                       c_wood[3] = {0.55f, 0.36f, 0.20f}, c_hilt[3] = {0.55f, 0.57f, 0.62f}, c_brass[3] = {0.80f, 0.64f, 0.30f},
+                       c_iron[3] = {0.18f, 0.16f, 0.19f};
+    const float *gsrc = pole ? c_wood : wp == B1U_WPN_SWORD ? c_leather : wp == B1U_WPN_BEAM ? c_hilt : c_wrap;
+    const float *fsrc = wp == B1U_WPN_SWORD || wp == B1U_WPN_DAGGER ? c_brass : c_iron;
+    for (int i = 0; i < 3; i++) {
+        steel[i] = c_steel[i] * S->lightk[i];
+        grip[i] = gsrc[i] * S->lightk[i];
+        fit[i] = fsrc[i] * S->lightk[i];
+        dark[i] = c_iron[i] * S->lightk[i];
+    }
+    /* a blade of light: a robot's in the colour of its eyes; a hero's blue, the opponent's red */
+    if (S->outfit == B1U_OUTFIT_ROBOT) memcpy(glow, S->L->eye_color, sizeof glow);
+    else if (S->fight && f == 1) { glow[0] = 1.0f; glow[1] = 0.28f; glow[2] = 0.22f; }
+    else { glow[0] = 0.42f; glow[1] = 0.86f; glow[2] = 1.0f; }
+    const float metal0 = D->metal;
+    SCOPE_BEGIN
+    /* the blade's direction on screen (guard to tip, or along the shaft), for the guard */
+    int ex = cg2(b, OP_(SUB), d2x(f, pole ? WG : WT), d2x(f, WB)), ey = cg2(b, OP_(SUB), d2y(f, pole ? WG : WT), d2y(f, WB));
+    {
+        int l = cg2(b, OP_(LEN2), ex, ey);
+        cg_op(b, OP_(MAX), l, l, C(1e-6f), 0);
+        cgi2(b, OP_(DIV), ex, l);
+        cgi2(b, OP_(DIV), ey, l);
+        cg_f(b, l);
+    }
+    /* ---- the grip, or the shaft ---- */
+    {
+        SCOPE_BEGIN
+        float rg = (pole ? 0.017f : wp == B1U_WPN_DAGGER ? 0.012f : 0.0155f) * hs;
+        int u, v;
+        int d = dpanel(D, WB, WG, rg, rg, &u, &v);
+        int dr = dseg(D, WB, WG, rg, rg, NULL, NULL); /* rounded ends */
+        cgi2(b, OP_(MAX), d, dr);
+        cg_f(b, dr);
+        /* the shadow side: the offset across the grip, as a screen vector (dpanel's v runs
+         * along (ey, -ex)) */
+        int qx = cg2(b, OP_(MUL), v, ey);
+        int qy = cg2(b, OP_(MUL), v, ex);
+        cg_op(b, OP_(NEG), qy, qy, 0, 0);
+        int rk = cg2(b, OP_(MUL), D->k, C(rg));
+        cgi2(b, OP_(MUL), qx, rk);
+        cgi2(b, OP_(MUL), qy, rk);
+        cg_f(b, rk);
+        D->metal = wp == B1U_WPN_BEAM ? 1.0f : 0.0f;
+        dlay(D, d, grip, qx, qy, rg, 0.9f);
+        if (wp == B1U_WPN_KATANA || wp == B1U_WPN_DAGGER) {
+            /* the cord wrap: pale diamonds of ray skin between the crossings */
+            SCOPE_BEGIN
+            int t = cg2(b, OP_(MUL), u, C(wp == B1U_WPN_KATANA ? 7.0f : 3.0f));
+            cg_op(b, OP_(FRACT), t, t, 0, 0);
+            cgi2(b, OP_(SUB), t, C(0.5f));
+            cg_op(b, OP_(ABS), t, t, 0, 0);
+            int av = cg1(b, OP_(ABS), v);
+            cg_op(b, OP_(MAD), t, t, C(2.0f), av);
+            cgi2(b, OP_(SUB), t, C(0.62f)); /* < 0 inside a diamond */
+            int px = cg2(b, OP_(DIV), D->aa, cg2(b, OP_(MUL), D->k, C(rg)));
+            int m = dins(D, t, px);
+            cgi2(b, OP_(MUL), m, dcov(D, d));
+            cgi2(b, OP_(MUL), m, C(0.85f));
+            dpaint(D, m, 0.86f * S->lightk[0], 0.83f * S->lightk[1], 0.76f * S->lightk[2]);
+            SCOPE_END
+        }
+        if (wp == B1U_WPN_STAFF) {
+            /* iron caps on both ends */
+            int ax, ay;
+            dlerp(D, WB, WG, 0.035f, &ax, &ay);
+            int cv = dcov(D, d);
+            dband(D, d2x(f, WB), d2y(f, WB), ax, ay, 0.0f, 0.06f * hs, cv, dark);
+            dband(D, ax, ay, d2x(f, WG), d2y(f, WG), 1.0f + 0.036f, 0.06f * hs, cv, dark);
+            FREE(ax, ay, cv);
+        }
+        SCOPE_END
+    }
+    /* ---- the blade ---- */
+    if (wp != B1U_WPN_STAFF) {
+        SCOPE_BEGIN
+        D->metal = 1.0f;
+        int qx, qy, d;
+        if (wp == B1U_WPN_SPEAR) {
+            /* a leaf: widest a third of the way up, to a point */
+            d = dseg(D, WG, WM, 0.007f * hs, 0.026f * hs, &qx, &qy);
+            int d2 = dseg(D, WM, WT, 0.026f * hs, 0.001f * hs, NULL, NULL);
+            dsmin(D, d, d2, 0.006f * hs);
+            cg_f(b, d2);
+        } else {
+            /* drawn a little broad, as anime draws blades, so the steel reads inside its ink */
+            float r0 = (wp == B1U_WPN_SWORD ? 0.026f : wp == B1U_WPN_DAGGER ? 0.018f : wp == B1U_WPN_BEAM ? 0.019f : 0.02f) * hs;
+            float r1 = r0 * (wp == B1U_WPN_SWORD ? 0.8f : 0.86f), kp = wp == B1U_WPN_BEAM ? 0.96f : wp == B1U_WPN_KATANA ? 0.9f : 0.82f;
+            int kx, ky;
+            dlerp(D, WM, WT, kp * 2.0f - 1.0f, &kx, &ky); /* where the point begins (the middle point is half way) */
+            d = dseg2(D, d2x(f, WG), d2y(f, WG), d2x(f, WM), d2y(f, WM), r0, (r0 + r1) * 0.5f, &qx, &qy);
+            int d2 = dseg2(D, d2x(f, WM), d2y(f, WM), kx, ky, (r0 + r1) * 0.5f, r1, NULL, NULL);
+            cgi2(b, OP_(MIN), d, d2);
+            cg_f(b, d2);
+            d2 = dseg2(D, kx, ky, d2x(f, WT), d2y(f, WT), r1, wp == B1U_WPN_BEAM ? r1 * 0.8f : 0.001f * hs, NULL, NULL);
+            cgi2(b, OP_(MIN), d, d2);
+            FREE(d2, kx, ky);
+        }
+        if (wp == B1U_WPN_BEAM) {
+            /* the light: a white core, its colour at the edge, a halo over the world */
+            dglow(D, d, 0.017f * hs, glow, 1.25f);
+            SCOPE_BEGIN
+            int hc = cg2(b, OP_(MUL), D->k, C(0.017f * hs));
+            cg_op(b, OP_(DIV), hc, d, hc, 0);
+            int h = cg3(b, OP_(SSTEP), C(2.2f), C(0.0f), hc);
+            cgi2(b, OP_(MUL), h, h);
+            cgi2(b, OP_(MUL), h, C(0.56f));
+            cgi2(b, OP_(MAX), h, dcov(D, d));
+            if (D->mask >= 0) cgi2(b, OP_(MUL), h, D->mask);
+            cgi2(b, OP_(MAX), D->cov, h);
+            SCOPE_END
+        } else {
+            /* a finer ink line than the body's */
+            int lw0 = D->lw;
+            D->lw = cg2(b, OP_(MUL), lw0, C(0.6f));
+            dlay(D, d, steel, qx, qy, (wp == B1U_WPN_SWORD ? 0.026f : 0.02f) * hs, 1.0f);
+            cg_f(b, D->lw);
+            D->lw = lw0;
+            if (wp == B1U_WPN_SWORD) {
+                /* the fuller: a groove down the middle of the blade */
+                int ax, ay;
+                dlerp(D, WG, WT, 0.04f, &ax, &ay);
+                int bx_, by_;
+                dlerp(D, WG, WT, 0.7f, &bx_, &by_);
+                int cv = dcov(D, d);
+                cgi2(b, OP_(MUL), cv, C(0.7f));
+                dseam(D, ax, ay, bx_, by_, 0.35f, cv);
+                FREE(ax, ay, bx_, by_, cv);
+            }
+        }
+        SCOPE_END
+    }
+    /* ---- the guard over the blade's root: a katana's round tsuba, a sword's cross, a
+     * spear's socket; the beam's emitter ---- */
+    {
+        SCOPE_BEGIN
+        float half = (wp == B1U_WPN_SWORD ? 0.1f : wp == B1U_WPN_KATANA ? 0.036f : wp == B1U_WPN_DAGGER ? 0.04f
+                      : wp == B1U_WPN_BEAM ? 0.021f : 0.019f) * hs;
+        float th = (wp == B1U_WPN_KATANA ? 0.009f : wp == B1U_WPN_SWORD ? 0.012f : 0.008f) * hs;
+        if (wp == B1U_WPN_STAFF) { half = 0; th = 0; }
+        if (half > 0) {
+            int px = cg2(b, OP_(MUL), ey, cg2(b, OP_(MUL), D->k, C(-half)));
+            int py = cg2(b, OP_(MUL), ex, cg2(b, OP_(MUL), D->k, C(half)));
+            int ax = cg2(b, OP_(SUB), d2x(f, WG), px), ay = cg2(b, OP_(SUB), d2y(f, WG), py);
+            int bx_ = cg2(b, OP_(ADD), d2x(f, WG), px), by_ = cg2(b, OP_(ADD), d2y(f, WG), py);
+            int qx, qy;
+            int d = dseg2(D, ax, ay, bx_, by_, th, th, &qx, &qy);
+            D->metal = 1.0f;
+            dlay(D, d, wp == B1U_WPN_BEAM ? dark : fit, qx, qy, th * 2.0f, 0.9f);
+            FREE(px, py, ax, ay, bx_, by_, d);
+        }
+        if (wp == B1U_WPN_SWORD) {
+            /* the pommel */
+            int qx, qy;
+            int d = ddisc(D, WB, 0.02f * hs, 0, 0, &qx, &qy);
+            dlay(D, d, fit, qx, qy, 0.02f * hs, 0.9f);
+        }
+        SCOPE_END
+    }
+    FREE(ex, ey);
+    SCOPE_END
+    D->metal = metal0;
+}
+
 /* the robot's palette: plates (main, trim, secondary), the frame, the light of its eyes */
 typedef struct { float main[3], trim[3], sec[3], frame[3], dark[3], glow[3]; } rsty;
 
@@ -3199,6 +3392,9 @@ static void rob_arms(fdr *D, const fsty *S, const rsty *R, int tcov) {
     float Lm = S->Lm, G = S->G;
     int zf = cg2(b, OP_(SUB), djz(D, 7), djz(D, 4));
     cg_op(b, OP_(SSTEP), zf, C(0.0f), C(0.05f), zf);
+    D->metal = 0.0f;
+    arms_weapon(D, S, zf, tcov);
+    D->metal = 1.0f;
     for (int side = 0; side < 2; side++) {
         int sh = side ? 7 : 4, el = side ? 8 : 5, ha = side ? 9 : 6;
         int fist = DP(side ? B1U_FP_FISTR : B1U_FP_FISTL);
@@ -3550,6 +3746,72 @@ static void fig_robot(fdr *D, const fsty *S) {
     cg_f(b, tcov);
     rob_head(D, S, &R);
     D->metal = 0.0f;
+}
+
+static int blade_held(int w);
+
+/* A cut's slash, as anime draws one: a white crescent along the path the blade's tip swept,
+ * broad behind the blade and running out to a point, edged in pale blue, over everything.
+ * Only while the blade moves fast (the trail's strength); tiles it does not reach skip it. */
+static void gen_slash(pctx *P, int f) {
+    b1u_pb *b = P->b;
+    const int tb = B1U_R3_TRAIL + f * B1U_R3_TRAILSZ;
+    SCOPE_BEGIN
+    P->sx = cg1(b, OP_(ATTR), B1U_ATTR_SX);
+    P->sy = cg1(b, OP_(ATTR), B1U_ATTR_SY);
+    int st = cg_u(tb + 12), wd = cg_u(tb + 13);
+    int on = cg2(b, OP_(GT), st, C(0.02f));
+    int skip = b1u_pb_label(b);
+    b1u_pb_jmp(b, OP_(JNONE), on, skip);
+    int d = cg1(b, OP_(MOV), C(1e9f)), fade = cg1(b, OP_(MOV), C(0.0f));
+    const int n = B1U_R3_TRAILPTS;
+    for (int k = 0; k + 1 < n; k++) {
+        SCOPE_BEGIN
+        int ax = cg_u(tb + k * 2), ay = cg_u(tb + k * 2 + 1), bx_ = cg_u(tb + k * 2 + 2), by_ = cg_u(tb + k * 2 + 3);
+        int pax = cg2(b, OP_(SUB), P->sx, ax), pay = cg2(b, OP_(SUB), P->sy, ay);
+        int ex = cg2(b, OP_(SUB), bx_, ax), ey = cg2(b, OP_(SUB), by_, ay);
+        int h = cg2(b, OP_(MUL), pax, ex);
+        cg_op(b, OP_(MAD), h, pay, ey, h);
+        int l2 = cg2(b, OP_(MUL), ex, ex);
+        cg_op(b, OP_(MAD), l2, ey, ey, l2);
+        cg_op(b, OP_(MAX), l2, l2, C(1e-9f), 0);
+        cgi2(b, OP_(DIV), h, l2);
+        cg_op(b, OP_(SAT), h, h, 0, 0);
+        cg_op(b, OP_(MAD), pax, ex, cg1(b, OP_(NEG), h), pax);
+        cg_op(b, OP_(MAD), pay, ey, cg1(b, OP_(NEG), h), pay);
+        int dk = cg2(b, OP_(LEN2), pax, pay);
+        /* along the path, 0 at the blade .. 1 at the oldest point: the crescent thins to a point */
+        int u = cg3(b, OP_(MAD), h, C(1.0f / (n - 1)), C((float)k / (n - 1)));
+        int r = cg2(b, OP_(SUB), C(1.0f), u);
+        cg_op(b, OP_(POW), r, r, C(0.6f), 0);
+        cgi2(b, OP_(MUL), r, wd);
+        cgi2(b, OP_(SUB), dk, r);
+        int closer = cg2(b, OP_(LT), dk, d);
+        cg_op(b, OP_(SEL), fade, closer, u, fade);
+        cgi2(b, OP_(MIN), d, dk);
+        SCOPE_END
+    }
+    int aa = cg2(b, OP_(DIV), C(2.2f), cg_u(B1U_U_HEIGHT));
+    /* the body: white, fading toward the tail */
+    int in = cg2(b, OP_(DIV), d, aa);
+    cg_op(b, OP_(MAD), in, in, C(-0.5f), C(0.5f));
+    cg_op(b, OP_(SAT), in, in, 0, 0);
+    int a = cg3(b, OP_(MAD), fade, C(-0.5f), C(1.0f));
+    cgi2(b, OP_(MUL), a, st);
+    /* a soft pale-blue glow around it */
+    int g = cg2(b, OP_(DIV), d, cg2(b, OP_(MUL), wd, C(1.6f)));
+    cg_op(b, OP_(SSTEP), g, C(1.0f), C(0.0f), g);
+    cgi2(b, OP_(MUL), g, g);
+    cgi2(b, OP_(MUL), g, C(0.45f));
+    cgi2(b, OP_(MUL), g, a);
+    V3 gc = {cg1(b, OP_(MOV), C(0.62f)), cg1(b, OP_(MOV), C(0.84f)), cg1(b, OP_(MOV), C(1.0f))};
+    acc_over(b, g, gc);
+    cgi2(b, OP_(MUL), in, a);
+    cgi2(b, OP_(MUL), in, C(0.92f));
+    V3 wc = {cg1(b, OP_(MOV), C(0.97f)), cg1(b, OP_(MOV), C(0.99f)), cg1(b, OP_(MOV), C(1.0f))};
+    acc_over(b, in, wc);
+    b1u_pb_place(b, skip);
+    SCOPE_END
 }
 
 static void gen_figures_drawn(pctx *P) {
@@ -5902,6 +6164,14 @@ int b1u_compile_paint(const b1u_scene *s, b1u_program *out, char *err, size_t er
         build_forest(&P);
         gen_forest(&P);
     }
+    /* a fight's slashes go over the finished scene (the layers painted after the characters
+     * would otherwise cover them where the world behind is far) */
+    if (s->nfigures == 2 && s->fig_mode == 0)
+        for (int f = 0; f < 2; f++)
+            if (blade_held(s->figs[f].weapon)) {
+                pb.regs_used = 0;
+                gen_slash(&P, f);
+            }
     b1u_pb_op(&pb, OP_(BARRIER), 0, 0, 0, 0);
     pb.regs_used = 0;
     gen_post(&P, P.pp.letterbox > 0.5f);
@@ -5957,6 +6227,7 @@ static void project_figures(const b1u_scene *s, float *U) {
 static void stage_fight(const b1u_scene *s, float *U, float t, float cx, float cz) {
     b1u_choreo ch; /* planned as the audio plans it, so every contact sound lands on its hit */
     b1u_choreo_plan(&ch, s->seed, s->duration > 0 ? s->duration : 10.0f, s->music_energy / 3.0f, s->arena_center);
+    for (int f = 0; f < 2; f++) ch.armed[f] = s->figs[f].weapon; /* the painter draws what they hold */
     float J[2][16][3], cen[3], th, pd;
     b1u_choreo_pose(&ch, t, J, cen, &th, &pd);
     float a = -th + 0.45f + 0.12f * sinf(t * 0.23f);
@@ -5972,6 +6243,69 @@ static void stage_fight(const b1u_scene *s, float *U, float t, float cx, float c
             o[1] = J[f][j][1] * hs;
             o[2] = cz + x * sa + z * ca;
         }
+    }
+}
+
+static int blade_held(int w) { return w > B1U_WPN_NONE && w != B1U_WPN_STAFF && w < B1U_WPN_COUNT; }
+
+/* The slash: where each armed fighter's blade tip has been over the last eighth of a second,
+ * on the screen of this frame's camera, and how fast it went (B1U_R3_TRAIL: 6 points from now
+ * back, strength, width). The pair is staged at each earlier time about the same centre. */
+static void slash_trails(const b1u_scene *s, float *U, float t, float cx, float cz) {
+    for (int f = 0; f < 2; f++) U[B1U_R3_TRAIL + f * B1U_R3_TRAILSZ + 12] = 0;
+    if (!(blade_held(s->figs[0].weapon) || blade_held(s->figs[1].weapon))) return;
+    /* only a cut's swing leaves a slash (not its wind-up or its return): the trail starts no
+     * earlier than the swing, and fades through the follow-through */
+    float ts[2] = {t, t}, gain[2] = {0, 0}, et0[2] = {0, 0}, edur[2] = {1, 1};
+    {
+        b1u_choreo ch;
+        b1u_choreo_plan(&ch, s->seed, s->duration > 0 ? s->duration : 10.0f, s->music_energy / 3.0f, s->arena_center);
+        for (int i = 0; i < ch.nev; i++) {
+            const b1u_cevent *e = &ch.ev[i];
+            int cut = e->type <= B1U_ACT_UPPER || e->type == B1U_ACT_ELBOW;
+            if (!cut || e->who > 1 || t < e->t0 || t > e->t0 + e->dur) continue;
+            float s0 = e->t0 + 0.28f * e->dur, s1 = e->t0 + 0.58f * e->dur;
+            if (t <= s0) continue;
+            float g = 1.0f - b1u_smoothstep(s1, s1 + 0.14f * e->dur, t);
+            if (e->type == B1U_ACT_JAB) g *= 0.6f; /* a thrust: a short straight streak */
+            if (g > gain[e->who]) { gain[e->who] = g; ts[e->who] = s0; et0[e->who] = e->t0; edur[e->who] = e->dur; }
+        }
+    }
+    float Uk[B1U_NUNIFORM], tip[2][B1U_R3_TRAILPTS][3];
+    for (int f = 0; f < 2; f++) {
+        if (!blade_held(s->figs[f].weapon) || gain[f] <= 0) continue;
+        /* the whole swing so far, sampled evenly along its eased progress (the choreography's
+         * cubic ease-in-out), so the points spread evenly along the arc */
+        float xn = b1u_clampf(((t - et0[f]) / edur[f] - 0.28f) / 0.3f, 0.0f, 1.0f);
+        float yn = xn < 0.5f ? 4 * xn * xn * xn : 1 - powf(-2 * xn + 2, 3) / 2;
+        for (int k = 0; k < B1U_R3_TRAILPTS; k++) {
+            float y = yn * (1.0f - (float)k / (B1U_R3_TRAILPTS - 1));
+            float x = y < 0.5f ? cbrtf(y / 4) : 1 - cbrtf(2 * (1 - y)) / 2;
+            float tk = k == 0 ? t : fmaxf(et0[f] + edur[f] * (0.28f + 0.3f * x), ts[f]);
+            memcpy(Uk, U, sizeof Uk);
+            stage_fight(s, Uk, tk, cx, cz);
+            b1u_fig_build(s, Uk, tk);
+            memcpy(tip[f][k], &Uk[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FP_WPNT * 3], sizeof tip[f][k]);
+        }
+    }
+    float ccx = U[B1U_U_CAMX], ccy = U[B1U_U_CAMY], ccz = U[B1U_U_CAMZ], fo = U[PU_FOCAL], hz = U[PU_HZ];
+    for (int f = 0; f < 2; f++) {
+        if (!blade_held(s->figs[f].weapon) || gain[f] <= 0) continue;
+        float *T = &U[B1U_R3_TRAIL + f * B1U_R3_TRAILSZ], path = 0;
+        for (int k = 0; k < B1U_R3_TRAILPTS; k++) {
+            float z = tip[f][k][2] - ccz;
+            if (z < 0.2f) z = 0.2f;
+            T[k * 2] = fo * (tip[f][k][0] - ccx) / z;
+            T[k * 2 + 1] = fo * (tip[f][k][1] - ccy) / z + hz;
+            if (k) {
+                float dx = tip[f][k][0] - tip[f][k - 1][0], dy = tip[f][k][1] - tip[f][k - 1][1], dz = tip[f][k][2] - tip[f][k - 1][2];
+                path += sqrtf(dx * dx + dy * dy + dz * dz);
+            }
+        }
+        float hs = s->figs[f].height > 0 ? s->figs[f].height / 1.75f : 1.0f;
+        /* a slash as long as the swing has gone, fully drawn once it is 40 cm long */
+        T[12] = gain[f] * b1u_smoothstep(0.05f, 0.4f, path);
+        T[13] = U[B1U_R3_FIG2D + f * B1U_FIG2D_SZ + B1U_FIG2D_NPT * 2] * 0.05f * hs;
     }
 }
 
@@ -6001,6 +6335,7 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
     U[B1U_U_FRAME] = (float)frame;
     float spd = s->cam_speed > 0 ? s->cam_speed : 1.0f;
     const int fight = s->nfigures == 2 && s->fig_mode == 0;
+    float hall_fz = 0;
     if (s->paint_tmpl == B1U_PT_CORRIDOR) {
         /* slow push down the hall */
         U[B1U_U_CAMX] = -0.43f + 0.05f * sinf(t * 0.3f);
@@ -6017,6 +6352,7 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             U[PU_FOCAL] = 1.35f;
             if (fight) {
                 stage_fight(s, U, t, 0.2f, U[B1U_U_CAMZ] + 2.6f);
+                hall_fz = U[B1U_U_CAMZ] + 2.6f;
             } else {
                 for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
                     float root[3] = {fg ? 0.85f : -0.1f, 0, U[B1U_U_CAMZ] + 2.8f + fg * 0.9f}, J[16][3];
@@ -6037,6 +6373,7 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             frame_close(s, U, t);
             b1u_fig_build(s, U, t);
             project_figures(s, U);
+            if (fight) slash_trails(s, U, t, 0.2f, hall_fz);
         }
     } else {
         /* slow dolly along the path with a breathing sway */
@@ -6062,6 +6399,7 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             stage_fight(s, U, t, x, z);
             b1u_fig_build(s, U, t);
             project_figures(s, U);
+            slash_trails(s, U, t, x, z);
         } else if (s->nfigures > 0) {
             /* characters on the path: standing three-quarter to the camera, or walking toward
              * it while the camera tracks back */

@@ -28,6 +28,7 @@ static const char *const mode_names[] = {"3d", "motion", "paint"};
 static const char *const finish_names[] = {"none", "oil", "sketch", "graphite", "film"};
 static const char *const biome_names[] = {"glade", "forest", "meadow", "shore"};
 static const char *const season_names[] = {"summer", "spring", "autumn", "winter"};
+static const char *const wpn_names[] = {"none", "katana", "sword", "dagger", "spear", "staff", "beam"};
 
 #define NN(a) a, (int)(sizeof a / sizeof a[0])
 #define SF(field, type, n) {#field, type, offsetof(b1u_scene, field), n, NULL, 0}
@@ -81,7 +82,8 @@ static const fdesc fig_fields[] = {GF(skin, F_FLOAT, 3), GF(cloth, F_FLOAT, 3), 
                                    GF(girth, F_FLOAT, 1), GF(hair_style, F_INT, 1), GF(hair_len, F_FLOAT, 1), GF(ears, F_INT, 1),
                                    GF(horns, F_INT, 1), GF(horn_len, F_FLOAT, 1), GF(tail, F_FLOAT, 1), GF(eye_size, F_FLOAT, 1),
                                    GF(brow, F_FLOAT, 1), GF(eye_color, F_FLOAT, 3), GF(ngarm, F_INT, 1),
-                                   GF(garm, F_FLOAT, B1U_MAX_GARM * B1U_GARM_FLOATS), GF(fem, F_INT, 1), GF(outfit, F_INT, 1)};
+                                   GF(garm, F_FLOAT, B1U_MAX_GARM * B1U_GARM_FLOATS), GF(fem, F_INT, 1), GF(outfit, F_INT, 1),
+                                   {"weapon", F_INT, offsetof(b1u_figure_look, weapon), 1, NN(wpn_names)}};
 
 #define NF(a) ((int)(sizeof a / sizeof a[0]))
 

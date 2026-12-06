@@ -349,6 +349,44 @@ static size_t sfx_impact(float *o, int rate, int kind, b1u_rng *r) {
     return n;
 }
 
+/* a blade's sounds: kind 0 steel meeting steel (a block or a parry rings: inharmonic partials
+ * over a sharp transient), 1 a cut that lands (a hiss and a bite; on a machine it also rings),
+ * 2 a cut through the air (a high, quick swish) */
+static size_t sfx_blade(float *o, int rate, int kind, int metal, b1u_rng *r) {
+    const int ring = kind == 0 || metal;
+    size_t n = (size_t)(rate * (kind == 2 ? 0.24f : ring ? 1.1f : 0.4f));
+    biquad bp, hp;
+    memset(&bp, 0, sizeof bp);
+    memset(&hp, 0, sizeof hp);
+    bq_set(&hp, 1, (float)rate, 3000.0f, 0.7f);
+    static const float part[5] = {1.0f, 2.32f, 3.86f, 5.4f, 8.12f}, amp[5] = {0.5f, 0.42f, 0.33f, 0.22f, 0.14f},
+                       dec[5] = {3.2f, 4.5f, 6.5f, 9.0f, 14.0f};
+    float f0 = b1u_rng_range(r, 620.0f, 880.0f), ph[5] = {0, 0, 0, 0, 0};
+    for (size_t i = 0; i < n; i++) {
+        float t = (float)i / rate;
+        float nz = (float)b1u_rng_unit(r) * 2 - 1;
+        float v = 0;
+        if (kind == 2) {
+            if ((i & 15) == 0) bq_set(&bp, 2, (float)rate, 1500.0f + 5000.0f * b1u_smoothstep(0.0f, 0.12f, t), 2.0f);
+            v = bq_run(&bp, nz) * sinf(B1U_PI * fminf(t / 0.22f, 1.0f)) * 1.3f;
+        } else {
+            if (ring)
+                for (int k = 0; k < 5; k++) {
+                    ph[k] += TAU * f0 * part[k] / rate;
+                    if (ph[k] > TAU) ph[k] -= TAU;
+                    v += sinf(ph[k]) * amp[k] * expf(-t * dec[k] * (kind == 1 ? 1.6f : 1.0f));
+                }
+            v += bq_run(&hp, nz) * expf(-t * 70.0f) * 0.9f;
+            if (kind == 1) {
+                if ((i & 15) == 0) bq_set(&bp, 2, (float)rate, 2600.0f + 1800.0f * expf(-t * 20.0f), 1.2f);
+                v += bq_run(&bp, nz) * expf(-t * 14.0f) * 0.9f;
+            }
+        }
+        o[i] = v;
+    }
+    return n;
+}
+
 static size_t sfx_step(float *o, int rate, b1u_rng *r) {
     size_t n = (size_t)(rate * 0.12f);
     biquad lp;
@@ -487,11 +525,35 @@ int b1u_audio_render(const b1u_scene *s, float duration, int rate, b1u_audio *ou
             const b1u_contact *c = &ch.contact[i];
             if (c->t < 0 || c->t >= duration) continue;
             int kind = c->kind == B1U_CONTACT_HIT ? 1 : (c->kind == B1U_CONTACT_MISS ? 2 : (c->kind == B1U_CONTACT_PARRY ? 3 : 0));
+            float pan = c->attacker ? 0.25f : -0.25f;
+            /* a cut with a blade (the hand attacks of an armed fighter): it swishes, bites, or
+             * rings on a blade or a machine that stops it */
+            const int aw = s->figs[c->attacker].weapon, dw = s->figs[1 - c->attacker].weapon;
+            const int hand = c->action <= B1U_ACT_UPPER || c->action == B1U_ACT_ELBOW;
+            if (hand && aw > B1U_WPN_NONE && aw != B1U_WPN_DAGGER && aw != B1U_WPN_STAFF) {
+                int metal = s->figs[1 - c->attacker].outfit == B1U_OUTFIT_ROBOT;
+                int steel = dw > B1U_WPN_NONE || metal;
+                if (kind == 0 || kind == 3) {
+                    if (steel) {
+                        float t0 = c->t;
+                        size_t n = sfx_blade(tmp, rate, 0, metal, &r);
+                        mix_add(&m, (size_t)(t0 * rate), tmp, n, 0.55f, pan);
+                        mix_add(&rv, (size_t)(t0 * rate), tmp, n, 0.3f, 0);
+                        continue;
+                    }
+                } else {
+                    float t0 = c->t - (kind == 2 ? 0.1f : 0.0f);
+                    if (t0 < 0) t0 = 0;
+                    size_t n = sfx_blade(tmp, rate, kind, metal, &r);
+                    mix_add(&m, (size_t)(t0 * rate), tmp, n, kind == 1 ? 0.8f : 0.5f, pan);
+                    mix_add(&rv, (size_t)(t0 * rate), tmp, n, 0.2f, 0);
+                    continue;
+                }
+            }
             float lead = kind == 2 ? 0.16f : 0.0f;
             float t0 = c->t - lead;
             if (t0 < 0) t0 = 0;
             size_t n = sfx_impact(tmp, rate, kind, &r);
-            float pan = c->attacker ? 0.25f : -0.25f;
             mix_add(&m, (size_t)(t0 * rate), tmp, n, kind == 1 ? 0.9f : 0.6f, pan);
             mix_add(&rv, (size_t)(t0 * rate), tmp, n, 0.15f, 0);
         }

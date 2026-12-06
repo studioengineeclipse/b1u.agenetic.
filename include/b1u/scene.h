@@ -89,6 +89,9 @@ enum { B1U_GARM_NONE = 0, B1U_GARM_JACKET, B1U_GARM_ROBE, B1U_GARM_PANTS, B1U_GA
 /* whole outfits the drawn characters know (the garments still carry the colours) */
 enum { B1U_OUTFIT_NONE = 0, B1U_OUTFIT_SAILOR /* sailor-collar school uniform */, B1U_OUTFIT_GAKURAN /* standing-collar school uniform */,
        B1U_OUTFIT_ROBOT /* a machine: armour plates over a dark frame, a visor head, glowing eyes */, B1U_OUTFIT_COUNT };
+/* what a character holds in its right hand (a katana or a spear two-handed in a fight) */
+enum { B1U_WPN_NONE = 0, B1U_WPN_KATANA /* curved, a round guard, a wrapped grip */, B1U_WPN_SWORD /* straight, a cross guard */,
+       B1U_WPN_DAGGER, B1U_WPN_SPEAR, B1U_WPN_STAFF, B1U_WPN_BEAM /* a hilt and a blade of light */, B1U_WPN_COUNT };
 enum { B1U_CPAT_SOLID = 0, B1U_CPAT_STRIPES, B1U_CPAT_KOI, B1U_CPAT_CHECK, B1U_CPAT_DOTS, B1U_CPAT_WAVES, B1U_CPAT_COUNT };
 #define B1U_MAX_GARM 6
 /* one garment; all floats so a whole outfit serialises as one numeric field */
@@ -119,6 +122,7 @@ typedef struct {
     b1u_garment garm[B1U_MAX_GARM]; /* inner to outer */
     int fem;             /* build: 1 feminine, 2 masculine, 0 unrecorded (read from the outfit) */
     int outfit;          /* B1U_OUTFIT_* */
+    int weapon;          /* B1U_WPN_* held in the right hand */
 } b1u_figure_look;
 
 typedef struct {
@@ -229,7 +233,10 @@ enum { B1U_FP_FISTL, B1U_FP_FISTR, B1U_FP_TOEL, B1U_FP_TOER, B1U_FP_SLVL, B1U_FP
        B1U_FP_TAILL, B1U_FP_TAILR, B1U_FP_KNOT, B1U_FP_PHEML, B1U_FP_PHEMR, B1U_FP_HEELL, B1U_FP_HEELR, B1U_FP_HAIR,
        B1U_FP_CHIN, B1U_FP_ROBEHEM, B1U_FP_SKIRTHEM, B1U_FP_CAPETOP, B1U_FP_CAPEBOT, B1U_FP_EARBL, B1U_FP_EARBR,
        B1U_FP_EARTL, B1U_FP_EARTR, B1U_FP_HORNBL, B1U_FP_HORNBR, B1U_FP_HORNTL, B1U_FP_HORNTR, B1U_FP_TAIL0,
-       B1U_FP_TAIL1, B1U_FP_TAIL2, B1U_FP_TAIL3, B1U_FP_COUNT };
+       B1U_FP_TAIL1, B1U_FP_TAIL2, B1U_FP_TAIL3,
+       /* the held weapon: the grip's butt, the guard, the blade's middle (bowed toward the edge
+        * on a curved blade) and the tip; all at the right fist when the figure holds nothing */
+       B1U_FP_WPNB, B1U_FP_WPNG, B1U_FP_WPNM, B1U_FP_WPNT, B1U_FP_COUNT };
 /* body frames: facing, side, head up, body up (unit vectors) */
 enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_BOUND /* centre */,
        B1U_FF_BRAD /* x: whole-figure radius */, B1U_FF_HEADFACE /* where the face looks (may turn from the body) */,

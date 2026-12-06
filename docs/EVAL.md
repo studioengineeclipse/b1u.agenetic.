@@ -645,6 +645,81 @@ The gate has no robot case of its own. The unit suite covers robots:
 `ref-hallway` was not re-blessed. Its numbers equal the previous run's, and round 5 of the hall
 is still open.
 
+## Held weapons: the fight guides changed again
+
+**The guide changed.** Every fight case prompts "a girl with a sword fights a robot". "Sword"
+was not a bound word, so the girl held nothing. She now holds a katana in both hands. Her
+punches become cuts, each swing leaves a slash, and the pair stands farther apart (see the
+README's "Weapons"). Binding the word also changed the prompt's world. An unbound word
+perturbs the seed, and "sword" no longer does, so the sunlit autumn grove became a night forest
+with autumn foliage. The six other cases stay **IDENTICAL**.
+
+To separate the two changes, a variant binary bound the word but drew no weapon (`new world,
+no weapon` below). It was built only for this measurement and is not in the tree.
+
+| measure | case | baseline (old world) | new world, no weapon | new world + sword (blessed) |
+|---|---|---|---|---|
+| flicker median | `fight-360` | 5.81 | 6.15 | 4.34 |
+| | `fight-learn` | 5.42 | 4.09 | 4.35 |
+| | `fight-learn-fill` | 5.46 | 4.29 | 4.59 |
+| flicker mean | `fight-360` | 8.99 | 7.39 | 5.07 |
+| | `fight-learn` | 9.15 | 4.63 | 5.08 |
+| | `fight-learn-fill` | 8.85 | 4.93 | 5.41 |
+| flicker max | `fight-360` | 34.44 | 28.11 | 16.02 |
+| | `fight-learn` | 36.43 | 14.41 | 16.07 |
+| | `fight-learn-fill` | 34.16 | 16.21 | 17.38 |
+| jumps | `fight-360` | 11 | 2 | 0 |
+| | `fight-learn` | 12 | 0 | 0 |
+| | `fight-learn-fill` | 12 | 0 | 0 |
+| patch error | `fight-360` | 0.0135 | 0.0132 | 0.0080 |
+| | `fight-learn` | 0.0138 | 0.0108 | 0.0081 |
+| | `fight-learn-fill` | 0.0106 | 0.0097 | 0.0072 |
+| coherence | `fight-360` | 42.5 | 40.4 | 39.5 |
+| | `fight-learn` | 42.4 | 40.3 | 40.1 |
+| | `fight-learn-fill` | 42.5 | 41.1 | 40.3 |
+| coherence among detail | `fight-360` | 46.6 | 45.8 | 40.5 |
+| | `fight-learn` | 46.5 | 45.6 | 42.4 |
+| | `fight-learn-fill` | 47.2 | 46.2 | 42.0 |
+| layout | `fight-360` | 31.57 | 24.53 | 19.06 |
+| | `fight-learn` | 29.14 | 32.59 | 20.04 |
+| | `fight-learn-fill` | 25.66 | 28.00 | 14.64 |
+
+What each change did:
+- **The new world alone** steadied the real-footage corpus. On `fight-learn` and `fight-learn-fill`, jumps fall from 12 to 0 and mean flicker roughly halves. Patch error falls 22% and 9%, and layout rises 2.3–3.5 points. Coherence falls 1.4–2.1 points on all three cases, and `fight-360` loses 7 points of layout.
+- **The sword** lowers patch error by a further 25–39% on every case. On `fight-360` it also cuts median flicker from 6.15 to 4.34 and jumps from 2 to 0. It costs 3.2–5.3 points of coherence among detail and 5–13 points of layout. On the real-footage corpus, median flicker rises 0.26–0.30, still well below the old baseline.
+
+Against the old baseline:
+- **Steadier on every case.**
+  - Jumps fall from 11–12 to 0.
+  - Median flicker falls from 5.4–5.8 to 4.3–4.6.
+  - Mean flicker falls from about 9 to about 5.
+  - Flicker max falls from about 35 to 16–17.
+- **Patch error falls 32–41%.**
+- **Worse:**
+  - Coherence falls 2.2–3.0 points.
+  - Coherence among detail falls 4.1–6.1 points.
+  - Layout falls 9.1–12.5 points.
+
+**Why layout falls.** In both new-world runs, SYNTH's first frame is a corpus close-up from the
+user's mecha clip that shares none of the guide's composition. With the sword it is a close-up
+of hair. Without it, it is a full-body mecha, which scores higher. Which corpus frame a
+character slot takes depends on the guide's figure pixels, and the sword and the wider stance
+change those pixels. The fault is the same open character-slot work (task 29) noted at the
+robot blessing.
+
+**Why coherence among detail falls: not measured.** One plausible cause is that the blade and
+the slash are thin, bright detail that no corpus frame contains, but no run here tests that.
+
+**Timing.** `fight-360` took 120 s, against 105 s at the last blessing. The other two cases
+took 117 s and 123 s, against 117 s and 114 s. The new timings were blessed as measured.
+
+**A fault this world exposed.** In the new world the girl's head is drawn as a blank pale disc,
+with or without the sword. The no-weapon variant draws it the same way. The fault lies in how
+this character is drawn, not in the weapon. It was not fixed in this round.
+
+`ref-hallway` still reports the regression it reported before this change, with the same digest
+as the previous run. Round 5 of the hall is still open.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

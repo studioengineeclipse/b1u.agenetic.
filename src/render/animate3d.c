@@ -95,6 +95,46 @@ void b1u_fig_build(const b1u_scene *s, float *U, float t) {
             else { u2 = (sl - 0.5f) * 1.7f; for (int a = 0; a < 3; a++) { a0[a] = J[el][a]; a1[a] = J[ha][a]; } }
             SETP(l ? B1U_FP_SLVR : B1U_FP_SLVL, a0[0] + (a1[0] - a0[0]) * u2, a0[1] + (a1[1] - a0[1]) * u2, a0[2] + (a1[2] - a0[2]) * u2);
         }
+        /* the held weapon, in the right fist. With both hands on the grip (a fight's guard and
+         * cuts) the blade runs from the left hand through the right; held in one hand it leans
+         * forward from the forearm, so a lowered sword points ahead of the feet. The edge
+         * faces the forearm's side of the blade, and a katana bows toward it. */
+        {
+            const int wp = s->figs[fg].weapon;
+            const float *fr = &O[B1U_FP_FISTR * 3];
+            float d[3] = {J[9][0] - J[8][0], J[9][1] - J[8][1], J[9][2] - J[8][2]};
+            norm3(d);
+            float w1[3] = {d[0] + f[0], d[1], d[2] + f[2]}, w2[3] = {J[9][0] - J[6][0], J[9][1] - J[6][1], J[9][2] - J[6][2]};
+            float hd = sqrtf(w2[0] * w2[0] + w2[1] * w2[1] + w2[2] * w2[2]) / hs;
+            norm3(w1);
+            norm3(w2);
+            float two = b1u_smoothstep(0.0f, 1.0f, (0.34f - hd) / 0.1f);
+            if (wp == B1U_WPN_SPEAR || wp == B1U_WPN_STAFF) two = b1u_smoothstep(0.0f, 1.0f, (0.62f - hd) / 0.14f);
+            if (wp == B1U_WPN_DAGGER || !(s->nfigures == 2 && s->fig_mode == 0)) two = 0; /* both hands only in a fight's guard */
+            float w[3] = {w1[0] + (w2[0] - w1[0]) * two, w1[1] + (w2[1] - w1[1]) * two, w1[2] + (w2[2] - w1[2]) * two};
+            norm3(w);
+            float dw = d[0] * w[0] + d[1] * w[1] + d[2] * w[2];
+            float e[3] = {d[0] - w[0] * dw, d[1] - w[1] * dw, d[2] - w[2] * dw};
+            if (e[0] * e[0] + e[1] * e[1] + e[2] * e[2] < 1e-6f) { e[0] = 0; e[1] = -1; e[2] = 0; }
+            norm3(e);
+            /* grip below the fist, guard above it, blade length, bow */
+            float gb = 0, gg = 0, bl = 0, bm = 0.5f, bow = 0;
+            switch (wp) {
+            case B1U_WPN_KATANA: gb = 0.19f; gg = 0.06f; bl = 0.72f; bow = 0.022f; break;
+            case B1U_WPN_SWORD: gb = 0.12f; gg = 0.06f; bl = 0.8f; break;
+            case B1U_WPN_DAGGER: gb = 0.06f; gg = 0.05f; bl = 0.26f; break;
+            case B1U_WPN_SPEAR: gb = 1.0f; gg = 0.78f; bl = 0.3f; bm = 0.3f; break;
+            case B1U_WPN_STAFF: gb = 0.9f; gg = 0.7f; bl = 0.0f; break;
+            case B1U_WPN_BEAM: gb = 0.14f; gg = 0.07f; bl = 0.95f; break;
+            default: break;
+            }
+            gb *= hs, gg *= hs, bl *= hs, bow *= hs;
+            SETP(B1U_FP_WPNB, fr[0] - w[0] * gb, fr[1] - w[1] * gb, fr[2] - w[2] * gb);
+            float g3[3] = {fr[0] + w[0] * gg, fr[1] + w[1] * gg, fr[2] + w[2] * gg};
+            SETP(B1U_FP_WPNG, g3[0], g3[1], g3[2]);
+            SETP(B1U_FP_WPNM, g3[0] + w[0] * bl * bm + e[0] * bow, g3[1] + w[1] * bl * bm + e[1] * bow, g3[2] + w[2] * bl * bm + e[2] * bow);
+            SETP(B1U_FP_WPNT, g3[0] + w[0] * bl, g3[1] + w[1] * bl, g3[2] + w[2] * bl);
+        }
         /* feet: heel and toe around the ground joint; trouser hems above the ankle */
         for (int l = 0; l < 2; l++) {
             int kn = l ? 14 : 11, ft = l ? 15 : 12;

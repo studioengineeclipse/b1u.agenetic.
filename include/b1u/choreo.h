@@ -51,6 +51,11 @@ typedef struct {
     float theta0;
     float base[3];
     float duration;
+    /* what each fighter holds (B1U_WPN_*, 0 bare-handed); the caller sets it after planning.
+     * A blade or a pole is held two-handed: the hand attacks become cuts and thrusts, blocks
+     * and parries meet with the blade, and the pair stands farther apart (a bare-handed
+     * fighter steps in to strike). The plan itself, and so every contact's time, is the same. */
+    int armed[2];
 } b1u_choreo;
 
 void b1u_choreo_plan(b1u_choreo *c, uint64_t seed, float duration, float energy, const float arena[3]);

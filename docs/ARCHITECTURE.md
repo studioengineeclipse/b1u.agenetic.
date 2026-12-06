@@ -87,6 +87,26 @@ instead, from the same joints:
 - `dglow` paints a light (eyes, chest core) with a bright core and a halo;
 - with `fdr.metal` set, `dlay` paints metal: a deeper shadow core and a hard specular streak.
 
+A held weapon (`b1u_figure_look.weapon`, `B1U_WPN_*`) is four derived points that
+`b1u_fig_build` puts in the right fist (`B1U_FP_WPNB`, `WPNG`, `WPNM`, `WPNT`):
+- the grip's butt, the guard, the blade's middle and the tip;
+- the middle is bowed toward the edge on a katana, the edge being the forearm's side of the blade;
+- in a fight's guard, where both hands hold it, the blade runs from the left hand through the right;
+- otherwise it leans forward from the forearm;
+- with no weapon, all four sit on the fist.
+
+`fig_weapon` paints the points before the arms, so the hands close over the grip. In the far
+hand, it is masked behind the body.
+
+`b1u_choreo.armed` makes an armed fighter hold the blade two-handed in the choreography:
+- `arm_hands` turns the hand attacks into cuts, each a wind-up, a swing through the contact pose (a quadratic through it) and a held follow-through;
+- blocks and parries are made with the blade;
+- the plan, and so every contact time the audio uses, is unchanged.
+
+The painter's host stages the pair again at five earlier times along the swing
+(`slash_trails`). It projects the blade tip into `B1U_R3_TRAIL`, and `gen_slash` paints the
+crescent after the whole scene, so layers drawn after the characters do not cover it.
+
 The hall leaves the robot fewer free registers than the forest. `dlay` keeps its shadow and ink
 temporaries in their own scopes, which holds the robot's head under the 64-register file there.
 A unit test compiles the robot in the hall to keep that true.

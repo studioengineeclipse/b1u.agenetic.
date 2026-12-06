@@ -178,7 +178,35 @@ robot talking").
 - **Colour.** A colour named just before the word colours the main plates ("a white robot"). Otherwise the seed picks a scheme: white with red and blue, gunmetal with orange, olive with tan, crimson with black, or indigo with gold. An opponent in a fight glows red or amber.
 - **Voice.** A robot's lines go through a ring modulator and are quantised, so it sounds like a machine.
 
+**Weapons.** "A girl with a sword", "a robot with a beam sword", "two girls with spears fight":
+a named weapon is drawn in the right hand of the person it follows. A plural arms both, and so
+does "a sword fight". A samurai or a swordsman carries a katana, and a knight carries a sword,
+unless the prompt arms them otherwise.
+- **Kinds.**
+  - "Sword", "katana" or "blade": a slightly curved katana, with a round guard and a dark cord-wrapped grip showing pale diamonds.
+  - "Longsword", "broadsword" or "rapier": a straight sword with a fuller, a brass cross guard and a pommel.
+  - "Dagger", "knife", "tanto" or "kunai".
+  - "Spear", "lance" or "naginata": a wooden shaft and a leaf-shaped head.
+  - "Staff" or "bo": iron caps on its ends.
+  - "Beam sword", "laser sword" or "glowing sword": a blade of light, with a white core and a halo, in a robot's eye colour, a hero's blue or an opponent's red.
+- **Painting.** The steel is painted metal with a hard highlight, and its ink line is finer than the body's.
+- **In a fight.**
+  - An armed fighter holds the blade in both hands, its point toward the opponent's throat.
+  - The punches become cuts: a thrust, a diagonal cut from the shoulder, a horizontal cut, a rising cut and an overhead cut. Each has a wind-up, a swing, and a follow-through it holds.
+  - Blocks and parries meet with the blade.
+  - The pair stands farther apart, and a bare-handed opponent steps in to strike.
+  - Each swing leaves an anime slash: a white crescent along the path of the blade's tip, broad behind the blade and fading to a point. A wind-up and a return leave none.
+- **Sound.**
+  - A cut through the air swishes.
+  - A cut that lands bites.
+  - Steel stopped by a blade or a machine rings.
+  - Every sound lands on the same contact times as a bare-handed fight.
+- **Out of a fight.** The weapon is held in one hand, leaning forward from the forearm, so a lowered sword points ahead of the feet.
+
 ```sh
+./bin/b1u video  "a girl with a sword fights a robot in a city arena anime" -d 6 --fps 30 -o sword.avi
+./bin/b1u video  "a robot with a beam sword fights a knight in a forest" -d 4 --fps 16 -o beam.gif
+./bin/b1u render "two samurai fight in a school hallway at sunset" -t 1 -o samurai.png
 ./bin/b1u render "a girl with a sword fights a robot in a city arena anime" -o robot.png
 ./bin/b1u render "close-up of a robot girl talking in a forest" -o android.png
 ./bin/b1u render "a catgirl with koi pants by a lake" -o cat.png

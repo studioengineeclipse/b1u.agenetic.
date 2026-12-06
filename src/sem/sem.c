@@ -251,6 +251,7 @@ typedef struct {
 typedef struct {
     int body, hair, ears, horns, tail, fem, archetype, brow_set, pend_pattern;
     int robot;          /* a machine: "robot", "mecha", "android" */
+    int weapon;         /* B1U_WPN_* in the hand: "with a sword", or a samurai's katana */
     float brow;
     int ngarm;
     struct { int type, pattern, has_color; float color[3]; } garm[B1U_MAX_GARM];
@@ -574,6 +575,8 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             break;
         case L_PERSON: {
             /* adjacent person nouns name one person ("samurai girl", "ninja woman") */
+            /* "two samurai", "two girls": the traits name both */
+            int many = pend_count >= 2 || (used == 1 && strcmp(norm, toks[i]) != 0);
             if (i - P->last_person_tok > 1) {
                 if (P->persons >= 1) next_subject(P, &pend_color, &pend_color2, pc); /* "a girl and a boy" */
                 P->persons += pend_count ? pend_count : 1;
@@ -594,6 +597,16 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             else if (!strcmp(norm, "monk")) h->archetype = 3;
             else if (!strcmp(norm, "wizard") || !strcmp(norm, "mage") || !strcmp(norm, "witch")) h->archetype = 4;
             else if (!strcmp(norm, "knight") || !strcmp(norm, "warrior")) h->archetype = 5;
+            /* the sword is part of who they are, unless the prompt arms them otherwise */
+            if (!h->weapon) {
+                if (!strcmp(norm, "samurai") || !strcmp(norm, "swordsman") || !strcmp(norm, "swordswoman")) h->weapon = B1U_WPN_KATANA;
+                else if (!strcmp(norm, "knight")) h->weapon = B1U_WPN_SWORD;
+            }
+            if (many && !P->subj) {
+                if (h->fem >= 0) P->ch2.fem = h->fem;
+                if (h->archetype) P->ch2.archetype = h->archetype;
+                if (h->weapon) P->ch2.weapon = h->weapon;
+            }
             break;
         }
         case L_TRAIT: {
@@ -625,6 +638,24 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
                 break;
             case 6: h->pend_pattern = (int)e->f0; break;
             case 8: h->brow = e->f0; h->brow_set = 1; break;
+            case 9: {
+                /* a weapon in the person's hand ("a girl with a sword"); a plural arms both
+                 * ("two samurai with swords"); a glowing sword is a blade of light */
+                int w = (int)e->f0;
+                if ((pend_mat == M_GLOW || pend_mat == M_NEON) && w != B1U_WPN_STAFF) {
+                    w = B1U_WPN_BEAM;
+                    pend_mat = -1;
+                }
+                h->weapon = w;
+                /* "a sword fight" arms both; "a girl with a sword fights ..." arms her */
+                const char *nx = i + 1 < nt ? toks[i + 1] : "";
+                int w0 = i - used + 1;
+                int held = (w0 >= 1 && !strcmp(toks[w0 - 1], "with")) || (w0 >= 2 && !strcmp(toks[w0 - 2], "with"));
+                int duel = !held && (!strcmp(nx, "fight") || !strcmp(nx, "fighting") || !strcmp(nx, "duel") || !strcmp(nx, "battle"));
+                if (duel || (used == 1 && (strcmp(norm, toks[i]) != 0 || !strcmp(norm, "knives") || !strcmp(norm, "staves"))))
+                    P->ch.weapon = P->ch2.weapon = w;
+                break;
+            }
             }
             break;
         }
@@ -1451,6 +1482,7 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
                                          {0.66f, 0.46f, 0.32f}, {0.46f, 0.30f, 0.21f}};
     float keep_h = L->height;
     memset(L, 0, sizeof *L);
+    L->weapon = h->weapon;
     if (h->robot) {
         gen_robot(L, h, r, idx, fight);
         return;

@@ -1,4 +1,5 @@
 #include "b1u/choreo.h"
+#include "b1u/scene.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -292,6 +293,117 @@ static void apply_action(const b1u_cevent *e, float u, body_acc *B, const f3 gua
     }
     default: break;
     }
+}
+
+/* ---- armed fighters: both hands on one weapon ---- */
+typedef struct { f3 g, w; } grip; /* the grip's centre and the blade's direction, in the fighter's frame */
+
+static f3 nrm3(f3 a) {
+    float l = len3(a);
+    return l > 1e-6f ? scl3(a, 1.0f / l) : f3m(0, 1, 0);
+}
+static grip gripm(float x, float y, float z, float wx, float wy, float wz) {
+    grip k = {f3m(x, y, z), nrm3(f3m(wx, wy, wz))};
+    return k;
+}
+static int blade_wpn(int w) { return w > 0 && w != B1U_WPN_DAGGER; }
+static int pole_wpn(int w) { return w == B1U_WPN_SPEAR || w == B1U_WPN_STAFF; }
+
+/* the guard: the blade's point toward the opponent's throat (a pole lower and longer) */
+static grip guard_grip(int wp) {
+    return pole_wpn(wp) ? gripm(0.04f, 1.04f, 0.2f, 0, 0.28f, 0.96f) : gripm(0.03f, 1.08f, 0.3f, 0, 0.62f, 0.78f);
+}
+
+/* a hand attack as a cut: the wind-up, the blade at contact, the follow-through */
+static int cut_keys(int type, float side, grip k[3]) {
+    float sd = side > 0 ? 1.0f : -1.0f;
+    switch (type) {
+    case B1U_ACT_JAB: /* thrust */
+        k[0] = gripm(0.04f, 1.1f, 0.14f, 0, 0.22f, 1);
+        k[1] = gripm(0.0f, 1.22f, 0.5f, 0, 0.06f, 1);
+        k[2] = k[1];
+        return 1;
+    case B1U_ACT_CROSS: /* diagonal cut down from the right shoulder */
+        k[0] = gripm(0.22f, 1.6f, 0.04f, 0.45f, 0.75f, -0.45f);
+        k[1] = gripm(0.04f, 1.32f, 0.44f, -0.3f, 0.2f, 0.93f);
+        k[2] = gripm(-0.2f, 0.98f, 0.34f, -0.55f, -0.45f, 0.7f);
+        return 1;
+    case B1U_ACT_HOOK: /* horizontal cut, from either side */
+        k[0] = gripm(0.3f * sd, 1.24f, 0.1f, 0.85f * sd, 0.12f, -0.5f);
+        k[1] = gripm(0.02f, 1.2f, 0.46f, 0, 0.05f, 1);
+        k[2] = gripm(-0.3f * sd, 1.18f, 0.26f, -0.9f * sd, 0.05f, 0.4f);
+        return 1;
+    case B1U_ACT_UPPER: /* rising cut */
+        k[0] = gripm(-0.18f, 0.9f, 0.26f, -0.45f, -0.55f, 0.7f);
+        k[1] = gripm(0.02f, 1.24f, 0.46f, 0.2f, 0.5f, 0.85f);
+        k[2] = gripm(0.2f, 1.62f, 0.2f, 0.4f, 0.85f, 0.3f);
+        return 1;
+    case B1U_ACT_ELBOW: /* overhead cut */
+        k[0] = gripm(0.02f, 1.76f, 0.0f, 0, 0.6f, -0.8f);
+        k[1] = gripm(0.0f, 1.44f, 0.46f, 0, 0.3f, 0.95f);
+        k[2] = gripm(0.0f, 1.0f, 0.42f, 0, -0.35f, 0.94f);
+        return 1;
+    default: return 0;
+    }
+}
+
+/* the grip along a cut at progress u: wind up, swing through the contact pose (the swing is
+ * fastest there, at the contact time), hold the follow-through, return to the guard */
+static grip cut_at(const grip k[3], grip gd, float u) {
+    const float a = 0.28f, b = 0.58f, h = 0.7f;
+    grip r;
+    if (u < a) {
+        float x = ease_io3(u / a);
+        r.g = lerp3(gd.g, k[0].g, x);
+        r.w = lerp3(gd.w, k[0].w, x);
+    } else if (u < b) {
+        float x = ease_io3((u - a) / (b - a));
+        f3 cg = sub3(scl3(k[1].g, 2.0f), scl3(add3(k[0].g, k[2].g), 0.5f));
+        f3 cw = sub3(scl3(k[1].w, 2.0f), scl3(add3(k[0].w, k[2].w), 0.5f));
+        r.g = bez3(k[0].g, cg, k[2].g, x);
+        r.w = bez3(k[0].w, cw, k[2].w, x);
+    } else if (u < h) {
+        r = k[2];
+    } else {
+        float x = ease_io3((u - h) / (1 - h));
+        r.g = lerp3(k[2].g, gd.g, x);
+        r.w = lerp3(k[2].w, gd.w, x);
+    }
+    return r;
+}
+
+/* both hands on the weapon: its grip follows the fighter's cuts and blade defences (the
+ * body still moves with every action); the right hand holds near the guard */
+static void arm_hands(const b1u_choreo *c, int fig, float t, body_acc *B) {
+    const int wp = c->armed[fig];
+    const grip gd = guard_grip(wp);
+    f3 g = gd.g, w = gd.w;
+    g.y += 0.012f * sinf(t * 4.9f + (float)fig);
+    for (int i = 0; i < c->nev; i++) {
+        const b1u_cevent *e = &c->ev[i];
+        if (e->who != fig || t < e->t0) continue;
+        float u = prog(e, t);
+        if (u >= 1) continue;
+        grip k[3], p;
+        if (cut_keys(e->type, e->side, k)) {
+            p = cut_at(k, gd, u);
+        } else if (e->type == B1U_ACT_BLOCK || e->type == B1U_ACT_PARRY) {
+            float d = def_env(u);
+            /* a block takes the blade across in front of the head; a parry turns it upright aside */
+            grip kb = e->type == B1U_ACT_BLOCK ? gripm(0.12f, 1.5f, 0.3f, -0.9f, 0.35f, 0.25f) : gripm(0.12f, 1.22f, 0.34f, 0.3f, 0.92f, 0.25f);
+            p.g = lerp3(gd.g, kb.g, d);
+            p.w = lerp3(gd.w, kb.w, d);
+        } else {
+            continue;
+        }
+        g = add3(g, sub3(p.g, gd.g));
+        w = add3(w, sub3(p.w, gd.w));
+    }
+    w = nrm3(w);
+    float hr = pole_wpn(wp) ? 0.2f : 0.05f, hl = pole_wpn(wp) ? 0.26f : 0.08f;
+    B->hand[1] = add3(g, scl3(w, hr));
+    B->hand[0] = sub3(g, scl3(w, hl));
+    B->elbow_down[0] = B->elbow_down[1] = 0.6f;
 }
 
 /* body accumulator -> 16 world-space joints (shared by fights and solo motion) */
@@ -628,7 +740,9 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
                      float *pair_dist) {
     float th = theta_at(c, t);
     f3 cen = f3m(c->base[0], c->base[1], c->base[2]);
-    float dist = 1.18f;
+    /* a blade keeps the pair apart; a bare-handed fighter steps in to strike */
+    const float reach = blade_wpn(c->armed[0]) || blade_wpn(c->armed[1]) ? 0.32f : 0.0f;
+    float dist = 1.18f + reach;
     for (int i = 0; i < c->nev; i++) {
         const b1u_cevent *e = &c->ev[i];
         if (t < e->t0) continue;
@@ -638,7 +752,7 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
             f3 dir = f3m(cosf(th0), 0, sinf(th0));
             cen = add3(cen, scl3(dir, e->side * e->amount * ease_io3(u)));
         } else if (e->who < 2 && u < 1) {
-            if (e->type < 10) dist -= e->amount * bump(u);
+            if (e->type < 10) dist -= (e->amount + (blade_wpn(c->armed[e->who]) ? 0.0f : reach)) * bump(u);
             if (e->type == B1U_ACT_STEPBACK || e->type == B1U_ACT_HITREACT) dist += e->amount * bump(u);
         }
     }
@@ -646,7 +760,7 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
     f3 rel = sub3(cen, f3m(c->base[0], c->base[1], c->base[2]));
     float rl = len3(rel);
     if (rl > 3.5f) cen = add3(f3m(c->base[0], c->base[1], c->base[2]), scl3(rel, 3.5f / rl * (1.0f + 0.15f * tanhf(rl - 3.5f))));
-    dist = b1u_clampf(dist, 0.78f, 2.2f);
+    dist = b1u_clampf(dist, 0.78f + reach * 0.5f, 2.2f + reach);
     f3 F = f3m(cosf(th), 0, sinf(th));
     for (int fig = 0; fig < 2; fig++) {
         f3 Ff = fig == 0 ? F : scl3(F, -1.0f);
@@ -673,6 +787,7 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
         /* guard breathing on the hands */
         B.hand[0].y += 0.01f * sinf(t * 5.1f + fig);
         B.hand[1].y += 0.01f * sinf(t * 4.7f + fig + 1);
+        if (blade_wpn(c->armed[fig])) arm_hands(c, fig, t, &B);
         build_joints(&B, root, Ff, Rv, joints[fig]);
     }
     if (center) {

@@ -1885,6 +1885,153 @@ static void test_robots(void) {
     free(h);
 }
 
+static void test_weapons(void) {
+    section("weapons: a sword in the hand, cuts, slashes and the ring of steel");
+    b1u_scene *s = malloc(sizeof *s), *h = malloc(sizeof *h);
+    /* words: who holds what */
+    b1u_scene_from_prompt(s, "a girl with a sword fights a robot in a city arena anime", 7);
+    CHECK(s->figs[0].weapon == B1U_WPN_KATANA && s->figs[1].weapon == B1U_WPN_NONE && !strstr(s->unbound, "sword"),
+          "the girl holds the sword, not the robot (%d, %d)", s->figs[0].weapon, s->figs[1].weapon);
+    b1u_scene_from_prompt(s, "a robot fights a girl with a sword", 7);
+    CHECK(s->figs[0].weapon == B1U_WPN_NONE && s->figs[1].weapon == B1U_WPN_KATANA, "after the second person, the sword is hers");
+    b1u_scene_from_prompt(s, "a sword fight between two girls", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_KATANA && s->figs[1].weapon == B1U_WPN_KATANA && s->figs[0].fem == 1 && s->figs[1].fem == 1,
+          "a sword fight arms both, and two girls are both girls");
+    b1u_scene_from_prompt(s, "two samurai fight in a forest", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_KATANA && s->figs[1].weapon == B1U_WPN_KATANA, "both samurai carry katanas");
+    b1u_scene_from_prompt(s, "a robot with a beam sword fights a knight", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_BEAM && s->figs[1].weapon == B1U_WPN_SWORD, "a beam sword, and a knight's sword (%d, %d)",
+          s->figs[0].weapon, s->figs[1].weapon);
+    b1u_scene_from_prompt(s, "a girl with a glowing sword in a forest", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_BEAM, "a glowing sword is a blade of light");
+    b1u_scene_from_prompt(s, "two girls with spears fight", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_SPEAR && s->figs[1].weapon == B1U_WPN_SPEAR, "spears arm both");
+    b1u_scene_from_prompt(s, "a monk with a staff walks in a forest", 1);
+    CHECK(s->nfigures == 1 && s->figs[0].weapon == B1U_WPN_STAFF, "a monk with a staff");
+    b1u_scene_from_prompt(s, "a girl in a forest", 1);
+    CHECK(s->figs[0].weapon == B1U_WPN_NONE, "no weapon unless one is named");
+    {
+        /* the scene file keeps it */
+        b1u_scene_from_prompt(s, "a robot with a beam sword fights a knight", 1);
+        b1u_buf o;
+        b1u_buf_init(&o);
+        b1u_scene_write(s, &o);
+        b1u_buf_u8(&o, 0);
+        char err[128];
+        CHECK(b1u_scene_read(h, (const char *)o.data, err, sizeof err) == 0 && h->figs[0].weapon == B1U_WPN_BEAM &&
+                  h->figs[1].weapon == B1U_WPN_SWORD && strstr((const char *)o.data, "weapon=beam"),
+              "the scene file carries the weapon by name");
+        b1u_buf_free(&o);
+    }
+    /* the choreography: an armed fighter holds the blade in both hands through the whole
+     * exchange, the pair stands farther apart, and every contact keeps its time */
+    {
+        b1u_choreo a, c;
+        float arena[3] = {0, 0, 0};
+        b1u_choreo_plan(&a, 42, 10.0f, 1.0f, arena);
+        b1u_choreo_plan(&c, 42, 10.0f, 1.0f, arena);
+        c.armed[0] = B1U_WPN_KATANA;
+        int same = a.ncontact == c.ncontact, two = 1;
+        for (int i = 0; i < a.ncontact && same; i++) same = a.contact[i].t == c.contact[i].t;
+        float da = 0, dc = 0;
+        int n = 0;
+        for (float t = 0; t < 10.0f; t += 0.05f, n++) {
+            float J[2][16][3], cen[3], th, pa, pc;
+            b1u_choreo_pose(&a, t, J, cen, &th, &pa);
+            b1u_choreo_pose(&c, t, J, cen, &th, &pc);
+            float dx = J[0][9][0] - J[0][6][0], dy = J[0][9][1] - J[0][6][1], dz = J[0][9][2] - J[0][6][2];
+            two &= sqrtf(dx * dx + dy * dy + dz * dz) < 0.25f; /* the painter holds it two-handed below 0.24 m */
+            da += pa;
+            dc += pc;
+        }
+        CHECK(same, "arming a fighter keeps every contact's time (the audio stays on the hits)");
+        CHECK(two, "the armed fighter's hands stay together on the grip");
+        CHECK(dc / n > da / n + 0.15f, "a blade keeps the pair apart (%.2f m vs %.2f m)", dc / n, da / n);
+    }
+    /* the weapon's points: in the fist, a katana's blade its length, nothing without one */
+    {
+        b1u_scene_from_prompt(s, "a girl with a sword fights a robot in a forest", 7);
+        b1u_scene_finalize(s);
+        b1u_fabric *f = b1u_fabric_new(64, 36, 4, 1);
+        b1u_animate_paint(s, f, 1.0f, 0);
+        const float *O = &f->uniforms[B1U_R3_FIGPTS];
+        const float *g = &O[B1U_FP_WPNG * 3], *tp = &O[B1U_FP_WPNT * 3], *fr = &O[B1U_FP_FISTR * 3];
+        float hs = s->figs[0].height / 1.75f;
+        float bl = sqrtf((tp[0] - g[0]) * (tp[0] - g[0]) + (tp[1] - g[1]) * (tp[1] - g[1]) + (tp[2] - g[2]) * (tp[2] - g[2]));
+        float gf = sqrtf((fr[0] - g[0]) * (fr[0] - g[0]) + (fr[1] - g[1]) * (fr[1] - g[1]) + (fr[2] - g[2]) * (fr[2] - g[2]));
+        CHECK(fabsf(bl - 0.72f * hs) < 0.01f && gf < 0.1f, "the katana's blade is %.2f m from a guard at the fist (%.2f m)", bl, gf);
+        const float *O1 = &f->uniforms[B1U_R3_FIGPTS + B1U_R3_FIGPTS_SZ];
+        CHECK(O1[B1U_FP_WPNT * 3] == O1[B1U_FP_FISTR * 3] && O1[B1U_FP_WPNT * 3 + 1] == O1[B1U_FP_FISTR * 3 + 1],
+              "the robot holds nothing");
+        /* the slash: only while a cut swings, never in the guard */
+        b1u_choreo ch;
+        b1u_choreo_plan(&ch, s->seed, s->duration, s->music_energy / 3.0f, s->arena_center);
+        int swings = 0, lit = 0, still = 0, bad = 0;
+        for (int i = 0; i < ch.nev; i++) {
+            const b1u_cevent *e = &ch.ev[i];
+            if (e->who != 0 || !(e->type == B1U_ACT_CROSS || e->type == B1U_ACT_ELBOW) || e->t0 < 0.5f || e->t0 > 8.0f) continue;
+            swings++;
+            b1u_animate_paint(s, f, e->t0 + e->dur * 0.5f, 0);
+            const float *T = &f->uniforms[B1U_R3_TRAIL];
+            lit += T[12] > 0.5f;
+            bad += !(T[13] > 0 && T[13] < 0.2f);
+            b1u_animate_paint(s, f, e->t0 + e->dur * 0.2f, 0); /* the wind-up */
+            still += T[12] == 0;
+        }
+        CHECK(swings > 0 && lit == swings && still == swings && !bad, "a slash in every swing (%d of %d), none in the wind-up (%d)",
+              lit, swings, still);
+        b1u_fabric_free(f);
+    }
+    /* drawing: compiles and verifies in the hall and the forest, the same on any thread count,
+     * and the sword is seen */
+    const char *prompts[3] = {"a robot with a beam sword fights a samurai in a school hallway", "two girls with spears fight in a forest",
+                              "a knight with a sword walks in a school hallway"};
+    char err[256];
+    for (int k = 0; k < 3; k++) {
+        b1u_scene_from_prompt(s, prompts[k], 5);
+        b1u_program prog;
+        CHECK(b1u_compile_paint(s, &prog, err, sizeof err) == 0, "compile '%s': %s", prompts[k], err);
+        CHECK(b1u_verify(&prog, B1U_ENGINE_PLANES, err, sizeof err) == 0, "verify '%s': %s", prompts[k], err);
+        b1u_program_free(&prog);
+    }
+    const int W = 160, H = 90;
+    uint8_t *a = malloc(W * H * 3), *c = malloc(W * H * 3);
+    b1u_scene_from_prompt(s, "a girl with a sword fights a robot in a forest", 7);
+    memcpy(h, s, sizeof *h);
+    h->figs[0].weapon = B1U_WPN_NONE;
+    uint8_t d1[32], d2[32];
+    for (int ti = 0; ti < 2; ti++) {
+        b1u_engine *e = b1u_engine_new(W, H, ti ? 4 : 1);
+        CHECK(b1u_engine_set_scene(e, s, err, sizeof err) == 0, "sword scene: %s", err);
+        CHECK(b1u_engine_render(e, 1.0f, 30, ti ? c : a, err, sizeof err) == 0, "render: %s", err);
+        b1u_engine_free(e);
+    }
+    b1u_sha256_oneshot(a, W * H * 3, d1);
+    b1u_sha256_oneshot(c, W * H * 3, d2);
+    CHECK(!memcmp(d1, d2, 32), "the sword fight renders the same on 1 and 4 threads");
+    {
+        b1u_engine *e = b1u_engine_new(W, H, 2);
+        CHECK(b1u_engine_set_scene(e, h, err, sizeof err) == 0, "bare scene: %s", err);
+        CHECK(b1u_engine_render(e, 1.0f, 30, c, err, sizeof err) == 0, "render: %s", err);
+        b1u_engine_free(e);
+    }
+    CHECK(memcmp(a, c, W * H * 3) != 0, "the sword changes the picture");
+    free(a);
+    free(c);
+    /* the sound: blades ring and swish where fists thudded */
+    b1u_audio va, vb;
+    memset(&va, 0, sizeof va);
+    memset(&vb, 0, sizeof vb);
+    CHECK(b1u_audio_render(s, 6.0f, 22050, &va) == 0 && b1u_audio_render(h, 6.0f, 22050, &vb) == 0, "fight audio renders");
+    double dsum = 0;
+    for (size_t i = 0; i < va.frames * va.channels && i < vb.frames * vb.channels; i++) dsum += abs(va.pcm[i] - vb.pcm[i]);
+    CHECK(va.frames == vb.frames && dsum > 1e5, "the blade sounds unlike the fists (difference %.0f)", dsum);
+    b1u_audio_free(&va);
+    b1u_audio_free(&vb);
+    free(s);
+    free(h);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -1908,6 +2055,7 @@ int main(void) {
     test_characters();
     test_conversation();
     test_robots();
+    test_weapons();
     test_game();
     test_synth();
     test_ffi();
