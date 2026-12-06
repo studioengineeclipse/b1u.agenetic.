@@ -2032,6 +2032,72 @@ static void test_weapons(void) {
     free(h);
 }
 
+/* a figure seen from behind: long hair falls over the back and hides it; seen from the front,
+ * the same hair stays behind the body */
+static int is_magenta(const uint8_t *p) {
+    int r = p[0], g = p[1], bl = p[2];
+    return g < 50 && r > 100 && bl > 100 && abs(r - bl) < 80;
+}
+
+static void test_backview(void) {
+    section("a figure seen from behind: hair over the back, parted at the crown");
+    b1u_scene *s = malloc(sizeof *s), *h = malloc(sizeof *h);
+    b1u_scene_from_prompt(s, "a girl with a sword fights a robot in a city arena anime", 7);
+    b1u_scene_finalize(s);
+    /* a moment when the girl stands upright with her face turned away, and one when her face
+     * is toward us */
+    float t_away = -1, t_front = -1;
+    {
+        b1u_fabric *f = b1u_fabric_new(64, 36, 4, 1);
+        for (int i = 2; i < 80 && (t_away < 0 || t_front < 0); i++) {
+            float t = 0.1f * i;
+            b1u_animate_paint(s, f, t, 0);
+            const float *O = &f->uniforms[B1U_R3_FIG2D];
+            float fz = O[B1U_FIG2D_NPT * 2 + 8];
+            float dx = O[1 * 2] - O[0], dy = O[1 * 2 + 1] - O[1];
+            if (fz > 0.6f && fabsf(dx) < 0.35f * fabsf(dy) && t_away < 0) t_away = t;
+            if (fz < 0.1f && t_front < 0) t_front = t;
+        }
+        b1u_fabric_free(f);
+    }
+    CHECK(t_away > 0 && t_front > 0, "the fight shows the girl from behind (%.1f s) and from the front (%.1f s)", t_away, t_front);
+    /* her top in a colour nothing else in the shot has; long hair, then short */
+    b1u_figure_look *L = &s->figs[0];
+    for (int g = 0; g < L->ngarm; g++) {
+        int ty = (int)L->garm[g].type;
+        if (ty == B1U_GARM_PANTS || ty == B1U_GARM_SKIRT) continue;
+        for (int i = 0; i < 3; i++) L->garm[g].color[i] = L->garm[g].color2[i] = i == 1 ? 0.0f : 1.0f;
+    }
+    L->hair_style = B1U_HAIR_LONG;
+    L->hair_len = 0.45f;
+    memcpy(h, s, sizeof *h);
+    h->figs[0].hair_style = B1U_HAIR_SHORT;
+    const int W = 320, H = 180;
+    uint8_t *a = malloc(W * H * 3), *c = malloc(W * H * 3);
+    char err[256];
+    int top[2] = {0, 0}, hid[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        for (int v = 0; v < 2; v++) {
+            b1u_engine *e = b1u_engine_new(W, H, 4);
+            CHECK(b1u_engine_set_scene(e, v ? h : s, err, sizeof err) == 0, "scene: %s", err);
+            CHECK(b1u_engine_render(e, k ? t_front : t_away, 30, v ? c : a, err, sizeof err) == 0, "render: %s", err);
+            b1u_engine_free(e);
+        }
+        /* her top as short hair leaves it, and how much of it long hair covers */
+        for (int i = 0; i < W * H; i++)
+            if (is_magenta(c + i * 3)) {
+                top[k]++;
+                hid[k] += !is_magenta(a + i * 3);
+            }
+    }
+    CHECK(top[0] > 150 && hid[0] > 0.2f * top[0], "from behind, long hair hides her back (%d of %d pixels of her top)", hid[0], top[0]);
+    CHECK(top[1] > 150 && hid[1] < 0.02f * top[1], "from the front, it stays behind her (%d of %d pixels covered)", hid[1], top[1]);
+    free(a);
+    free(c);
+    free(s);
+    free(h);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -2056,6 +2122,7 @@ int main(void) {
     test_conversation();
     test_robots();
     test_weapons();
+    test_backview();
     test_game();
     test_synth();
     test_ffi();

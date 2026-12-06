@@ -149,6 +149,7 @@ a cel:
   - a lid shadow, a blink every few seconds, and a narrower far eye when the head turns.
 - **Face.** A small nose shade, a mouth that smiles or shouts in a fight, blush, and brows over the hair.
 - **Hair.** A fringe of pointed locks fanning from the crown casts a shadow on the forehead. The hair over the crown has partings. Back hair falls in pointed strands, or ties into a ponytail or bun. The highlight is the broken anime ring on the lit side.
+- **Seen from behind.** When the face turns away, the back of the head is hair: lines part from the crown's whorl and the locks end in points over darker hair beneath, so pale hair does not read as a plain ball. Long hair, a bob or a ponytail then falls over the back instead of behind it. Hair hangs toward the ground, so a bowed head's hair falls down, not out along the spine.
 - **Shading.** Flat cel colour, a shadow band on the side away from the sun, a lit rim on dark cloth, and an inked outline whose weight follows the figure's size.
 - **Grounding.** A contact shadow grounds the figure, and the halftone finish stays off the character.
 

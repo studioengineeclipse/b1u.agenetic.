@@ -1549,11 +1549,23 @@ static int dins(fdr *D, int v, int px) {
 
 /* a local frame on the figure: origin at point o, "up" from point a toward o, in units of sc
  * screen units; returns lx (right) and ly (up) */
-static void dframe(fdr *D, int o, int a, int sc, int *lx, int *ly) {
+static void dframe_g(fdr *D, int o, int a, int sc, float grav, int *lx, int *ly);
+static void dframe(fdr *D, int o, int a, int sc, int *lx, int *ly) { dframe_g(D, o, a, sc, 0.0f, lx, ly); }
+
+/* the same, with "up" swung by grav (0..1) toward the screen's up: for what hangs, as hair */
+static void dframe_g(fdr *D, int o, int a, int sc, float grav, int *lx, int *ly) {
     b1u_pb *b = D->P->b;
     int f = D->f;
     int ux = cg2(b, OP_(SUB), d2x(f, o), d2x(f, a)), uy = cg2(b, OP_(SUB), d2y(f, o), d2y(f, a));
     int l = cg2(b, OP_(LEN2), ux, uy);
+    if (grav > 0) {
+        cg_op(b, OP_(MAX), l, l, C(1e-6f), 0);
+        cgi2(b, OP_(DIV), ux, l);
+        cgi2(b, OP_(DIV), uy, l);
+        cgi2(b, OP_(MUL), ux, C(1.0f - grav));
+        cg_op(b, OP_(MAD), uy, uy, C(1.0f - grav), C(grav));
+        cg_op(b, OP_(LEN2), l, ux, uy, 0);
+    }
     cg_op(b, OP_(MAX), l, l, C(1e-6f), 0);
     cgi2(b, OP_(MUL), l, sc);
     cgi2(b, OP_(DIV), ux, l);
@@ -1718,9 +1730,10 @@ static void fig_style(fsty *S, const pctx *P, const b1u_figure_look *L, const b1
     S->skin_sh[2] = S->skin[2] * 0.74f;
 }
 
+static void fig_fall(fdr *D, const fsty *S, int over);
+
 /* ---- behind the body: cape, tail, and the hair that falls behind the shoulders ---- */
 static void fig_back(fdr *D, const fsty *S) {
-    b1u_pb *b = D->P->b;
     const b1u_figure_look *L = S->L;
     if (S->gc >= 0) dstroke(D, DP(B1U_FP_CAPETOP), DP(B1U_FP_CAPEBOT), 0.17f * S->G, 0.3f * S->G, S->cape, 1.0f);
     if (L->tail > 0) {
@@ -1728,15 +1741,31 @@ static void fig_back(fdr *D, const fsty *S) {
         dstroke(D, DP(B1U_FP_TAIL1), DP(B1U_FP_TAIL2), 0.055f, 0.05f, S->hair, 0.8f);
         dstroke(D, DP(B1U_FP_TAIL2), DP(B1U_FP_TAIL3), 0.05f, 0.012f, S->hair, 0.8f);
     }
+    fig_fall(D, S, 0);
+}
+
+/* the hair's fall below the head (long, bob or tail). It is laid behind the body, and laid
+ * again over the back by fig_fall_over when the face turns away */
+static int has_fall(const fsty *S) {
+    int st = S->L->hair_style;
+    return S->gh < 0 && (st == B1U_HAIR_LONG || st == B1U_HAIR_BOB || st == B1U_HAIR_PONY);
+}
+
+static void fig_fall(fdr *D, const fsty *S, int over) {
+    b1u_pb *b = D->P->b;
+    const b1u_figure_look *L = S->L;
     int st = L->hair_style;
-    if (S->gh >= 0 || !(st == B1U_HAIR_LONG || st == B1U_HAIR_BOB || st == B1U_HAIR_PONY)) return;
+    if (!has_fall(S)) return;
     SCOPE_BEGIN
     int Rk = cg2(b, OP_(MUL), D->k, C(S->R));
     int hx, hy;
-    dframe(D, DJ(3), DJ(2), Rk, &hx, &hy);
+    /* it hangs: its axis is the head's, swung most of the way toward straight down, so a
+     * bowed head's hair falls toward the ground and not out along the back */
+    dframe_g(D, DJ(3), DJ(2), Rk, 0.7f, &hx, &hy);
     int turn = cg_u(D->ub + 2);
     float back[3];
-    for (int i = 0; i < 3; i++) back[i] = S->hair[i] * 0.8f;
+    /* behind the body it is in the body's shade; over the back, in the head's own light */
+    for (int i = 0; i < 3; i++) back[i] = S->hair[i] * (over ? 0.95f : 0.8f);
     int d;
     if (st == B1U_HAIR_PONY) {
         /* a high tail: out from the back of the crown, falling in a curve; it swings to the
@@ -1787,6 +1816,26 @@ static void fig_back(fdr *D, const fsty *S) {
         cgi2(b, OP_(MUL), ln, C(0.6f));
         dpaint(D, ln, back[0] * 0.55f, back[1] * 0.55f, back[2] * 0.6f);
     }
+    SCOPE_END
+}
+
+/* seen from behind, the fall lies over the back: lay it again over the torso, as much as the
+ * face is turned away (none when it faces us, so a front view is unchanged) */
+static void fig_fall_over(fdr *D, const fsty *S) {
+    b1u_pb *b = D->P->b;
+    if (!has_fall(S)) return;
+    SCOPE_BEGIN
+    int bk = cg3(b, OP_(SSTEP), C(0.15f), C(0.5f), cg_u(D->ub + 8)); /* 1 - the head's fv */
+    int on = cg2(b, OP_(GT), bk, C(0.004f));
+    int skip = b1u_pb_label(b);
+    b1u_pb_jmp(b, OP_(JNONE), on, skip);
+    cg_f(b, on);
+    int m0 = D->mask;
+    if (m0 >= 0) cgi2(b, OP_(MUL), bk, m0);
+    D->mask = bk;
+    fig_fall(D, S, 1);
+    D->mask = m0;
+    b1u_pb_place(b, skip);
     SCOPE_END
 }
 
@@ -2396,6 +2445,22 @@ static int dface(fdr *D, const fsty *S, int hx, int hy, int turn) {
 }
 
 /* ---- the head: face, eyes, brows, nose, mouth, blush, then the hair over it ---- */
+/* one part line on the back of the head, in head units: from the crown (x0,y0) bowing through
+ * (x1,y1) to a notch between two lock tips (x2,y2), fine at the crown and widest at the bow;
+ * painted with coverage m (head units: pxh is a pixel) */
+static void dstrand(fdr *D, int lx, int ly, const float p[6], int m, int pxh, const float col[3], float a) {
+    b1u_pb *b = D->P->b;
+    SCOPE_BEGIN
+    int d = llock(D, lx, ly, p[0], p[1], p[2], p[3], 0.006f, 0.032f);
+    int d2 = llock(D, lx, ly, p[2], p[3], p[4], p[5], 0.032f, 0.008f);
+    cgi2(b, OP_(MIN), d, d2);
+    int s = dins(D, d, pxh);
+    cgi2(b, OP_(MUL), s, m);
+    cgi2(b, OP_(MUL), s, C(a));
+    dpaint(D, s, col[0], col[1], col[2]);
+    SCOPE_END
+}
+
 static void fig_head(fdr *D, const fsty *S) {
     b1u_pb *b = D->P->b;
     int f = D->f;
@@ -2830,7 +2895,6 @@ static void fig_head(fdr *D, const fsty *S) {
             SCOPE_END
         }
         int inh = dins(D, d, pxh);
-        cg_f(b, d);
         /* partings: fine lines rising from the notches between the fringe's locks */
         {
             int pl = cg3(b, OP_(SSTEP), C(0.86f), C(0.97f), bw);
@@ -2869,6 +2933,57 @@ static void fig_head(fdr *D, const fsty *S) {
             dpaint(D, hl, 0.3f * S->lightk[0] + 0.7f * S->hair[0] * 1.1f + 0.08f, 0.3f * S->lightk[1] + 0.7f * S->hair[1] * 1.1f + 0.08f,
                    0.3f * S->lightk[2] + 0.7f * S->hair[2] * 1.1f + 0.1f);
         }
+        /* seen from behind, the hair is all that shows: locks part from the crown's whorl and
+         * fall to pointed tips over the darker hair beneath, so the back of the head reads as
+         * hair and not as a plain ball (pale hair most of all) */
+        {
+            SCOPE_BEGIN
+            int bk = cg2(b, OP_(SUB), C(1.0f), fv);
+            {
+                /* inside the hair, clear of its ink line */
+                int er = cg3(b, OP_(MAD), pxh, C(1.5f), d);
+                cgi2(b, OP_(ADD), er, C(1.6f * 0.0065f / S->R));
+                cgi2(b, OP_(MUL), bk, dins(D, er, pxh));
+                cg_f(b, er);
+            }
+            /* the back's middle slides against the face's turn */
+            int lx = cg3(b, OP_(MAD), turn, C(0.25f), hx);
+            float lum = 0.3f * L->hair[0] + 0.59f * L->hair[1] + 0.11f * L->hair[2];
+            float sh[3], ln[3];
+            for (int i = 0; i < 3; i++) {
+                static const float cool[3] = {0.66f, 0.62f, 0.8f}, ink[3] = {0.46f, 0.42f, 0.62f};
+                sh[i] = S->hair[i] * cool[i];
+                /* dark hair parts in lit strands, as a dark cloth shows its form; the rest in shadow lines */
+                ln[i] = lum < 0.22f ? fminf(S->hair[i] * 1.7f + (i == 2 ? 0.12f : 0.07f), 1.0f) : S->hair[i] * ink[i];
+            }
+            /* the hair beneath: its top edge dips at each lock's tip and rises between locks,
+             * curving up the sides of the skull */
+            {
+                SCOPE_BEGIN
+                float kk = st == B1U_HAIR_SPIKY ? 1.6f : 2.0f;
+                int z = cg3(b, OP_(MAD), lx, C(kk), C(0.5f));
+                cg_op(b, OP_(FRACT), z, z, 0, 0);
+                cgi2(b, OP_(SUB), z, C(0.5f));
+                cg_op(b, OP_(ABS), z, z, 0, 0);
+                int e = cg2(b, OP_(MUL), lx, lx);
+                cg_op(b, OP_(MAD), e, e, C(0.25f), C(-0.55f));
+                cg_op(b, OP_(MAD), e, z, C(0.5f), e);
+                cg_op(b, OP_(SUB), e, hy, e, 0);
+                int m = dins(D, e, pxh);
+                cgi2(b, OP_(MUL), m, bk);
+                cgi2(b, OP_(MUL), m, C(0.85f));
+                dpaint(D, m, sh[0], sh[1], sh[2]);
+                SCOPE_END
+            }
+            /* part lines from the whorl, bowing outward, each ending in a notch between tips */
+            static const float pl[4][6] = {{-0.04f, 0.66f, -0.17f, 0.2f, -0.25f, -0.28f},
+                                           {0.04f, 0.66f, 0.17f, 0.2f, 0.25f, -0.28f},
+                                           {-0.12f, 0.7f, -0.54f, 0.34f, -0.75f, -0.16f},
+                                           {0.12f, 0.7f, 0.54f, 0.34f, 0.75f, -0.16f}};
+            for (int i = 0; i < 4; i++) dstrand(D, lx, hy, pl[i], bk, pxh, ln, lum < 0.22f ? 0.55f : 0.85f);
+            SCOPE_END
+        }
+        cg_f(b, d);
         SCOPE_END
     }
     /* ---- brows, over the fringe as anime draws them ---- */
@@ -3861,6 +3976,7 @@ static void gen_figures_drawn(pctx *P) {
             fig_neck(&D, &Sty);
             int tcov = fig_torso(&D, &Sty);
             fig_outfit(&D, &Sty, tcov);
+            fig_fall_over(&D, &Sty);
             fig_arms(&D, &Sty, tcov);
             cg_f(b, tcov);
             fig_head(&D, &Sty);

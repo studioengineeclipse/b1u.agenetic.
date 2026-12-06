@@ -78,6 +78,8 @@ one as an anime character (`fig_style`, `fig_back`, `fig_legs`, `fig_skirt`, `fi
 - each body part and garment is a distance field in a frame that rides its bones;
 - the parts are laid back to front, each with a flat cel colour, a shadow band away from the sun, and ink;
 - a mask stops the far arm and the far leg from painting over the body in front of them.
+- the hair's fall is laid twice. `fig_back` lays it behind the body. `fig_fall_over` lays it again over the torso, masked by how far the face is turned away (the head's `fv`, from the face's depth uniform), and skips tiles where the face is toward us, so this pass leaves a front view unchanged. Its frame comes from `dframe_g`, which swings the head's axis 70% of the way toward the screen's up, so the hair hangs;
+- seen from behind, `fig_head` paints the back of the head: a shadow under zigzag lock tips, and four part lines from the whorl (`dstrand`), kept inside the hair's ink line.
 
 A robot (`B1U_OUTFIT_ROBOT`, set by `gen_robot` in `src/sem/sem.c`) is drawn by `fig_robot`
 instead, from the same joints:

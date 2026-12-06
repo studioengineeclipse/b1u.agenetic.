@@ -720,6 +720,52 @@ this character is drawn, not in the weapon. It was not fixed in this round.
 `ref-hallway` still reports the regression it reported before this change, with the same digest
 as the previous run. Round 5 of the hall is still open.
 
+## Seen from behind: the blank head was the back of her head
+
+**The diagnosis.** The previous round recorded the sword girl's head as "a blank pale disc" and
+called it a drawing fault. Rendering the same frame with other hair settings showed what it
+was. The fight camera looks over her shoulder at the robot, so we see the back of her head.
+With dark hair it reads as hair. Her near-white hair had no part lines and only a faint cel
+band, so it read as a ball. Her long hair was laid behind her coat, so from behind only a
+sliver of it showed.
+
+**The guide changed** (see the README's "Seen from behind"):
+- **The back of the head.** Part lines run from the crown, and lock tips end in points over darker hair beneath.
+- **Hair over the back.** Seen from behind, long hair, a bob or a ponytail is laid over the back. The pass is weighted by how far the face is turned away and is skipped where the face is toward us.
+- **Hair hangs.** The fall's axis swings 70% of the way to vertical, so hair falls toward the ground. This changes front views slightly too: `syn-chars` differs from its baseline in 26 guide pixels.
+
+A new unit test dyes the girl's top a colour nothing else in the shot has, then counts how much
+of it long hair hides compared with short hair. On an upright frame from behind, long hair must
+hide at least 20% of her top. From the front, it must hide under 2%. Linked against the
+previous library, the test fails: from behind, long hair hid 0 of 872 pixels of her top.
+
+The gate: `syn-still`, `syn-video`, `forest-540` and `ref-forest` stay **IDENTICAL**.
+`ref-hallway` reports the same regression as before, with the same digest. Four cases changed,
+compared here with the weapons blessing:
+
+| measure | `syn-chars` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|
+| flicker median | 1.934 → 1.936 | 4.344 → 4.344 | 4.349 → 4.388 | 4.589 → 4.608 |
+| flicker max | 7.61 → 7.61 | 16.02 → 16.03 | 16.07 → 16.14 | 17.38 → 17.42 |
+| patch error | 0.04103 → 0.04112 | 0.00798 → 0.00796 | 0.00813 → 0.00801 | 0.00722 → 0.00727 |
+| coherence | 59.8 → 59.4 | 39.5 → 40.1 | 40.1 → 40.0 | 40.3 → 40.4 |
+| coherence among detail | 67.9 → 67.9 | 40.5 → 41.8 | 42.4 → **41.4** | 42.0 → 42.4 |
+| layout | 70.99 → 70.99 | 19.06 → 19.48 | 20.04 → 19.68 | 14.64 → 14.75 |
+
+- **`fight-360` and `fight-learn-fill` pass and improve** on coherence (+0.6 and +0.1 points), coherence among detail (+1.3 and +0.4) and layout (+0.4 and +0.1). `fight-learn-fill`'s patch error rises 0.7%.
+- **`fight-learn` fails one measure.** Its coherence among detail falls 1.0 point against a 0.5-point tolerance. Its patch error falls 1.5%, and median flicker rises 0.04, within tolerance.
+- **`syn-chars` passes.** Coherence falls 0.4 points, within tolerance, after a 26-pixel change to the guide.
+
+All four were re-blessed as measured. This round was kept for what the gate cannot measure:
+the user's own fight prompt now draws a girl seen from behind, and the unit test pins that
+behaviour. The `fight-learn` loss is the price recorded here. SYNTH's measures moved in both
+directions over a guide change this small, as they did for the weapons, so they are not
+evidence about whether the hair is drawn well.
+
+**Timing.** `syn-chars` was blessed at 2.3 s, against 1.6 s before. Its output differs only
+slightly from the previous blessing. In the check run, `syn-video` also ran 50% over its time
+with an **IDENTICAL** output, so the slowdown is the machine's, not the code's.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine
