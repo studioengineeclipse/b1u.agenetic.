@@ -258,6 +258,9 @@ static const b1u_lex LEX[] = {
     {"jogging", L_ACTION, 3, 0, 0, 0}, {"sprinting", L_ACTION, 3, 0, 0, 0}, {"runner", L_ACTION, 3, 1, 0, 0},
     {"standing-still", L_ACTION, 1, 0, 0, 0}, {"waiting", L_ACTION, 1, 0, 0, 0}, {"meditating", L_ACTION, 1, 0, 0, 0},
     {"idle", L_ACTION, 1, 0, 0, 0}, {"posing", L_ACTION, 1, 0, 0, 0},
+    {"talking", L_ACTION, 5, 0, 0, 0}, {"talks", L_ACTION, 5, 0, 0, 0}, {"talk", L_ACTION, 5, 0, 0, 0},
+    {"chatting", L_ACTION, 5, 0, 0, 0}, {"chat", L_ACTION, 5, 0, 0, 0}, {"speaking", L_ACTION, 5, 0, 0, 0},
+    {"conversation", L_ACTION, 5, 0, 0, 0}, {"whispering", L_ACTION, 5, 0, 0, 0}, {"explaining", L_ACTION, 5, 0, 0, 0},
 
     /* ---------------- numbers / size ---------------- */
     NUM("a", 1), NUM("an", 1), NUM("one", 1), NUM("single", 1), NUM("lone", 1), NUM("two", 2), NUM("pair", 2),

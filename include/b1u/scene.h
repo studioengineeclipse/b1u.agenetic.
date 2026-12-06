@@ -232,12 +232,14 @@ enum { B1U_FP_FISTL, B1U_FP_FISTR, B1U_FP_TOEL, B1U_FP_TOER, B1U_FP_SLVL, B1U_FP
        B1U_FP_TAIL1, B1U_FP_TAIL2, B1U_FP_TAIL3, B1U_FP_COUNT };
 /* body frames: facing, side, head up, body up (unit vectors) */
 enum { B1U_FF_FACE = B1U_FP_COUNT, B1U_FF_SIDE, B1U_FF_HEADUP, B1U_FF_BODYUP, B1U_FF_BOUND /* centre */,
-       B1U_FF_BRAD /* x: whole-figure radius */, B1U_FF_END };
+       B1U_FF_BRAD /* x: whole-figure radius */, B1U_FF_HEADFACE /* where the face looks (may turn from the body) */,
+       B1U_FF_END };
 #define B1U_R3_FIGPTS_SZ (B1U_FF_END * 3)
 /* drawn characters: every joint and attachment point projected to the screen (sx, sy), then
- * scale (screen units per metre), depth, head turn (-1..1) and a screen bounding box */
+ * scale (screen units per metre), depth, head turn (-1..1), mouth opening (0..1), a screen
+ * bounding box (4), and the face's depth direction (-1 toward the camera .. 1 away) */
 #define B1U_FIG2D_NPT (16 + B1U_FP_COUNT)
-#define B1U_FIG2D_SZ (B1U_FIG2D_NPT * 2 + 8)
+#define B1U_FIG2D_SZ (B1U_FIG2D_NPT * 2 + 10)
 #define B1U_R3_FIG2D (B1U_R3_FIGPTS + 2 * B1U_R3_FIGPTS_SZ)
 #define B1U_FIG_NMAT 5 /* skin, jacket, trousers, hair, belt */
 #define B1U_R3_NFX 3

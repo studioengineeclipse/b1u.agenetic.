@@ -1737,6 +1737,65 @@ static void test_concurrency(void) {
     free(conc_frames[1]);
 }
 
+static void test_conversation(void) {
+    section("conversation: turns of speech, mouths, gestures, school words");
+    /* one schedule: never two speakers at once, both speak within 12 s, deterministic */
+    int overlap = 0, spoke[2] = {0, 0}, mouth_ok = 1, quiet_ok = 1, again = 1;
+    for (int i = 0; i < 720; i++) {
+        float t = i / 60.0f;
+        float a = b1u_talk_level(42, 0, 2, t), c = b1u_talk_level(42, 1, 2, t);
+        if (a > 0.01f && c > 0.01f) overlap++;
+        spoke[0] |= a > 0.99f;
+        spoke[1] |= c > 0.99f;
+        for (int w = 0; w < 2; w++) {
+            float m = b1u_talk_mouth(42, w, 2, t), lv = b1u_talk_level(42, w, 2, t);
+            if (!(m >= 0 && m <= 1)) mouth_ok = 0;
+            if (lv == 0 && m != 0) quiet_ok = 0;
+        }
+        again &= b1u_talk_level(42, 0, 2, t) == a;
+    }
+    CHECK(!overlap, "two figures speak at once in %d of 720 samples", overlap);
+    CHECK(spoke[0] && spoke[1], "both figures take a turn within 12 s (%d %d)", spoke[0], spoke[1]);
+    CHECK(mouth_ok && quiet_ok, "mouths open within 0..1 and only while speaking");
+    CHECK(again, "the schedule is deterministic");
+    int lone = 0, pause = 0;
+    for (int i = 0; i < 600; i++) {
+        float lv = b1u_talk_level(7, 0, 1, i / 50.0f);
+        lone |= lv > 0.99f;
+        pause |= lv == 0;
+    }
+    CHECK(lone && pause, "a lone speaker talks and pauses");
+    /* the pose: bones keep their lengths, the gesturing hand comes up in front of the chest */
+    float J[16][3], root[3] = {0, 0, 0};
+    int lenok = 1;
+    float top_hand = -1;
+    for (int i = 0; i < 300; i++) {
+        b1u_pose_talk(i / 30.0f, 42, 0, 2, root, -1.5708f, J);
+        int pairs[4][3] = {{4, 5, 29}, {5, 6, 27}, {7, 8, 29}, {8, 9, 27}};
+        for (int pi = 0; pi < 4; pi++) {
+            float dx = J[pairs[pi][0]][0] - J[pairs[pi][1]][0], dy = J[pairs[pi][0]][1] - J[pairs[pi][1]][1],
+                  dz = J[pairs[pi][0]][2] - J[pairs[pi][1]][2];
+            if (fabsf(sqrtf(dx * dx + dy * dy + dz * dz) - pairs[pi][2] / 100.0f) > 0.01f) lenok = 0;
+        }
+        top_hand = fmaxf(top_hand, fmaxf(J[6][1], J[9][1]));
+    }
+    CHECK(lenok, "talking: IK keeps bone lengths");
+    CHECK(top_hand > 1.05f && top_hand < 1.35f, "a speaking hand rises to chest height (%.2f m)", top_hand);
+    /* standing: no hand rises above the waist when nobody speaks */
+    b1u_pose_at(B1U_SOLO_IDLE, 1.0f, 120, 3, root, -1.5708f, J);
+    CHECK(J[6][1] < 1.05f && J[9][1] < 1.05f, "standing hands rest low (%.2f %.2f)", J[6][1], J[9][1]);
+    /* words */
+    b1u_scene *s = malloc(sizeof *s);
+    b1u_scene_from_prompt(s, "a boy and a girl talking in a school hallway at sunset", 1);
+    CHECK(s->nfigures == 2 && s->fig_mode == B1U_SOLO_TALK, "a talking pair (figures %d mode %d)", s->nfigures, s->fig_mode);
+    CHECK(s->figs[0].outfit != B1U_OUTFIT_NONE && s->figs[1].outfit != B1U_OUTFIT_NONE, "school words dress them in uniforms");
+    b1u_scene_from_prompt(s, "an anime school hallway at sunset", 1);
+    CHECK(s->nfigures == 0, "\"school\" alone is a place: the hall stays empty (%d)", s->nfigures);
+    b1u_scene_from_prompt(s, "close-up of a girl talking in a forest", 1);
+    CHECK(s->nfigures == 1 && s->fig_mode == B1U_SOLO_TALK && s->cam_dist > 0 && s->cam_dist < 0.6f, "close-up of a lone speaker");
+    free(s);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -1758,6 +1817,7 @@ int main(void) {
     test_smears();
     test_worlds();
     test_characters();
+    test_conversation();
     test_game();
     test_synth();
     test_ffi();

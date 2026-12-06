@@ -174,6 +174,30 @@ void b1u_fig_build(const b1u_scene *s, float *U, float t) {
             }
         }
         SETP(B1U_FF_FACE, f[0], f[1], f[2]);
+        {
+            /* the face: with the body, except in a conversation, where each turns its head to
+             * the other (a lone speaker turns a little toward the camera, its listener) */
+            float hf[3] = {f[0], 0, f[2]};
+            if (s->fig_mode == B1U_SOLO_TALK) {
+                float tx, tz;
+                if (s->nfigures == 2) {
+                    const float *oh = &U[B1U_R3_FIG + ((1 - fg) * B1U_FIG_JOINTS + 3) * 3];
+                    tx = oh[0] - J[3][0];
+                    tz = oh[2] - J[3][2];
+                } else {
+                    tx = 0;
+                    tz = -1;
+                }
+                float a0 = atan2f(f[2], f[0]), d = atan2f(tz, tx) - a0;
+                while (d > B1U_PI) d -= 2 * B1U_PI;
+                while (d < -B1U_PI) d += 2 * B1U_PI;
+                float w = s->nfigures == 2 ? 0.75f : 0.4f;
+                d = b1u_clampf(d * w, -1.0f, 1.0f);
+                hf[0] = cosf(a0 + d);
+                hf[2] = sinf(a0 + d);
+            }
+            SETP(B1U_FF_HEADFACE, hf[0], 0, hf[2]);
+        }
         SETP(B1U_FF_SIDE, side[0], side[1], side[2]);
         SETP(B1U_FF_HEADUP, hu[0], hu[1], hu[2]);
         SETP(B1U_FF_BODYUP, bu[0], bu[1], bu[2]);

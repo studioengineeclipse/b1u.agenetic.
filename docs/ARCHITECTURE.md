@@ -79,6 +79,15 @@ one as an anime character (`fig_style`, `fig_back`, `fig_legs`, `fig_skirt`, `fi
 - the parts are laid back to front, each with a flat cel colour, a shadow band away from the sun, and ink;
 - a mask stops the far arm and the far leg from painting over the body in front of them.
 
+A conversation (`fig_mode` 5, `B1U_SOLO_TALK`) runs on one schedule in
+`src/render/choreo.c`.
+- `b1u_talk_turns` lists the turns of speech, and `b1u_talk_phrase` gives each turn's words as romaji.
+- `b1u_talk_level` says how much a figure is speaking at time t. `b1u_pose_talk` turns that into gestures and nods.
+- `b1u_talk_mouth` gives the mouth's opening from the vowel of the mora being said. One mora lasts `B1U_TALK_MORA` seconds, the same length the formant voice gives it.
+- The host writes the opening into each figure's projected block, and the painter shapes the mouth from it.
+- The audio renders each turn's phrase with `b1u_voice_render` at the turn's start, so the lips and the voice agree.
+- Each figure's frame also carries `B1U_FF_HEADFACE`, where its face looks, so a head can turn to the other speaker while the body stays put.
+
 The visuals
 and the audio plan the same exchange (same seed, energy and arena), and the plan is
 prefix-stable: a clip shorter than the scene has the same contacts at the same times.

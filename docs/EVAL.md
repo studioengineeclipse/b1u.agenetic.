@@ -548,6 +548,40 @@ Two other results from this round:
 - **The hallway colour refit was rejected.** It was a colour refit for the round-5 framing (`corr.ambient`, `corr.wall`, `corr.window_wall`, `corr.haze`, `corr.floor_gloss` and others). On the gate's unseen seeds it raised tone (+3.2), texture (+2.4) and spectrum (+3.3), but lowered hue (−6.2), palette (−1.8) and framing (−8.3). Its mean fell, so the committed values stay. `ref-hallway` renders identically to the previous commit and is still not re-blessed while round 5 continues.
 - **A bug the gate caught.** While this work was in progress, the word "school" in "an anime school hallway at sunset" put a uniformed student into an empty hall. "School" is a place: only a named person, or a garment such as "uniform", brings a character in.
 
+## Characters that stand, walk and talk naturally
+
+The poses changed:
+- Standing figures no longer keep their hands on their hips. Their arms hang, their hands clasp in front of the waist, or one hand rests on the hip.
+- Walkers swing hanging arms, and runners pump bent ones.
+- Talking figures gesture, nod and turn their heads to each other.
+
+The drawn arms changed too: slimmer, tapered, with a forearm swell, hanging from narrower, sloped shoulders on girls.
+
+The scenery cases and `ref-forest` stay **IDENTICAL**. The character cases were re-blessed:
+
+| measure | `syn-chars` | `fight-360` | `fight-learn` | `fight-learn-fill` |
+|---|---|---|---|---|
+| flicker median | 1.94 → 1.93 | 4.45 → 4.44 | 9.48 → 9.50 | 9.39 → 9.40 |
+| flicker max | 7.66 → 7.61 | 32.90 → 32.88 | 28.53 → 28.62 | 27.41 → 27.37 |
+| jumps | 0 → 0 | 5 → 5 | 15 → 14 | 13 → 13 |
+| patch error | 0.0415 → 0.0410 | 0.0144 → 0.0144 | 0.0150 → 0.0150 | 0.0095 → 0.0095 |
+| coherence | 60.2 → 59.8 | 39.0 → 39.0 | 38.6 → 38.6 | 38.9 → 38.9 |
+| coherence among detail | 68.7 → 67.9 | 43.4 → 43.5 | 43.1 → 43.1 | 44.4 → 44.5 |
+| layout | 71.15 → 70.99 | 42.71 → 42.68 | 32.05 → 31.97 | 27.40 → 27.32 |
+
+- **The fights barely move.** The arms are drawn thinner, but the fight poses are unchanged.
+- **`syn-chars`.** It learns from and draws standing characters, so it moves most.
+  - Better: patch error −1.2% and flicker slightly lower.
+  - Worse: coherence among detail −0.8, overall coherence −0.4 and layout −0.16. The coherence-among-detail drop is past its tolerance, and it is what the next change is measured against.
+- **Timing.** This run shared the machine with video renders, so its timings were not blessed. The previous timing references were kept.
+
+The gate has no conversation case. The unit suite covers conversations:
+- no two speakers at once, and both take turns;
+- mouths open only while speaking, within 0 to 1;
+- the speaking hand rises to chest height, and standing hands rest low;
+- bone lengths are kept while talking;
+- the talk words bind.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

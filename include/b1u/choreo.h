@@ -60,7 +60,27 @@ void b1u_choreo_pose(const b1u_choreo *c, float t, float joints[2][16][3], float
 const char *b1u_action_name(int a);
 
 /* single-figure motion: walk / run follow a circular path, dance locks to the beat */
-enum { B1U_SOLO_IDLE = 1, B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE };
+enum { B1U_SOLO_IDLE = 1, B1U_SOLO_WALK, B1U_SOLO_RUN, B1U_SOLO_DANCE, B1U_SOLO_TALK };
+/* a conversation: how much figure `who` of `n` is speaking at time t (0 listening, 1 speaking,
+ * with soft edges). Speakers take turns; a lone speaker talks with pauses. The pose, the
+ * mouth and the voice all follow this one schedule. */
+float b1u_talk_level(uint64_t seed, int who, int n, float t);
+/* the mouth of a speaking figure: 0 closed .. 1 wide open, shaped by the vowel of the mora
+ * the voice is saying at time t */
+float b1u_talk_mouth(uint64_t seed, int who, int n, float t);
+/* a mora's length in seconds: the voice reads one in this time (a word gap in half of it) */
+#define B1U_TALK_MORA 0.155f
+/* the turns of speech up to time `until`: when each starts, how long it lasts, who speaks */
+typedef struct {
+    float t0, dur;
+    int who, turn;
+} b1u_talk_turn;
+int b1u_talk_turns(uint64_t seed, int n, float until, b1u_talk_turn *out, int max);
+/* the words of turn `turn` (dur seconds long), as romaji for b1u_voice_render */
+int b1u_talk_phrase(uint64_t seed, int turn, float dur, char *out, size_t n);
+/* a figure in a conversation, placed by the host: rests while listening, gestures while it
+ * speaks */
+void b1u_pose_talk(float t, uint64_t seed, int who, int n, const float root[3], float heading, float joints[16][3]);
 /* body motion for a figure the host places: root on the ground, heading in radians (facing
  * (cos h, 0, sin h)); walk / run step in place */
 void b1u_pose_at(int mode, float t, float bpm, uint64_t seed, const float root[3], float heading, float joints[16][3]);

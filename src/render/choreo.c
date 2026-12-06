@@ -1,5 +1,6 @@
 #include "b1u/choreo.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static const char *names[B1U_ACT_COUNT] = {"jab", "cross", "hook", "uppercut", "front-kick", "round-kick", "low-kick",
@@ -173,6 +174,7 @@ typedef struct {
     f3 pel, chest_off, head_off, hand[2], foot[2];
     float twist, lean;
     int hand_set[2];
+    float elbow_down[2]; /* per arm, 0: the elbow out (guard, strikes) .. 1: it hangs down (standing, talking) */
 } body_acc;
 
 static void apply_action(const b1u_cevent *e, float u, body_acc *B, const f3 guard_hand[2], const f3 guard_foot[2]) {
@@ -307,8 +309,10 @@ static void build_joints(const body_acc *Bp, f3 root, f3 Ff, f3 Rv, float out[16
     f3 shift = add3(sub3(pel, f3m(0, 0.92f, 0)), B.chest_off);
     f3 hl = add3(B.hand[0], shift), hr = add3(B.hand[1], shift);
     f3 lel, rel2, lha, rha;
-    ik2(lsh, hl, 0.29f, 0.27f, f3m(-0.7f, -1.0f, -0.35f), &lel, &lha);
-    ik2(rsh, hr, 0.29f, 0.27f, f3m(0.7f, -1.0f, -0.35f), &rel2, &rha);
+    f3 pl = lerp3(f3m(-0.7f, -1.0f, -0.35f), f3m(-0.22f, -1.0f, -0.3f), B.elbow_down[0]);
+    f3 pr = lerp3(f3m(0.7f, -1.0f, -0.35f), f3m(0.22f, -1.0f, -0.3f), B.elbow_down[1]);
+    ik2(lsh, hl, 0.29f, 0.27f, pl, &lel, &lha);
+    ik2(rsh, hr, 0.29f, 0.27f, pr, &rel2, &rha);
     f3 fl = B.foot[0], fr = B.foot[1];
     fl.y = fmaxf(fl.y, 0.0f) + 0.05f;
     fr.y = fmaxf(fr.y, 0.0f) + 0.05f;
@@ -327,21 +331,181 @@ static void build_joints(const body_acc *Bp, f3 root, f3 Ff, f3 Rv, float out[16
 /* ------------------------------------------------------------------ solo motion */
 
 static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
-                           float *heading_out, int placed, float placed_heading);
+                           float *heading_out, int placed, float placed_heading, float talk);
 
 void b1u_solo_pose(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
                    float *heading_out) {
-    solo_pose_impl(mode, t, bpm, seed, arena, joints, root_out, heading_out, 0, 0);
+    solo_pose_impl(mode, t, bpm, seed, arena, joints, root_out, heading_out, 0, 0, 0);
 }
 
 /* the same body motion, but the host chooses where the figure stands and which way it faces;
  * walking and running step in place (the host moves the root) */
 void b1u_pose_at(int mode, float t, float bpm, uint64_t seed, const float root[3], float heading, float joints[16][3]) {
-    solo_pose_impl(mode, t, bpm, seed, root, joints, NULL, NULL, 1, heading);
+    solo_pose_impl(mode, t, bpm, seed, root, joints, NULL, NULL, 1, heading, 0);
+}
+
+/* ------------------------------------------------------------------ conversation */
+
+static float smooth01(float x) {
+    x = b1u_saturate(x);
+    return x * x * (3 - 2 * x);
+}
+
+/* turns of speech: who speaks over [t0, t0 + dur) of each turn, from the seed. With two
+ * figures the speakers alternate with short gaps; a lone speaker alternates talking and
+ * pausing (a pause is a turn with who = -1). */
+typedef struct {
+    b1u_rng r;
+    float t0, dur, gap;
+    int who, idx, n;
+} talk_iter;
+
+static void talk_begin(talk_iter *it, uint64_t seed, int n) {
+    b1u_rng_seed(&it->r, seed ^ 0x7A1CB5ULL);
+    it->n = n;
+    it->who = n >= 2 ? b1u_rng_int(&it->r, 0, 1) : 0;
+    it->t0 = -b1u_rng_range(&it->r, 0.0f, 1.2f); /* already mid-sentence at t = 0 */
+    it->idx = 0;
+    it->dur = b1u_rng_range(&it->r, 1.7f, 3.6f);
+    it->gap = b1u_rng_range(&it->r, 0.25f, 0.6f);
+}
+
+static void talk_next(talk_iter *it) {
+    it->t0 += it->dur + it->gap;
+    it->idx++;
+    it->who = it->n >= 2 ? 1 - it->who : (it->who < 0 ? 0 : -1);
+    it->dur = b1u_rng_range(&it->r, 1.7f, 3.6f);
+    it->gap = b1u_rng_range(&it->r, 0.25f, 0.6f);
+    if (it->who < 0) it->dur = b1u_rng_range(&it->r, 0.6f, 1.4f);
+}
+
+/* the turn that holds time t (its gap included) */
+static void talk_seek(talk_iter *it, uint64_t seed, int n, float t) {
+    talk_begin(it, seed, n);
+    for (int i = 0; i < 4096 && t >= it->t0 + it->dur + it->gap; i++) talk_next(it);
+}
+
+int b1u_talk_turns(uint64_t seed, int n, float until, b1u_talk_turn *out, int max) {
+    talk_iter it;
+    talk_begin(&it, seed, n);
+    int k = 0;
+    for (int i = 0; i < 4096 && it.t0 < until && k < max; i++, talk_next(&it)) {
+        if (it.who < 0 || it.t0 + it.dur <= 0) continue;
+        out[k].t0 = it.t0;
+        out[k].dur = it.dur;
+        out[k].who = it.who;
+        out[k].turn = it.idx;
+        k++;
+    }
+    return k;
+}
+
+/* a turn's words: Japanese-sounding morae in words of two to four, as many as fit the turn
+ * (a mora lasts B1U_TALK_MORA s, a gap between words half that). The voice reads the romaji;
+ * the mouth shapes each mora's vowel. */
+static const char *const TALK_CONS[] = {"k", "s", "t", "n", "h", "m", "r", "", "", "g", "d", "y", "w", "sh", "ch", "ts", "b"};
+
+static int talk_morae(uint64_t seed, int turn, float dur, char vows[], int maxm, char *romaji, size_t rn) {
+    b1u_rng r;
+    b1u_rng_seed(&r, seed ^ (0x5A11ULL + (uint64_t)turn * 0x9E3779B97F4A7C15ULL));
+    int nm = 0;
+    size_t rl = 0;
+    float used = 0.05f, limit = dur - 0.12f;
+    if (romaji && rn) romaji[0] = 0;
+    while (nm < maxm - 1) {
+        int wl = b1u_rng_int(&r, 2, 4);
+        if (used + wl * B1U_TALK_MORA > limit) break;
+        if (nm > 0) {
+            vows[nm++] = ' ';
+            used += B1U_TALK_MORA * 0.5f;
+            if (romaji && rl + 1 < rn) { romaji[rl++] = ' '; romaji[rl] = 0; }
+        }
+        for (int k = 0; k < wl && nm < maxm - 1; k++) {
+            static const char V[] = "aaaiiuueeooo";
+            char v = V[b1u_rng_int(&r, 0, 11)];
+            const char *c = TALK_CONS[b1u_rng_int(&r, 0, (int)(sizeof TALK_CONS / sizeof TALK_CONS[0]) - 1)];
+            /* the syllables Japanese does not have */
+            if ((!strcmp(c, "y") && (v == 'i' || v == 'e')) || (!strcmp(c, "w") && v != 'a' && v != 'o')) c = "";
+            if ((!strcmp(c, "sh") || !strcmp(c, "ch")) && v == 'e') v = 'a';
+            if (!strcmp(c, "ts")) v = 'u';
+            int fin_n = k == wl - 1 && k > 0 && b1u_rng_unit(&r) < 0.15;
+            vows[nm++] = fin_n ? 'N' : v;
+            used += B1U_TALK_MORA;
+            if (romaji) {
+                const char *syl = fin_n ? "n" : NULL;
+                char tmp[8];
+                if (!syl) {
+                    snprintf(tmp, sizeof tmp, "%s%c", c, v);
+                    syl = tmp;
+                }
+                size_t sl = strlen(syl);
+                if (rl + sl < rn) {
+                    memcpy(romaji + rl, syl, sl + 1);
+                    rl += sl;
+                }
+            }
+        }
+    }
+    vows[nm] = 0;
+    return nm;
+}
+
+int b1u_talk_phrase(uint64_t seed, int turn, float dur, char *out, size_t n) {
+    char vows[128];
+    return talk_morae(seed, turn, dur, vows, (int)sizeof vows, out, n);
+}
+
+float b1u_talk_level(uint64_t seed, int who, int n, float t) {
+    if (t < 0) t = 0;
+    talk_iter it;
+    talk_seek(&it, seed, n, t);
+    if (it.who != who) return 0.0f;
+    const float edge = 0.18f;
+    float u = t - it.t0;
+    if (u >= it.dur) return 0.0f;
+    float a = b1u_saturate(u / edge), b = b1u_saturate((it.dur - u) / edge);
+    return a * a * (3 - 2 * a) * b * b * (3 - 2 * b);
+}
+
+float b1u_talk_mouth(uint64_t seed, int who, int n, float t) {
+    if (t < 0) t = 0;
+    talk_iter it;
+    talk_seek(&it, seed, n, t);
+    if (it.who != who) return 0.0f;
+    float lt = t - it.t0 - 0.05f; /* the voice starts 50 ms into its turn */
+    if (lt < 0 || t - it.t0 >= it.dur) return 0.0f;
+    char vows[128];
+    int nm = talk_morae(seed, it.idx, it.dur, vows, (int)sizeof vows, NULL, 0);
+    for (int i = 0; i < nm; i++) {
+        float len = vows[i] == ' ' ? B1U_TALK_MORA * 0.5f : B1U_TALK_MORA;
+        if (lt < len) {
+            float open;
+            switch (vows[i]) {
+            case 'a': open = 1.0f; break;
+            case 'o': open = 0.75f; break;
+            case 'e': open = 0.6f; break;
+            case 'i': open = 0.35f; break;
+            case 'u': open = 0.3f; break;
+            case 'N': open = 0.08f; break;
+            default: open = 0.0f; break;
+            }
+            /* the lips part after the consonant and close toward the next */
+            float u = lt / len;
+            float env = sinf(B1U_PI * b1u_saturate((u - 0.12f) / 0.8f));
+            return open * fmaxf(env, 0.0f);
+        }
+        lt -= len;
+    }
+    return 0.0f;
+}
+
+void b1u_pose_talk(float t, uint64_t seed, int who, int n, const float root[3], float heading, float joints[16][3]) {
+    solo_pose_impl(B1U_SOLO_TALK, t, 0, seed + (uint64_t)who, root, joints, NULL, NULL, 1, heading,
+                   b1u_talk_level(seed, who, n, t));
 }
 
 static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const float arena[3], float joints[16][3], float root_out[3],
-                           float *heading_out, int placed, float placed_heading) {
+                           float *heading_out, int placed, float placed_heading, float talk) {
     body_acc B;
     memset(&B, 0, sizeof B);
     f3 gh[2] = {f3m(-0.2f, 0.98f, 0.02f), f3m(0.2f, 0.98f, 0.02f)};
@@ -374,7 +538,11 @@ static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const fl
             B.foot[leg] = f3m(gf[leg].x, y, z);
             /* arms swing opposite to the leg on the same side */
             float sw = sinf(2 * B1U_PI * (u - 0.25f));
-            B.hand[leg] = run ? f3m(gh[leg].x * 0.8f, 1.12f, -0.28f * sw + 0.12f) : f3m(gh[leg].x, 1.0f, -0.22f * sw + 0.02f);
+            /* walking, the arms hang and swing from the shoulder; running, they bend at the
+             * elbow and pump close to the body */
+            B.hand[leg] = run ? f3m(gh[leg].x * 0.85f, 1.1f + 0.05f * sw, -0.3f * sw + 0.1f)
+                              : f3m(gh[leg].x * 1.2f, 0.88f + 0.03f * fabsf(sw), -0.2f * sw + 0.03f);
+            B.elbow_down[leg] = run ? 0.75f : 1.0f;
         }
         B.pel.y += (run ? 0.05f : 0.025f) * cosf(4 * B1U_PI * ph) - (run ? 0.06f : 0.0f);
         B.lean = run ? 0.16f : 0.04f;
@@ -405,14 +573,48 @@ static void solo_pose_impl(int mode, float t, float bpm, uint64_t seed, const fl
         B.head_off.x = 0.03f * sinf(2 * B1U_PI * beat);
         heading = 0.4f * sinf(t * 0.35f);
     } else {
-        /* idle: breathing, weight shift, small glances */
+        /* standing: the arms hang loose at the sides, the hands clasp in front, or one hand
+         * rests on the hip, by the seed; then breathing, a weight shift and small glances */
+        int style = (int)((seed / 7u) % 3u);
+        int dom = (int)((seed >> 4) & 1u); /* the hand that gestures */
+        f3 rest[2] = {f3m(-0.25f, 0.86f, 0.05f), f3m(0.25f, 0.86f, 0.05f)};
+        B.elbow_down[0] = B.elbow_down[1] = 1.0f;
+        if (style == 1) {
+            /* held together in front of the waist, the elbows bent and loose */
+            rest[0] = f3m(-0.05f, 0.99f, 0.22f);
+            rest[1] = f3m(0.05f, 0.98f, 0.23f);
+        } else if (style == 2) {
+            rest[1 - dom] = gh[1 - dom]; /* a hand on the hip: that elbow goes out */
+            B.elbow_down[1 - dom] = 0.0f;
+        }
         float br = sinf(t * 1.7f + ph0 * 6.0f);
         B.chest_off.y = 0.008f * br;
         B.pel.x = 0.03f * sinf(t * 0.4f + ph0);
-        B.hand[0].y += 0.01f * br;
-        B.hand[1].y += 0.01f * br;
+        for (int h = 0; h < 2; h++) {
+            B.hand[h] = rest[h];
+            B.hand[h].y += 0.01f * br;
+            B.hand[h].z += 0.01f * sinf(t * 0.9f + h * 2.1f + ph0 * 5.0f);
+        }
         B.head_off.x = 0.02f * sinf(t * 0.3f + 1.0f);
         heading = 0.25f + 0.15f * sinf(t * 0.2f);
+        if (mode == B1U_SOLO_TALK) {
+            /* speaking: the hand comes up in front of the chest and beats with the words; now
+             * and then the other joins it, palms open. Listening: small nods. */
+            float L = talk;
+            float sd = dom ? 1.0f : -1.0f;
+            float bt = t * 6.3f + ph0 * 9.0f;
+            f3 g = f3m(sd * 0.12f + 0.04f * sinf(t * 2.9f + ph0), 1.13f + 0.03f * sinf(bt) * L, 0.3f + 0.04f * sinf(t * 1.7f));
+            B.hand[dom] = add3(scl3(B.hand[dom], 1 - L), scl3(g, L));
+            float both = smooth01((sinf(t * 0.8f + ph0 * 4.0f) - 0.35f) / 0.3f) * L;
+            f3 g2 = f3m(-sd * 0.17f, 1.07f + 0.02f * sinf(bt + 1.3f), 0.26f);
+            B.hand[1 - dom] = add3(scl3(B.hand[1 - dom], 1 - both), scl3(g2, both));
+            B.lean += 0.04f * L;
+            B.head_off.y += 0.008f * sinf(bt * 0.5f) * L;
+            float nod = smooth01((sinf(t * 1.9f + ph0 * 3.0f) - 0.6f) / 0.4f) * (1 - L);
+            B.head_off.z += 0.02f * nod;
+            B.head_off.y -= 0.012f * nod;
+            heading = 0.25f + 0.06f * sinf(t * 0.2f);
+        }
     }
     if (placed) heading = placed_heading + (mode == B1U_SOLO_WALK || mode == B1U_SOLO_RUN ? 0.0f : heading - 0.25f);
     f3 Ff = f3m(cosf(heading), 0, sinf(heading));

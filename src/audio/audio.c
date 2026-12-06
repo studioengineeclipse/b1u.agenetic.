@@ -424,7 +424,8 @@ int b1u_audio_render(const b1u_scene *s, float duration, int rate, b1u_audio *ou
     b1u_rng r;
     b1u_rng_seed(&r, s->seed ^ 0x50D0ULL);
     int fight = s->nfigures == 2 && s->fig_mode == 0; /* the fight choreography, not a lone character */
-    float music_gain = fight ? 0.55f : 1.0f;
+    int talk = s->fig_mode == B1U_SOLO_TALK && s->nfigures >= 1;
+    float music_gain = fight ? 0.55f : talk ? 0.5f : 1.0f; /* under dialogue the music steps back */
     int total_steps = (int)(duration / g.step_len) + 1;
     for (int st = 0; st < total_steps; st++) {
         int bar = st / 16, step = st % 16;
@@ -499,6 +500,31 @@ int b1u_audio_render(const b1u_scene *s, float duration, int rate, b1u_audio *ou
             if (e->who > 1 || e->t0 < 0 || e->t0 >= duration) continue;
             size_t n = sfx_step(tmp, rate, &r);
             mix_add(&m, (size_t)(e->t0 * rate), tmp, n, 0.3f, e->who ? 0.3f : -0.3f);
+        }
+    }
+    /* a conversation: each turn's words in its speaker's voice, from where it stands, on the
+     * schedule the mouths follow */
+    if (talk) {
+        b1u_talk_turn tt[256];
+        int nt = b1u_talk_turns(s->seed, s->nfigures, duration, tt, 256);
+        for (int i = 0; i < nt; i++) {
+            char words[512];
+            if (b1u_talk_phrase(s->seed, tt[i].turn, tt[i].dur, words, sizeof words) <= 0) continue;
+            int w = tt[i].who;
+            const b1u_figure_look *L = &s->figs[w < s->nfigures ? w : 0];
+            float hz = L->fem == 2 ? 150.0f : 245.0f;
+            float *vb = NULL;
+            size_t vn = b1u_voice_render(words, hz, rate, s->seed + 31u * (uint64_t)tt[i].turn, &vb);
+            if (!vb) continue;
+            /* a turn already under way at t = 0 starts mid-phrase */
+            size_t skip = tt[i].t0 < 0 ? (size_t)(-tt[i].t0 * rate) : 0;
+            size_t at = tt[i].t0 > 0 ? (size_t)(tt[i].t0 * rate) : 0;
+            if (skip < vn) {
+                float pan = s->nfigures >= 2 ? (w ? 0.3f : -0.3f) : 0.0f;
+                mix_add(&m, at, vb + skip, vn - skip, 0.62f, pan);
+                mix_add(&rv, at, vb + skip, vn - skip, 0.12f, pan);
+            }
+            free(vb);
         }
     }
     /* optional voice line */

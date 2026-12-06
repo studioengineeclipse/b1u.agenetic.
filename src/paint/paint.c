@@ -1590,7 +1590,7 @@ static int djz(fdr *D, int j) { return cg_u(B1U_R3_FIG + (D->f * B1U_FIG_JOINTS 
 /* the figure's look, resolved once: build, outfit and the palette lit by the world */
 typedef struct {
     const b1u_figure_look *L;
-    int fem, outfit, fight;
+    int fem, outfit, fight, talk;
     float G, Lm, Hd, hs, R;
     float skin[3], skin_sh[3], hair[3], top[3], top2[3], bot[3], belt[3], cape[3], hood[3], shoe[3], sock[3], scarf[3];
     float lash[3], brow[3], lightk[3];
@@ -1639,6 +1639,7 @@ static void fig_style(fsty *S, const pctx *P, const b1u_figure_look *L, const b1
     S->L = L;
     S->outfit = L->outfit;
     S->fight = sc->nfigures == 2 && sc->fig_mode == 0;
+    S->talk = sc->fig_mode == B1U_SOLO_TALK;
     const palette *pl = &P->pal;
     for (int i = 0; i < 3; i++) S->lightk[i] = 0.55f + 0.45f * pl->sun[i];
     S->gj = S->gr = S->gp = S->gs = S->gb = S->gc = S->gh = -1;
@@ -1954,13 +1955,14 @@ static int fig_torso(fdr *D, const fsty *S) {
     SCOPE_BEGIN
     float G = S->G;
     float rc = (S->fem ? 0.108f : 0.125f) * G, rw = (S->fem ? 0.084f : 0.112f) * G, rh = (S->fem ? 0.112f : 0.11f) * G;
-    float rs = (S->fem ? 0.046f : 0.056f) * G;
+    float rs = (S->fem ? 0.04f : 0.054f) * G;
     if (S->outfit == B1U_OUTFIT_GAKURAN || (S->gj >= 0 && !S->fem)) rw = rc * 0.93f; /* a jacket hangs straight */
     int cx, cy, wx, wy, slx, sly, srx, sry;
     dlerp(D, DJ(1), DJ(2), 0.1f, &cx, &cy);
     dlerp(D, DJ(0), DJ(1), 0.42f, &wx, &wy);
-    dlerp(D, DJ(1), DJ(4), 0.9f, &slx, &sly);
-    dlerp(D, DJ(1), DJ(7), 0.9f, &srx, &sry);
+    /* the shoulders: narrow and sloped on a girl, square on a boy */
+    dlerp(D, DJ(1), DJ(4), S->fem ? 0.74f : 0.86f, &slx, &sly);
+    dlerp(D, DJ(1), DJ(7), S->fem ? 0.74f : 0.86f, &srx, &sry);
     int d = dseg2(D, cx, cy, wx, wy, rc, rw, NULL, NULL);
     int d2 = dseg2(D, slx, sly, srx, sry, rs, rs, NULL, NULL);
     dsmin(D, d, d2, 0.06f);
@@ -2014,7 +2016,7 @@ static void fig_outfit(fdr *D, const fsty *S, int tcov) {
     dframe(D, DJ(2), DJ(0), D->k, &tv, &ty); /* metres: right, and up from the neck */
     int tu = cg1(b, OP_(NEG), ty);
     cg_f(b, ty);
-    int turn = cg_u(D->ub + 2);
+    int turn = cg_u(B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3); /* the body's turn */
     /* the front turns with the body: its middle slides toward the facing side and narrows */
     cg_op(b, OP_(MAD), tv, turn, C(-0.06f), tv);
     int nar = cg1(b, OP_(ABS), turn);
@@ -2237,13 +2239,20 @@ static void fig_arms(fdr *D, const fsty *S, int tcov) {
         int far = side ? cg1(b, OP_(MOV), zf) : cg2(b, OP_(SUB), C(1.0f), zf);
         D->mask = cg2(b, OP_(MUL), far, tcov);
         cg_op(b, OP_(MAD), D->mask, D->mask, C(-1.0f), C(1.0f));
-        float ru = (S->fem ? 0.04f : 0.046f) * Lm, re = (S->fem ? 0.033f : 0.038f) * Lm, rw = (S->fem ? 0.024f : 0.028f) * Lm;
+        float ru = (S->fem ? 0.034f : 0.042f) * Lm, re = (S->fem ? 0.026f : 0.033f) * Lm, rw = (S->fem ? 0.019f : 0.025f) * Lm;
+        /* the arm hangs from inside the skeleton's shoulder: a girl's shoulders are narrow */
+        int rx, ry, fx, fy;
+        dlerp(D, DJ(1), DJ(sh), S->fem ? 0.84f : 0.95f, &rx, &ry);
+        dlerp(D, DJ(el), DJ(ha), 0.3f, &fx, &fy); /* the forearm's swell, just below the elbow */
         {
             SCOPE_BEGIN
             int qx, qy;
-            int d = dseg(D, DJ(sh), DJ(el), ru, re, &qx, &qy);
-            int d2 = dseg(D, DJ(el), DJ(ha), re, rw, NULL, NULL);
-            dsmin(D, d, d2, 0.015f);
+            int d = dseg2(D, rx, ry, d2x(f, DJ(el)), d2y(f, DJ(el)), ru, re, &qx, &qy);
+            int d2 = dseg2(D, d2x(f, DJ(el)), d2y(f, DJ(el)), fx, fy, re, re * 1.15f, NULL, NULL);
+            dsmin(D, d, d2, 0.012f);
+            cg_f(b, d2);
+            d2 = dseg2(D, fx, fy, d2x(f, DJ(ha)), d2y(f, DJ(ha)), re * 1.15f, rw, NULL, NULL);
+            dsmin(D, d, d2, 0.012f);
             int d3 = dseg(D, DJ(ha), fist, rw * 1.05f, rw * 1.25f, NULL, NULL); /* the hand */
             dsmin(D, d, d3, 0.01f);
             dlay(D, d, S->skin, qx, qy, ru * 2.5f, 0.9f);
@@ -2255,10 +2264,10 @@ static void fig_arms(fdr *D, const fsty *S, int tcov) {
             int qx, qy;
             int d;
             if (S->sleeve <= 0.5f) {
-                d = dseg(D, DJ(sh), slv, ru + loose, ru + loose + 0.004f, &qx, &qy);
+                d = dseg2(D, rx, ry, d2x(f, slv), d2y(f, slv), ru + loose, ru + loose + 0.004f, &qx, &qy);
             } else {
-                d = dseg(D, DJ(sh), DJ(el), ru + loose, re + loose, &qx, &qy);
-                int d2 = dseg(D, DJ(el), slv, re + loose, re + loose * 0.8f + wide * S->hs, NULL, NULL);
+                d = dseg2(D, rx, ry, d2x(f, DJ(el)), d2y(f, DJ(el)), ru + loose, re + loose, &qx, &qy);
+                int d2 = dseg(D, DJ(el), slv, re * 1.1f + loose, re + loose * 1.1f + wide * S->hs, NULL, NULL);
                 dsmin(D, d, d2, 0.012f);
             }
             dlay(D, d, S->top, qx, qy, ru * 2.5f, 1.0f);
@@ -2366,7 +2375,7 @@ static void fig_head(fdr *D, const fsty *S) {
     int hx, hy;
     dframe(D, DJ(3), DJ(2), Rk, &hx, &hy);
     int turn = cg_u(D->ub + 2);
-    int fz = cg_u(B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3 + 2);
+    int fz = cg_u(D->ub + 8); /* the face, which may turn from the body */
     int fv = cg3(b, OP_(SSTEP), C(0.5f), C(0.15f), fz); /* 1: the face is toward us */
     int pxh = cg2(b, OP_(DIV), D->aa, Rk);              /* a pixel in head units */
     int qx = cg2(b, OP_(MUL), hx, Rk), qy = cg2(b, OP_(MUL), hy, Rk);
@@ -2606,6 +2615,60 @@ static void fig_head(fdr *D, const fsty *S) {
             int om = dins(D, md, pxh);
             cgi2(b, OP_(MUL), om, fv);
             dpaint(D, om, 0.18f, 0.07f, 0.09f);
+        } else if (S->talk) {
+            /* speaking: the mouth opens with each syllable the host sets (0 .. 1), a soft
+             * rounded opening, its top flatter than its bottom, with the tongue low in it; between
+             * syllables it closes back to the line of a smile */
+            int mo = cg_u(D->ub + 3);
+            int op = cg2(b, OP_(MUL), mo, C(5.0f));
+            cg_op(b, OP_(SAT), op, op, 0, 0);
+            {
+                SCOPE_BEGIN
+                int cv = cg2(b, OP_(MUL), mx, mx);
+                cg_op(b, OP_(MAD), cv, cv, C(-1.6f), my);
+                cg_op(b, OP_(ABS), cv, cv, 0, 0);
+                cgi2(b, OP_(SUB), cv, C(0.014f));
+                int mm = dins(D, cv, pxh);
+                cgi2(b, OP_(MUL), mm, dins(D, cg2(b, OP_(SUB), cg1(b, OP_(ABS), mx), C(0.1f)), pxh));
+                cgi2(b, OP_(MUL), mm, cg2(b, OP_(MUL), fv, C(0.85f)));
+                cgi2(b, OP_(MUL), mm, cg2(b, OP_(SUB), C(1.0f), op));
+                dpaint(D, mm, 0.38f, 0.16f, 0.17f);
+                SCOPE_END
+            }
+            {
+                SCOPE_BEGIN
+                int hh = cg3(b, OP_(MAD), mo, C(0.07f), C(0.012f)); /* half-height */
+                int cy = cg3(b, OP_(MAD), mo, C(0.035f), my);         /* opens downward */
+                int ex = cg2(b, OP_(MUL), mx, C(1.0f / 0.085f));
+                int ey = cg2(b, OP_(DIV), cy, hh);
+                /* flatter above the middle: the top lip is a straighter line */
+                int up = cg3(b, OP_(SSTEP), C(0.0f), C(0.6f), ey);
+                cg_op(b, OP_(MAD), up, up, C(0.7f), C(1.0f));
+                cgi2(b, OP_(MUL), ey, up);
+                int md = cg2(b, OP_(LEN2), ex, ey);
+                cgi2(b, OP_(SUB), md, C(1.0f));
+                cgi2(b, OP_(MUL), md, hh);
+                int mm = dins(D, md, pxh);
+                cgi2(b, OP_(MUL), mm, fv);
+                cgi2(b, OP_(MUL), mm, op);
+                dpaint(D, mm, 0.42f, 0.12f, 0.15f);
+                /* the tongue: the lower part of the opening */
+                int tg = cg2(b, OP_(SUB), ey, C(0.75f));
+                cg_op(b, OP_(LEN2), tg, cg2(b, OP_(MUL), ex, C(0.8f)), tg, 0);
+                cgi2(b, OP_(SUB), tg, C(0.62f));
+                cgi2(b, OP_(MUL), tg, hh);
+                int tm = dins(D, tg, pxh);
+                cgi2(b, OP_(MUL), tm, mm);
+                dpaint(D, tm, 0.88f, 0.45f, 0.45f);
+                /* the lip line around it */
+                cg_op(b, OP_(ABS), md, md, 0, 0);
+                cgi2(b, OP_(SUB), md, C(0.011f));
+                int om = dins(D, md, pxh);
+                cgi2(b, OP_(MUL), om, fv);
+                cgi2(b, OP_(MUL), om, op);
+                dpaint(D, om, 0.22f, 0.08f, 0.1f);
+                SCOPE_END
+            }
         } else {
             int cv = cg2(b, OP_(MUL), mx, mx);
             cg_op(b, OP_(MAD), cv, cv, C(-1.6f), my); /* corners lifted: a slight smile */
@@ -5182,12 +5245,14 @@ static void project_figures(const b1u_scene *s, float *U) {
         float *X = &O[B1U_FIG2D_NPT * 2];
         X[0] = k;
         X[1] = zp;
-        X[2] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_FACE * 3]; /* head turn */
-        X[3] = 0;
+        X[2] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_HEADFACE * 3]; /* head turn */
+        X[3] = s->fig_mode == B1U_SOLO_TALK ? b1u_talk_mouth(s->seed, f, s->nfigures, U[B1U_U_TIME]) : 0.0f;
         X[4] = lo[0] - m;
         X[5] = hi[0] + m;
         X[6] = lo[1] - m;
         X[7] = hi[1] + m;
+        X[8] = U[B1U_R3_FIGPTS + f * B1U_R3_FIGPTS_SZ + B1U_FF_HEADFACE * 3 + 2]; /* the face toward us (< 0) */
+        X[9] = 0;
     }
 }
 
@@ -5260,8 +5325,11 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
             } else {
                 for (int fg = 0; fg < s->nfigures && fg < 2; fg++) {
                     float root[3] = {fg ? 0.85f : -0.1f, 0, U[B1U_U_CAMZ] + 2.8f + fg * 0.9f}, J[16][3];
-                    b1u_pose_at(s->fig_mode > 0 ? s->fig_mode : B1U_SOLO_IDLE, t, s->tempo, s->seed + fg, root,
-                                -1.5708f + 0.5f - fg * 1.0f, J);
+                    if (s->fig_mode == B1U_SOLO_TALK)
+                        b1u_pose_talk(t, s->seed, fg, s->nfigures, root, -1.5708f + 0.5f - fg * 1.0f, J);
+                    else
+                        b1u_pose_at(s->fig_mode > 0 ? s->fig_mode : B1U_SOLO_IDLE, t, s->tempo, s->seed + fg, root,
+                                    -1.5708f + 0.5f - fg * 1.0f, J);
                     float hs = s->figs[fg].height > 0 ? s->figs[fg].height / 1.75f : 1.0f;
                     for (int j = 0; j < 16; j++) {
                         float *o = &U[B1U_R3_FIG + (fg * B1U_FIG_JOINTS + j) * 3];
@@ -5318,7 +5386,10 @@ void b1u_animate_paint(const b1u_scene *s, b1u_fabric *f, float t, int frame) {
                 float root[3] = {x, 0, z}, J[16][3];
                 /* forward is (cos h, 0, sin h): -pi/2 faces the camera, turned a little to three-quarter */
                 float heading = moving ? -1.5708f : -1.5708f + 0.5f - f * 1.0f;
-                b1u_pose_at(s->fig_mode > 0 ? s->fig_mode : B1U_SOLO_IDLE, t, s->tempo, s->seed + f, root, heading, J);
+                if (s->fig_mode == B1U_SOLO_TALK)
+                    b1u_pose_talk(t, s->seed, f, s->nfigures, root, heading, J);
+                else
+                    b1u_pose_at(s->fig_mode > 0 ? s->fig_mode : B1U_SOLO_IDLE, t, s->tempo, s->seed + f, root, heading, J);
                 float hs = s->figs[f].height > 0 ? s->figs[f].height / 1.75f : 1.0f;
                 for (int j = 0; j < 16; j++) {
                     float *o = &U[B1U_R3_FIG + (f * B1U_FIG_JOINTS + j) * 3];

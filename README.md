@@ -153,8 +153,18 @@ a cel:
 - **Grounding.** A contact shadow grounds the figure, and the halftone finish stays off the character.
 
 The figure is depth-tested into the world, so trunks and foreground grass can overlap it. It
-stands three-quarter to the camera, faces whoever it talks to, or walks toward a tracking
-camera. Framing words move the camera: "close-up" or "portrait" frames the head and
+stands three-quarter to the camera or walks toward a tracking camera.
+- **Standing.** Its arms hang loose, its hands clasp in front of its waist, or one hand rests on its hip, by the seed.
+- **Walking and running.** Walking, its arms swing from the shoulder. Running, they pump bent at the elbow.
+
+**Characters talk.** Words such as "talking", "chatting", "conversation" or "whispering" start
+a conversation, and one schedule drives the picture and the sound:
+- the speakers take turns, and a lone speaker pauses between sentences;
+- each turn is a phrase of Japanese-sounding syllables, spoken by the formant voice in the speaker's register and from the speaker's side of the stereo field;
+- the speaker's mouth opens with the vowel of each syllable as the voice says it: wide for "a", narrow for "i" and "u", closed between words;
+- the speaker's hand rises to gesture with the words, and now and then both hands open;
+- the listener nods, and both turn their heads to each other;
+- the music steps back under the dialogue. Framing words move the camera: "close-up" or "portrait" frames the head and
 shoulders, and "medium shot" frames the waist up.
 
 ```sh
@@ -162,6 +172,7 @@ shoulders, and "medium shot" frames the waist up.
 ./bin/b1u video  "a samurai girl walking in a cherry blossom forest" -d 8 -o samurai.avi
 ./bin/b1u render "close-up of a girl in a school uniform standing in a forest" -o seifuku.png
 ./bin/b1u video  "a boy and a girl talking in a school hallway at sunset" -d 3 --fps 16 -o hall.gif
+./bin/b1u video  "medium shot of a boy and a girl talking in a school hallway at sunset" -d 6 -o talk.avi  # with voices
 ```
 
 Prompt words fix what they name, such as "snowy mountains at dawn", "cherry blossoms by a
