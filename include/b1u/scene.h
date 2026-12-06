@@ -88,7 +88,7 @@ enum { B1U_GARM_NONE = 0, B1U_GARM_JACKET, B1U_GARM_ROBE, B1U_GARM_PANTS, B1U_GA
        B1U_GARM_HOOD, B1U_GARM_COUNT };
 /* whole outfits the drawn characters know (the garments still carry the colours) */
 enum { B1U_OUTFIT_NONE = 0, B1U_OUTFIT_SAILOR /* sailor-collar school uniform */, B1U_OUTFIT_GAKURAN /* standing-collar school uniform */,
-       B1U_OUTFIT_COUNT };
+       B1U_OUTFIT_ROBOT /* a machine: armour plates over a dark frame, a visor head, glowing eyes */, B1U_OUTFIT_COUNT };
 enum { B1U_CPAT_SOLID = 0, B1U_CPAT_STRIPES, B1U_CPAT_KOI, B1U_CPAT_CHECK, B1U_CPAT_DOTS, B1U_CPAT_WAVES, B1U_CPAT_COUNT };
 #define B1U_MAX_GARM 6
 /* one garment; all floats so a whole outfit serialises as one numeric field */

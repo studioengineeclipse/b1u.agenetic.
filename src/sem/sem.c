@@ -250,6 +250,7 @@ typedef struct {
 /* character traits named in a prompt; -1 = leave to the generator */
 typedef struct {
     int body, hair, ears, horns, tail, fem, archetype, brow_set, pend_pattern;
+    int robot;          /* a machine: "robot", "mecha", "android" */
     float brow;
     int ngarm;
     struct { int type, pattern, has_color; float color[3]; } garm[B1U_MAX_GARM];
@@ -378,6 +379,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
     char toks[160][32];
     int nt = tokenize(prompt, toks, 160);
     int pend_count = 0, pend_color = 0, pend_color2 = 0, pend_mat = -1, pend_anim = 0;
+    int last_color_tok = -10; /* the token of the last colour word: "a red robot" */
     float pc[3] = {0}, pc2[3] = {0}, pend_scale = 1.0f;
     int last_group = -1, since_group = 99;
     for (int i = 0; i < nt; i++) {
@@ -449,6 +451,7 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             next_subject(P, &pend_color, &pend_color2, pc);
         switch (e->cat) {
         case L_COLOR:
+            last_color_tok = i;
             if (pend_color) { pend_color2 = 1; set3(pc2, e->f0, e->f1, e->f2); }
             else { pend_color = 1; set3(pc, e->f0, e->f1, e->f2); }
             if (P->ncolors < 4) {
@@ -467,6 +470,27 @@ static void parse_prompt(b1u_scene *s, parse_t *P, const char *prompt) {
             break;
         case L_SHAPE:
         case L_COMP:
+            if (e->a == C_ROBOT) {
+                /* a robot is a character, drawn as a machine: it is counted, fights and talks as
+                 * a person does ("a girl fights a robot", "a robot girl", "two robots") */
+                int plural = pend_count >= 2 || (!pend_count && strcmp(norm, toks[i]) != 0);
+                /* a colour just before the word is the robot's ("a girl and a red robot") */
+                int own = pend_color && i - last_color_tok <= 1;
+                if (own) pend_color = pend_color2 = 0;
+                if (i - P->last_person_tok > 1) {
+                    if (P->persons >= 1) next_subject(P, &pend_color, &pend_color2, pc);
+                    P->persons += pend_count ? pend_count : plural ? 2 : 1;
+                }
+                P->last_person_tok = i;
+                (P->subj ? &P->ch2 : &P->ch)->robot = 1;
+                if (own) {
+                    P->outfit_set[P->subj] = 1;
+                    memcpy(P->outfit[P->subj], pc, sizeof P->outfit[0]);
+                }
+                if (plural) P->ch.robot = P->ch2.robot = 1;
+                pend_count = 0;
+                break;
+            }
             if (last_group >= 0 && since_group == 1 && !pend_count && !pend_color &&
                 (P->g[last_group].kind == e->a || !strcmp(norm, "gate") || !strcmp(norm, "tree") ||
                  !strcmp(norm, "building") || !strcmp(norm, "house") || !strcmp(norm, "tower"))) {
@@ -1373,6 +1397,52 @@ static b1u_garment *find_garm(b1u_figure_look *L, int type) {
     return NULL;
 }
 
+/* a robot: armour (the "jacket" and "pants" carry its main and secondary plate colours, the
+ * jacket's second colour its trim), a dark frame where a person has skin, no hair, and eyes that
+ * glow. Tall and broad unless the prompt says "girl" ("a robot girl": a slimmer android). */
+static void gen_robot(b1u_figure_look *L, const char_hints *h, b1u_rng *r, int idx, int fight) {
+    static const float schemes[5][3][3] = {
+        {{0.90f, 0.90f, 0.92f}, {0.82f, 0.13f, 0.12f}, {0.16f, 0.25f, 0.58f}}, /* white, red trim, blue */
+        {{0.44f, 0.47f, 0.52f}, {0.96f, 0.52f, 0.10f}, {0.22f, 0.23f, 0.27f}}, /* gunmetal, orange */
+        {{0.42f, 0.48f, 0.33f}, {0.80f, 0.70f, 0.42f}, {0.25f, 0.28f, 0.21f}}, /* olive, tan */
+        {{0.68f, 0.12f, 0.14f}, {0.16f, 0.15f, 0.18f}, {0.30f, 0.30f, 0.34f}}, /* crimson, black */
+        {{0.30f, 0.28f, 0.46f}, {0.92f, 0.80f, 0.25f}, {0.17f, 0.17f, 0.25f}}, /* indigo, gold */
+    };
+    static const float glow[4][3] = {{0.35f, 0.95f, 1.0f}, {1.0f, 0.22f, 0.16f}, {0.45f, 1.0f, 0.45f}, {1.0f, 0.74f, 0.22f}};
+    int fem = h->fem == 1;
+    L->fem = fem ? 1 : 2;
+    L->outfit = B1U_OUTFIT_ROBOT;
+    L->body = h->body >= 0 ? h->body : B1U_BODY_ADULT;
+    int chibi = L->body == B1U_BODY_CHIBI || L->body == B1U_BODY_PLUSH;
+    L->head = chibi ? 1.5f : fem ? 1.0f : 0.92f;
+    L->limb = chibi ? 1.2f : fem ? 1.0f : 1.22f;
+    L->girth = chibi ? 1.1f : fem ? 0.95f : L->body == B1U_BODY_HEAVY ? 1.38f : 1.2f;
+    L->height = chibi ? 1.1f : fem ? b1u_rng_range(r, 1.65f, 1.8f) : b1u_rng_range(r, 1.95f, 2.15f);
+    L->hair_style = B1U_HAIR_BALD;
+    L->ears = B1U_EARS_NONE;
+    L->horns = h->horns > 0 ? 2 : 0;
+    L->horn_len = 0.15f;
+    L->eye_size = 1.0f;
+    L->brow = h->brow_set ? h->brow : fight ? 0.8f : 0.2f;
+    int sc = (int)(b1u_rng_next(r) % 5);
+    if (fight && idx == 1 && sc == 0) sc = 3; /* the opponent in a fight leans to the darker schemes */
+    /* eyes: an opponent glows red or amber, others any colour */
+    int gi = (int)(b1u_rng_next(r) % 4);
+    if (fight && idx == 1) gi = gi & 1 ? 1 : 3;
+    else if (fem) gi = gi & 1 ? 0 : 2; /* an android girl's eyes glow cyan or green */
+    cp3(L->eye_color, glow[gi]);
+    set3(L->skin, 0.20f, 0.21f, 0.25f); /* the frame between the plates */
+    cp3(L->hair, schemes[sc][1]);
+    add_garm(L, B1U_GARM_PANTS, schemes[sc][2], 0, 0.9f, 0, 0);
+    add_garm(L, B1U_GARM_JACKET, schemes[sc][0], 0, 0.1f, 0, 1.0f);
+    cp3(L->garm[L->ngarm - 1].color2, schemes[sc][1]);
+    /* a colour the prompt named for a garment colours the plates */
+    for (int i = 0; i < h->ngarm; i++)
+        if (h->garm[i].has_color) cp3(L->garm[1].color, h->garm[i].color);
+    cp3(L->cloth, L->garm[1].color);
+    cp3(L->cloth2, L->garm[0].color);
+}
+
 static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, int idx, int fight) {
     static const float hair_pal[9][3] = {{0.07f, 0.06f, 0.08f}, {0.22f, 0.13f, 0.08f}, {0.45f, 0.22f, 0.10f},
                                          {0.92f, 0.78f, 0.42f}, {0.88f, 0.88f, 0.92f}, {0.70f, 0.10f, 0.12f},
@@ -1381,6 +1451,10 @@ static void gen_character(b1u_figure_look *L, const char_hints *h, b1u_rng *r, i
                                          {0.66f, 0.46f, 0.32f}, {0.46f, 0.30f, 0.21f}};
     float keep_h = L->height;
     memset(L, 0, sizeof *L);
+    if (h->robot) {
+        gen_robot(L, h, r, idx, fight);
+        return;
+    }
     int fem = h->fem >= 0 ? h->fem : (int)(b1u_rng_next(r) & 1);
     L->fem = fem ? 1 : 2;
     int body = h->body >= 0 ? h->body : (fight ? (b1u_rng_unit(r) < 0.25 ? B1U_BODY_HEAVY : B1U_BODY_ADULT)
@@ -1637,7 +1711,8 @@ int b1u_scene_from_prompt(b1u_scene *s, const char *prompt, uint64_t seed) {
                     s->nfigures = 1;
                     s->fig_mode = P.action ? P.action : B1U_SOLO_IDLE;
                     gen_character(&s->figs[0], &P.ch, &w, 0, 0);
-                    if (P.leftover_color == 99 && !P.ch.ngarm && s->figs[0].ngarm) {
+                    if (P.outfit_set[0] && s->figs[0].outfit == B1U_OUTFIT_ROBOT) dress_top(&s->figs[0], P.outfit[0]); /* "a white robot" */
+                    else if (P.leftover_color == 99 && !P.ch.ngarm && s->figs[0].ngarm) {
                         /* "a girl in red": the colour dresses her outermost top */
                         for (int gi = s->figs[0].ngarm - 1; gi >= 0; gi--)
                             if ((int)s->figs[0].garm[gi].type == B1U_GARM_JACKET || (int)s->figs[0].garm[gi].type == B1U_GARM_ROBE) {

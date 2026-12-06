@@ -1600,6 +1600,19 @@ static void composite_guide(const b1u_synth *s, const uint8_t *guide, const floa
     }
 }
 
+/* a cut between two consecutive corpus frames: their shot descriptors are far apart */
+#define SRC_CUT 0.45
+/* the most a slot's character may change in one step (silhouette, place, size) and still be
+ * the same character moving; past it the slot holds its frame */
+#define SLOT_TRACK 1.2
+static int src_cut(const b1u_synth *s, int a, int b) {
+    const float *u = s->desc + (size_t)a * DESC_N, *v = s->desc + (size_t)b * DESC_N;
+    double d = 0;
+    for (int q = 0; q < DESC_N; q++) d += (double)(u[q] - v[q]) * (u[q] - v[q]);
+    if (getenv("B1U_SYNTH_DEBUG")) fprintf(stderr, "    cut? frames %d-%d distance %.4f\n", a, b, d);
+    return d > SRC_CUT;
+}
+
 /* continuing a shot: B1U's figures have moved; find them again and re-place the corpus
  * characters on them (finest level only) */
 static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsubj) {
@@ -1639,8 +1652,10 @@ static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsub
     for (int k = s->o.k - s->nsubj; k < s->o.k; k++) {
         const scomp *c0 = &s->cand[s->slot_cand0[k]];
         int f0 = c0->frame, src = s->src[f0], lo = f0, hi = f0;
-        while (lo > 0 && s->src[lo - 1] == src) lo--;
-        while (hi + 1 < s->N && s->src[hi + 1] == src) hi++;
+        /* within its own shot of the clip: a cut in the source (the whole frame's layout
+         * changes at once) ends the span, so the character never jumps to another shot */
+        while (lo > 0 && s->src[lo - 1] == src && !src_cut(s, lo - 1, lo)) lo--;
+        while (hi + 1 < s->N && s->src[hi + 1] == src && !src_cut(s, hi, hi + 1)) hi++;
         int span = hi - lo, target = f0;
         if (span > 0) {
             int ph = (f0 - lo + step) % (2 * span);
@@ -1659,7 +1674,7 @@ static void follow_figures(b1u_synth *s, const uint8_t *guide, const float *gsub
                        fabs(log((cd->y1 - cd->y0 + 1) / (cur->y1 - cur->y0 + 1)));
             if (d < best) { best = d; bc = c; }
         }
-        if (bc >= 0 && best < 2.5) {
+        if (bc >= 0 && best < SLOT_TRACK) {
             s->slot_cand[k] = bc;
             s->chosen[k] = target;
         }

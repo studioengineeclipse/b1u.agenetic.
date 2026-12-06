@@ -112,7 +112,7 @@ static const b1u_lex LEX[] = {
     K("town", C_CITY), K("metropolis", C_CITY), K("buildings", C_CITY), K("building", C_TOWER),
     K("downtown", C_CITY), K("forest", C_FOREST), K("woods", C_FOREST), K("jungle", C_FOREST), K("grove", C_FOREST),
     K("snowman", C_SNOWMAN), K("mushroom", C_MUSHROOM), K("toadstool", C_MUSHROOM), K("planet", C_PLANET),
-    K("saturn", C_PLANET), K("robot", C_ROBOT), K("mech", C_ROBOT), K("android", C_ROBOT), K("arch", C_ARCH),
+    K("saturn", C_PLANET), K("robot", C_ROBOT), K("mech", C_ROBOT), K("android", C_ROBOT), K("mecha", C_ROBOT), K("droid", C_ROBOT), K("cyborg", C_ROBOT), K("automaton", C_ROBOT), K("arch", C_ARCH),
     K("archway", C_ARCH), K("portal", C_ARCH), K("doorway", C_ARCH), K("pillars", C_PILLARS), K("colonnade", C_PILLARS),
     K("ruins", C_PILLARS), K("crystals", C_CRYSTALS), K("crystal", C_CRYSTALS), K("rocks", C_ROCKS),
     K("stones", C_ROCKS), K("lantern", C_LANTERN), K("lamp", C_LANTERN), K("car", C_CAR), K("truck", C_CAR),

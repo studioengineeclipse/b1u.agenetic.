@@ -100,8 +100,8 @@ The lexicon binds about 800 words across 27 concept classes. You can list them w
 - **Painted scenes:** every prompt renders as an animated painted scene. Interior words ("hallway", "classroom", "school") choose the hall; everything else is the outdoor world described below.
 
 Prompts never produce 3D primitives, capsule figures or motion-graphics shapes. Words for
-objects B1U cannot paint ("golden torus", "robot") are recorded and perturb the seed of the
-scene, like unbound words.
+objects B1U cannot paint ("golden torus") are recorded and perturb the seed of the scene, like
+unbound words.
 
 Words B1U has no model for are reported as *unbound*. They still perturb the seed and
 compose a world, never a sculpture. B1U does not claim to understand words it doesn't.
@@ -167,7 +167,20 @@ a conversation, and one schedule drives the picture and the sound:
 - the music steps back under the dialogue. Framing words move the camera: "close-up" or "portrait" frames the head and
 shoulders, and "medium shot" frames the waist up.
 
+**Robots.** "Robot", "mecha", "mech", "android", "cyborg", "droid" and "automaton" name a
+character that is drawn as a machine, never as a person. It fights, walks and talks like any
+other character ("a girl with a sword fights a robot", "two robots fight", "a girl and a red
+robot talking").
+- **Body.** Armour plates sit over a dark jointed frame: plated thighs, knee guards, shins that flare toward the ankle, boots, ribbed waist and neck, a broad chest plate with vents and a glowing core, heavy gauntlets and big shoulder guards. Seams and trim bands mark the plates.
+- **Head.** A domed helmet with a squared jaw and a grilled face plate, side sensor pods, a dark visor with two glowing eyes, and a V-shaped crest. The eyes slope fiercely in a fight, and they brighten as the robot speaks.
+- **Robot girl.** "A robot girl" or "an android girl" is slimmer, with a rounder helmet, a smooth face, round cyan or green eyes, headphone-like pods, and plates cut like a fringe and falling like hair behind her head.
+- **Shading.** The plates are cel-painted metal: a flat colour, a hard shadow that deepens toward the far edge, and a bright specular streak on the lit side.
+- **Colour.** A colour named just before the word colours the main plates ("a white robot"). Otherwise the seed picks a scheme: white with red and blue, gunmetal with orange, olive with tan, crimson with black, or indigo with gold. An opponent in a fight glows red or amber.
+- **Voice.** A robot's lines go through a ring modulator and are quantised, so it sounds like a machine.
+
 ```sh
+./bin/b1u render "a girl with a sword fights a robot in a city arena anime" -o robot.png
+./bin/b1u render "close-up of a robot girl talking in a forest" -o android.png
 ./bin/b1u render "a catgirl with koi pants by a lake" -o cat.png
 ./bin/b1u video  "a samurai girl walking in a cherry blossom forest" -d 8 -o samurai.avi
 ./bin/b1u render "close-up of a girl in a school uniform standing in a forest" -o seifuku.png

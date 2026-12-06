@@ -79,6 +79,18 @@ one as an anime character (`fig_style`, `fig_back`, `fig_legs`, `fig_skirt`, `fi
 - the parts are laid back to front, each with a flat cel colour, a shadow band away from the sun, and ink;
 - a mask stops the far arm and the far leg from painting over the body in front of them.
 
+A robot (`B1U_OUTFIT_ROBOT`, set by `gen_robot` in `src/sem/sem.c`) is drawn by `fig_robot`
+instead, from the same joints:
+- `rob_legs`, `rob_neck`, `rob_torso`, `rob_arms` and `rob_head` lay armour plates over a dark frame, with the same far-limb masks;
+- the look's garments carry the plate colours: the jacket the main plates, its second colour the trim, and the trousers the secondary plates. The skin carries the frame and the eye colour the glow;
+- `dband` paints trim bands and panel cuts across a part, and `dseam` draws a seam inside a part;
+- `dglow` paints a light (eyes, chest core) with a bright core and a halo;
+- with `fdr.metal` set, `dlay` paints metal: a deeper shadow core and a hard specular streak.
+
+The hall leaves the robot fewer free registers than the forest. `dlay` keeps its shadow and ink
+temporaries in their own scopes, which holds the robot's head under the 64-register file there.
+A unit test compiles the robot in the hall to keep that true.
+
 A conversation (`fig_mode` 5, `B1U_SOLO_TALK`) runs on one schedule in
 `src/render/choreo.c`.
 - `b1u_talk_turns` lists the turns of speech, and `b1u_talk_phrase` gives each turn's words as romaji.

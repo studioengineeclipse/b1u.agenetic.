@@ -200,9 +200,13 @@ Rejected by the evaluation gate:
   holds the drawing steady from frame to frame.
 - **Moving characters.** Characters move as they were drawn. Each subject slot steps through
   the following frames of its own source clip at the corpus's sampling rate (0.25 s, which at
-  12 fps is animating on threes), ping-ponging at the clip's ends. Each step tracks the
-  character by silhouette and box, and re-places it on B1U's moving figure. On those atoms the
-  new pose replaces the old one as the texture target.
+  12 fps is animating on threes), ping-ponging at the ends of its own shot in that clip. A cut
+  in the source (the shot descriptors of two consecutive frames more than `SRC_CUT`, 0.45,
+  apart) ends the span, so a character never jumps to another shot. Each step tracks the
+  character by silhouette, place and size, and re-places it on B1U's moving figure. A step
+  that changes it by more than `SLOT_TRACK` (1.2) is not the same character moving, and the
+  slot holds its frame. On the atoms of an accepted step, the new pose replaces the old one as
+  the texture target.
 - **Cuts.** A cut in the guide (a mean change above `--cut`, by default 0.06) starts a new
   shot with the full pyramid. Inside one video, a cut keeps the world bands and the plate (the
   same place, seen anew) and picks the characters again for the new framing, so a close-up

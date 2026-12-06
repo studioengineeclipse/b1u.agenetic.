@@ -1796,6 +1796,95 @@ static void test_conversation(void) {
     free(s);
 }
 
+/* ------------------------------------------------------------------ robots */
+static void test_robots(void) {
+    section("robots: a machine character, drawn as one");
+    b1u_scene *s = malloc(sizeof *s), *h = malloc(sizeof *h);
+    /* words */
+    b1u_scene_from_prompt(s, "a girl with a sword fights a robot in a city arena anime", 7);
+    CHECK(s->nfigures == 2 && s->fig_mode == 0, "a girl fights a robot: two fighters (%d, mode %d)", s->nfigures, s->fig_mode);
+    CHECK(s->figs[0].outfit != B1U_OUTFIT_ROBOT && s->figs[0].fem == 1, "the girl is a girl");
+    CHECK(s->figs[1].outfit == B1U_OUTFIT_ROBOT && s->figs[1].hair_style == B1U_HAIR_BALD && s->figs[1].height > 1.9f,
+          "the robot is a tall machine with no hair (outfit %d, %.2f m)", s->figs[1].outfit, s->figs[1].height);
+    CHECK(!strstr(s->unbound, "robot"), "\"robot\" is understood");
+    b1u_scene_from_prompt(s, "a robot walking in a forest", 1);
+    CHECK(s->nfigures == 1 && s->figs[0].outfit == B1U_OUTFIT_ROBOT && s->fig_mode == B1U_SOLO_WALK, "a lone robot walks");
+    b1u_scene_from_prompt(s, "two robots fight", 1);
+    CHECK(s->nfigures == 2 && s->figs[0].outfit == B1U_OUTFIT_ROBOT && s->figs[1].outfit == B1U_OUTFIT_ROBOT, "two robots");
+    const char *words[4] = {"a mecha in a forest", "an android in a forest", "a cyborg in a forest", "a droid in a forest"};
+    int all = 1;
+    for (int k = 0; k < 4; k++) {
+        b1u_scene_from_prompt(s, words[k], 1);
+        all &= s->nfigures == 1 && s->figs[0].outfit == B1U_OUTFIT_ROBOT;
+    }
+    CHECK(all, "mecha, android, cyborg and droid are robots");
+    b1u_scene_from_prompt(s, "a white robot walking in a city", 1);
+    CHECK(s->figs[0].cloth[0] > 0.9f && s->figs[0].cloth[2] > 0.9f, "a white robot has white plates (%.2f %.2f %.2f)",
+          s->figs[0].cloth[0], s->figs[0].cloth[1], s->figs[0].cloth[2]);
+    b1u_scene_from_prompt(s, "a girl and a red robot talking", 1);
+    CHECK(s->figs[0].outfit != B1U_OUTFIT_ROBOT && s->figs[1].outfit == B1U_OUTFIT_ROBOT && s->figs[1].cloth[0] > 0.7f &&
+              s->figs[1].cloth[2] < 0.3f && s->fig_mode == B1U_SOLO_TALK,
+          "the colour before \"robot\" is the robot's, not the girl's");
+    b1u_scene_from_prompt(s, "a robot girl talking with a boy in a school hallway", 1);
+    CHECK(s->figs[0].outfit == B1U_OUTFIT_ROBOT && s->figs[0].fem == 1 && s->figs[1].outfit != B1U_OUTFIT_ROBOT,
+          "a robot girl is one android girl, and the boy is in uniform");
+    /* drawing: the robot's program compiles and verifies in the hall (its tightest registers) and
+     * the forest, renders the same on any thread count, and is drawn differently from a person */
+    const char *prompts[2] = {"a robot girl talking with a boy in a school hallway", "a girl with a sword fights a robot in a forest"};
+    char err[256];
+    for (int k = 0; k < 2; k++) {
+        b1u_scene_from_prompt(s, prompts[k], 5);
+        b1u_program prog;
+        CHECK(b1u_compile_paint(s, &prog, err, sizeof err) == 0, "compile '%s': %s", prompts[k], err);
+        CHECK(b1u_verify(&prog, B1U_ENGINE_PLANES, err, sizeof err) == 0, "verify '%s': %s", prompts[k], err);
+        b1u_program_free(&prog);
+    }
+    const int W = 160, H = 90;
+    uint8_t *a = malloc(W * H * 3), *c = malloc(W * H * 3);
+    b1u_scene_from_prompt(h, "close-up of a girl talking in a forest", 3);
+    b1u_scene_from_prompt(s, "close-up of a robot talking in a forest", 3);
+    b1u_figure_look robot = s->figs[0];
+    memcpy(s, h, sizeof *s);
+    s->figs[0] = robot; /* the same world and shot, a robot in her place */
+    uint8_t d1[32], d2[32];
+    for (int ti = 0; ti < 2; ti++) {
+        b1u_engine *e = b1u_engine_new(W, H, ti ? 4 : 1);
+        CHECK(b1u_engine_set_scene(e, s, err, sizeof err) == 0, "robot scene: %s", err);
+        CHECK(b1u_engine_render(e, 2.0f, 48, ti ? c : a, err, sizeof err) == 0, "render: %s", err);
+        b1u_engine_free(e);
+    }
+    b1u_sha256_oneshot(a, W * H * 3, d1);
+    b1u_sha256_oneshot(c, W * H * 3, d2);
+    CHECK(!memcmp(d1, d2, 32), "the robot renders the same on 1 and 4 threads");
+    {
+        b1u_engine *e = b1u_engine_new(W, H, 2);
+        CHECK(b1u_engine_set_scene(e, h, err, sizeof err) == 0, "girl scene: %s", err);
+        CHECK(b1u_engine_render(e, 2.0f, 48, c, err, sizeof err) == 0, "render: %s", err);
+        b1u_engine_free(e);
+    }
+    int differ = 0, n = 0;
+    for (int y = H / 6; y < H; y++)
+        for (int x = W / 4; x < W * 3 / 4; x++, n++) {
+            const uint8_t *p = a + (y * W + x) * 3, *q = c + (y * W + x) * 3;
+            differ += abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) > 60;
+        }
+    CHECK(differ > n / 5, "a robot is drawn differently from a person in the same shot (%d of %d pixels)", differ, n);
+    free(a);
+    free(c);
+    /* its voice: a machine's, not hers */
+    b1u_audio va, vb;
+    memset(&va, 0, sizeof va);
+    memset(&vb, 0, sizeof vb);
+    CHECK(b1u_audio_render(s, 6.0f, 22050, &va) == 0 && b1u_audio_render(h, 6.0f, 22050, &vb) == 0, "voices render");
+    double dsum = 0;
+    for (size_t i = 0; i < va.frames * va.channels && i < vb.frames * vb.channels; i++) dsum += abs(va.pcm[i] - vb.pcm[i]);
+    CHECK(va.frames == vb.frames && dsum > 1e5, "the robot speaks in its own voice (difference %.0f)", dsum);
+    b1u_audio_free(&va);
+    b1u_audio_free(&vb);
+    free(s);
+    free(h);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -1818,6 +1907,7 @@ int main(void) {
     test_worlds();
     test_characters();
     test_conversation();
+    test_robots();
     test_game();
     test_synth();
     test_ffi();

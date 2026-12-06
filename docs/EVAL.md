@@ -582,6 +582,69 @@ The gate has no conversation case. The unit suite covers conversations:
 - bone lengths are kept while talking;
 - the talk words bind.
 
+## Robots drawn as machines, and corpus characters that stay in their shot
+
+**The guide changed.** Every fight case prompts "a girl with a sword fights a robot". Until now
+the robot was drawn as a second girl. It is now drawn as a machine: a 2.1 m armoured robot with
+a visor head and glowing eyes (see the README's "Robots"). The scenery cases and `ref-forest`
+stay **IDENTICAL**. `dlay` was also restructured to free registers sooner, and the scenery
+digests confirm that this alone changed no pixel.
+
+**The robot exposed a SYNTH fault.** With the new guide, SYNTH chose a different corpus
+character for the robot: the mecha from the user's clip. Each subject slot steps through its
+character's source clip every 0.25 s, and that clip cuts between shots, so the character
+jumped between shots every three frames. The robot drawing alone gave 30 jumps on each fight
+case (`robot only` below). Two changes in `follow_figures` (`src/synth/synth.c`) fix it:
+- **`SRC_CUT` (0.45).** A slot steps only within its own shot. Its span ends where the shot descriptor of two consecutive corpus frames changes by more than 0.45. Over the `chars360` corpus, consecutive frames 0.25 s apart have a median distance of 0.22, and 0.45 marks the most abrupt 30%.
+- **`SLOT_TRACK` (1.2, was 2.5).** A slot steps only to a frame where its character plausibly continues: a similar silhouette, place and size. Otherwise it holds its frame. At 2.5, a silhouette with no overlap still passed.
+
+Against the same robot guide, these changes cut jumps by about two thirds and raise coherence
+by about 3 points on all three fight cases. Patch error rises 6–16%, because a held frame fits
+the moving guide less closely.
+
+| measure | case | baseline (girl vs "robot" girl) | robot only | robot + SYNTH fix (blessed) |
+|---|---|---|---|---|
+| flicker median | `fight-360` | 4.44 | 7.64 | 5.81 |
+| | `fight-learn` | 9.50 | 7.81 | 5.42 |
+| | `fight-learn-fill` | 9.40 | 7.73 | 5.46 |
+| flicker mean | `fight-360` | 6.20 | 13.03 | 8.99 |
+| | `fight-learn` | 10.88 | 13.22 | 9.15 |
+| | `fight-learn-fill` | 10.51 | 12.86 | 8.85 |
+| flicker max | `fight-360` | 32.88 | 32.38 | 34.44 |
+| | `fight-learn` | 28.62 | 35.43 | 36.43 |
+| | `fight-learn-fill` | 27.37 | 34.47 | 34.16 |
+| jumps | `fight-360` | 5 | 30 | 11 |
+| | `fight-learn` | 14 | 30 | 12 |
+| | `fight-learn-fill` | 13 | 31 | 12 |
+| patch error | `fight-360` | 0.0144 | 0.0126 | 0.0135 |
+| | `fight-learn` | 0.0150 | 0.0130 | 0.0138 |
+| | `fight-learn-fill` | 0.0095 | 0.0092 | 0.0106 |
+| coherence | `fight-360` | 39.0 | 39.4 | 42.5 |
+| | `fight-learn` | 38.6 | 39.3 | 42.4 |
+| | `fight-learn-fill` | 38.9 | 39.8 | 42.5 |
+| coherence among detail | `fight-360` | 43.5 | 43.9 | 46.6 |
+| | `fight-learn` | 43.1 | 43.8 | 46.5 |
+| | `fight-learn-fill` | 44.5 | 45.0 | 47.2 |
+| layout | `fight-360` | 42.68 | 31.57 | 31.57 |
+| | `fight-learn` | 31.97 | 29.14 | 29.14 |
+| | `fight-learn-fill` | 27.32 | 25.66 | 25.66 |
+
+Against the old baseline:
+- **The real-footage fight corpus is steadier.** On `fight-learn` and `fight-learn-fill`, median flicker falls 9.5 → 5.4, mean flicker falls, jumps fall 14 → 12 and 13 → 12, and coherence rises about 4 points. Flicker max rises by about 7. `fight-learn-fill`'s patch error rises 11%.
+- **`fight-360` is less steady than before.** Median flicker rises 4.44 → 5.81 and jumps rise 5 → 11. Coherence rises 3.5 points, and patch error falls 6%.
+- **Layout falls on every fight case:** −11.1 on `fight-360`, −2.8 and −1.7 on the others. Layout correlates SYNTH's first frame with the guide's, and both changed. For the robot's place, the first frame is now a full-body mecha and a girl from the user's mecha clip. Before, it was a close-up of a corpus character's hair. That is a better frame to look at, and it scores lower. The fault behind both is the open character-slot work (task 29): the corpus characters are placed by subject, not composed into the guide's shot.
+- **Timing.** This run had the machine to itself. `fight-learn` and `fight-learn-fill` took about 115 s, against about 80 s at the last blessing, in both runs with the robot. `ref-forest`, whose output is identical, also ran 50% slower in this run, so part of that is the machine. The new timings were blessed as measured.
+
+The gate has no robot case of its own. The unit suite covers robots:
+- "robot", "mecha", "android", "cyborg" and "droid" bind, and a robot fights, walks and talks;
+- a colour just before the word colours the robot, not the person named before it;
+- the robot's program compiles and verifies in the hall, the scene that leaves it the fewest free registers;
+- it renders the same on 1 and 4 threads, and is drawn differently from a person in the same shot;
+- it speaks in its own voice.
+
+`ref-hallway` was not re-blessed. Its numbers equal the previous run's, and round 5 of the hall
+is still open.
+
 ## Tuning a default
 
 A default changes only when a candidate passes every gated measure on every case. Nine

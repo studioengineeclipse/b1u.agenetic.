@@ -512,10 +512,19 @@ int b1u_audio_render(const b1u_scene *s, float duration, int rate, b1u_audio *ou
             if (b1u_talk_phrase(s->seed, tt[i].turn, tt[i].dur, words, sizeof words) <= 0) continue;
             int w = tt[i].who;
             const b1u_figure_look *L = &s->figs[w < s->nfigures ? w : 0];
-            float hz = L->fem == 2 ? 150.0f : 245.0f;
+            const int robot = L->outfit == B1U_OUTFIT_ROBOT;
+            float hz = robot ? (L->fem == 1 ? 230.0f : 118.0f) : L->fem == 2 ? 150.0f : 245.0f;
             float *vb = NULL;
             size_t vn = b1u_voice_render(words, hz, rate, s->seed + 31u * (uint64_t)tt[i].turn, &vb);
             if (!vb) continue;
+            if (robot) {
+                /* a machine's voice: ring-modulated against a low carrier, coarsely quantised */
+                float fc = L->fem == 1 ? 92.0f : 61.0f;
+                for (size_t k = 0; k < vn; k++) {
+                    float v = vb[k] * (0.45f + 0.75f * sinf(6.2831853f * fc * (float)k / (float)rate));
+                    vb[k] = roundf(v * 20.0f) / 20.0f;
+                }
+            }
             /* a turn already under way at t = 0 starts mid-phrase */
             size_t skip = tt[i].t0 < 0 ? (size_t)(-tt[i].t0 * rate) : 0;
             size_t at = tt[i].t0 > 0 ? (size_t)(tt[i].t0 * rate) : 0;
