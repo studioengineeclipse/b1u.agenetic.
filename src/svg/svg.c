@@ -3,17 +3,24 @@
  *
  * Reading is two passes over the XML text. The first collects what may be referenced
  * before it is defined: gradients (with their stops and href chains), <style> rules, and
- * the offsets of elements with an id (for <use>). The second walks the tree in document
- * order with the inherited style and the current transform, and turns every visible
- * element into a shape: path commands normalised to moves, lines, cubics and closes in the
- * root's user space, and a fill and a stroke paint.
+ * the offsets of elements with an id (for <use>, clip paths, masks and filters). The
+ * second walks the tree in document order with the inherited style and the current
+ * transform, and turns every visible element into a shape: path commands normalised to
+ * moves, lines, cubics and closes in the root's user space, and a fill and a stroke paint.
  *
- * Drawing flattens each shape through the canvas matrix to within a fifth of a pixel and
+ * The shapes go into a display list. An element with opacity, a clip path, a mask or a
+ * filter becomes a group around its content; its clip path and mask are read where it
+ * ends (their bounding-box units need its content's box) and stored after it as blocks
+ * the list skips. A group is drawn to a premultiplied float buffer, then filtered
+ * (svgfx.c), clipped, masked and composited with its opacity.
+ *
+ * Drawing flattens each shape through the canvas matrix to within a tenth of a pixel and
  * fills it scanline by scanline: 16 sub-scanlines per pixel row, each crossing's span added
  * with its exact horizontal coverage, the winding counted for the fill rule. A stroke is
  * the nonzero union of a quad per segment, a wedge or disc per join, and its caps.
  */
 #include "b1u/svg.h"
+#include "svgfx.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -26,7 +33,7 @@
 
 #define SVG_PI 3.14159265358979323846f
 #define SUBS 16          /* sub-scanlines per pixel row */
-#define FLAT_TOL 0.2f    /* curve flattening tolerance, px */
+#define FLAT_TOL 0.1f    /* curve flattening tolerance, px */
 #define MAX_DEPTH 48     /* nesting and <use> recursion */
 
 /* ------------------------------------------------------------------ matrices */
@@ -134,6 +141,26 @@ typedef struct {
     long off;
 } idref;
 
+/* the display list: shapes, and groups drawn offscreen (opacity, clip path, mask, filter) */
+enum { IT_SHAPE = 0, IT_PUSH, IT_POP, IT_SKIP };
+typedef struct {
+    int kind, idx; /* a shape, a group, or (IT_SKIP) the index after a block of definitions */
+} item;
+
+typedef struct {
+    float opacity;
+    int start, end;       /* the indices of the group's IT_PUSH and IT_POP */
+    int clip0, clip1;     /* the clip path's items (clip1 > clip0), or none */
+    int mask0, mask1;     /* the mask's items */
+    int has_mask, mask_alpha, mask_linear;
+    float mreg[4], mm[6]; /* the mask region (x, y, w, h) and its space -> root */
+    int fx;               /* a filter, or -1 */
+    float freg[4], fm[6]; /* the filter region and its space -> root */
+    float ftf[6];         /* filter primitive units -> root */
+    float bb[4];          /* what the group can draw, in root space */
+    int sh0, c0;          /* the shape and command counts when it began */
+} grp;
+
 struct b1u_svg {
     float vb[4], width, height;
     pcmd *cmd;
@@ -142,6 +169,12 @@ struct b1u_svg {
     int nsh, capsh;
     grad *g;
     int ng, capg;
+    item *it;
+    int nit, capit;
+    grp *gr;
+    int ngr, capgr;
+    b1u_fx *fx;
+    int nfx, capfx;
     int skipped;
     char skipped_names[96];
 };
@@ -161,6 +194,9 @@ typedef struct {
     /* scratch for a path in local coordinates */
     pcmd *loc;
     int nloc, caploc;
+    int in_clip;    /* walking a clipPath's content: shapes only, painted as coverage */
+    long refs[32];  /* clipPath, mask and filter elements being expanded (cycles) */
+    int nrefs;
 } pctx;
 
 /* ------------------------------------------------------------------ numbers and colours */
@@ -573,6 +609,8 @@ typedef struct {
     int ndash;
     float dash[8], dash_off;
     int display_none, hidden;
+    int clip_rule; /* evenodd (inherited) */
+    char clip_url[64], mask_url[64], filter_url[64]; /* not inherited */
 } style;
 
 static void style_root(style *st) {
@@ -593,6 +631,23 @@ static void style_child(const style *p, style *c) {
     c->op_parent = p->op_parent * p->op_own;
     c->op_own = 1;
     c->display_none = 0;
+    c->clip_url[0] = c->mask_url[0] = c->filter_url[0] = 0;
+}
+
+/* "url(#id)" (or "none") into out */
+static void parse_url(const char *p, const char *e, char out[64]) {
+    out[0] = 0;
+    while (p < e && is_ws(*p)) p++;
+    if (e - p < 5 || strncmp(p, "url(", 4)) return;
+    const char *q = p + 4, *r = memchr(q, ')', (size_t)(e - q));
+    if (!r) return;
+    while (q < r && (is_ws(*q) || *q == '\'' || *q == '"')) q++;
+    if (q < r && *q == '#') q++;
+    while (r > q && (is_ws(r[-1]) || r[-1] == '\'' || r[-1] == '"')) r--;
+    size_t n = (size_t)(r - q);
+    if (n > 63) n = 63;
+    memcpy(out, q, n);
+    out[n] = 0;
 }
 
 static int parse_paint(const char *p, const char *e, int *kind, float c[4], char url[64], float fb[4], int *hasfb) {
@@ -714,6 +769,14 @@ static void apply_prop(style *st, const char *n, int nl, const char *v, int vl) 
         st->display_none = e - v == 4 && !strncmp(v, "none", 4);
     } else if (IS("visibility")) {
         st->hidden = (e - v == 6 && !strncmp(v, "hidden", 6)) || (e - v == 8 && !strncmp(v, "collapse", 8));
+    } else if (IS("clip-rule")) {
+        st->clip_rule = e - v == 7 && !strncmp(v, "evenodd", 7);
+    } else if (IS("clip-path")) {
+        parse_url(v, e, st->clip_url);
+    } else if (IS("mask")) {
+        parse_url(v, e, st->mask_url);
+    } else if (IS("filter")) {
+        parse_url(v, e, st->filter_url);
     }
 #undef IS
 }
@@ -744,7 +807,7 @@ static void apply_decls(style *st, const char *p, const char *e) {
 
 static const char *presentation[] = {"fill", "stroke", "color", "fill-opacity", "stroke-opacity", "opacity", "stroke-width",
                                      "fill-rule", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "stroke-dasharray",
-                                     "stroke-dashoffset", "display", "visibility"};
+                                     "stroke-dashoffset", "display", "visibility", "clip-rule", "clip-path", "mask", "filter"};
 
 /* does a simple selector (tag, .class, #id, tag.class, .a.b, *) match this element */
 static int sel_match(const char *sel, const xtag *t, const char *ln, int lnl) {
@@ -1124,6 +1187,67 @@ static void note_skip(b1u_svg *s, const char *n, int nl) {
     }
 }
 
+/* the tight 1-D range of a cubic's span from t = 0 to 1 */
+static void cubic_range(float p0, float p1, float p2, float p3, float *lo, float *hi) {
+    *lo = fminf(*lo, fminf(p0, p3));
+    *hi = fmaxf(*hi, fmaxf(p0, p3));
+    float a = 3 * (-p0 + 3 * p1 - 3 * p2 + p3), b = 6 * (p0 - 2 * p1 + p2), c = 3 * (p1 - p0);
+    float ts[2];
+    int nt = 0;
+    if (fabsf(a) < 1e-12f) {
+        if (fabsf(b) > 1e-12f) ts[nt++] = -c / b;
+    } else {
+        float d = b * b - 4 * a * c;
+        if (d >= 0) {
+            float q = sqrtf(d);
+            ts[nt++] = (-b + q) / (2 * a);
+            ts[nt++] = (-b - q) / (2 * a);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float t = ts[i], u = 1 - t;
+        if (t <= 0 || t >= 1) continue;
+        float v = u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+        *lo = fminf(*lo, v);
+        *hi = fmaxf(*hi, v);
+    }
+}
+
+/* the tight box (x0, y0, x1, y1) of path commands through matrix m (NULL: as they are) */
+static void cmds_bbox(const pcmd *c, int n, const float *m, float bb[4]) {
+    float cx = 0, cy = 0;
+    for (int i = 0; i < n; i++) {
+        float p[6];
+        int k = c[i].op == PC_CUBIC ? 3 : c[i].op == PC_CLOSE ? 0 : 1;
+        for (int j = 0; j < k; j++) {
+            if (m) mat_apply(m, c[i].p[2 * j], c[i].p[2 * j + 1], &p[2 * j], &p[2 * j + 1]);
+            else {
+                p[2 * j] = c[i].p[2 * j];
+                p[2 * j + 1] = c[i].p[2 * j + 1];
+            }
+        }
+        if (c[i].op == PC_MOVE || c[i].op == PC_LINE) {
+            bb[0] = fminf(bb[0], p[0]);
+            bb[1] = fminf(bb[1], p[1]);
+            bb[2] = fmaxf(bb[2], p[0]);
+            bb[3] = fmaxf(bb[3], p[1]);
+            if (c[i].op == PC_LINE) { /* a line from nowhere starts at the current point */
+                bb[0] = fminf(bb[0], cx);
+                bb[1] = fminf(bb[1], cy);
+                bb[2] = fmaxf(bb[2], cx);
+                bb[3] = fmaxf(bb[3], cy);
+            }
+            cx = p[0];
+            cy = p[1];
+        } else if (c[i].op == PC_CUBIC) {
+            cubic_range(cx, p[0], p[2], p[4], &bb[0], &bb[2]);
+            cubic_range(cy, p[1], p[3], p[5], &bb[1], &bb[3]);
+            cx = p[4];
+            cy = p[5];
+        }
+    }
+}
+
 static int find_grad(const b1u_svg *s, const char *id) {
     for (int i = 0; i < s->ng; i++)
         if (!strcmp(s->g[i].id, id)) return i;
@@ -1183,32 +1307,41 @@ static void make_paint(const b1u_svg *s, const style *st, int kind, const float 
     out->c[3] = 1;
 }
 
+static int push_item(pctx *X, int kind, int idx) {
+    b1u_svg *s = X->s;
+    if (grow((void **)&s->it, &s->capit, s->nit + 1, sizeof(item))) {
+        X->failed = 1;
+        return -1;
+    }
+    s->it[s->nit].kind = kind;
+    s->it[s->nit].idx = idx;
+    return s->nit++;
+}
+
 static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
     if (X->nloc == 0 || st->hidden || st->display_none) return;
     float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
-    for (int i = 0; i < X->nloc; i++) {
-        const pcmd *c = &X->loc[i];
-        int n = c->op == PC_CUBIC ? 3 : c->op == PC_CLOSE ? 0 : 1;
-        for (int j = 0; j < n; j++) {
-            bb[0] = fminf(bb[0], c->p[2 * j]);
-            bb[1] = fminf(bb[1], c->p[2 * j + 1]);
-            bb[2] = fmaxf(bb[2], c->p[2 * j]);
-            bb[3] = fmaxf(bb[3], c->p[2 * j + 1]);
-        }
-    }
+    cmds_bbox(X->loc, X->nloc, NULL, bb);
     shape sh;
     memset(&sh, 0, sizeof sh);
-    make_paint(s, st, st->fill_k, st->fill_c, st->fill_url, st->fill_fb, st->fill_hasfb, bb, &sh.fill);
-    make_paint(s, st, st->stroke_k, st->stroke_c, st->stroke_url, st->stroke_fb, st->stroke_hasfb, bb, &sh.stroke);
-    float op = st->op_parent * st->op_own;
-    sh.fill_a = st->fill_op * op;
-    sh.stroke_a = st->stroke_op * op;
+    if (X->in_clip) { /* clip path content: its coverage, with the clip rule */
+        sh.fill.kind = PAINT_COLOR;
+        sh.fill.c[0] = sh.fill.c[1] = sh.fill.c[2] = sh.fill.c[3] = 1;
+        sh.fill_a = 1;
+        sh.evenodd = st->clip_rule;
+    } else {
+        make_paint(s, st, st->fill_k, st->fill_c, st->fill_url, st->fill_fb, st->fill_hasfb, bb, &sh.fill);
+        make_paint(s, st, st->stroke_k, st->stroke_c, st->stroke_url, st->stroke_fb, st->stroke_hasfb, bb, &sh.stroke);
+        float op = st->op_parent * st->op_own;
+        sh.fill_a = st->fill_op * op;
+        sh.stroke_a = st->stroke_op * op;
+        sh.evenodd = st->evenodd;
+    }
     float sc = mat_scale(st->ctm);
     sh.sw = st->sw * sc;
     if (sh.sw <= 0) sh.stroke.kind = PAINT_NONE;
     if ((sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0)) return;
-    sh.evenodd = st->evenodd;
     sh.join = st->join;
     sh.cap = st->cap;
     sh.miter = st->miter;
@@ -1242,7 +1375,9 @@ static void add_shape(pctx *X, const style *st) {
         sh.bb[2] += pad;
         sh.bb[3] += pad;
     }
-    s->sh[s->nsh++] = sh;
+    s->sh[s->nsh] = sh;
+    if (push_item(X, IT_SHAPE, s->nsh) < 0) return;
+    s->nsh++;
 }
 
 static float attr_len(const xtag *t, const char *name, float ref, float def) {
@@ -1376,6 +1511,7 @@ static long find_id(const pctx *X, const char *id, int idl) {
 }
 
 static const char *walk_children(pctx *X, const char *p, const style *st, int depth);
+static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl, const char *p, style *stp, int depth, int is_use);
 
 /* a viewport (nested <svg>, or a <symbol> through <use>): x, y, width, height, viewBox */
 static void viewport_tf(const xtag *t, float x, float y, float w, float h, float M[6]) {
@@ -1406,6 +1542,584 @@ static void viewport_tf(const xtag *t, float x, float y, float w, float h, float
     M[5] = y + (h - v[3] * sy) * 0.5f - v[1] * sy;
 }
 
+
+/* ------------------------------------------------------------------ groups: opacity, clip paths, masks, filters */
+
+/* the tight box (x, y, w, h) of the shapes in items [i0, i1), definitions skipped, in the
+ * space that ctm maps to root space; 0 when there is none */
+static int items_bbox(const b1u_svg *s, int i0, int i1, const float ctm[6], float out[4]) {
+    float inv[6];
+    if (!b1u_mat_inv(ctm, inv)) return 0;
+    float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    for (int i = i0; i < i1; i++) {
+        const item *it = &s->it[i];
+        if (it->kind == IT_SKIP) {
+            i = it->idx - 1;
+            continue;
+        }
+        if (it->kind != IT_SHAPE) continue;
+        const shape *sh = &s->sh[it->idx];
+        cmds_bbox(s->cmd + sh->c0, sh->nc, inv, bb);
+    }
+    if (bb[0] > bb[2]) return 0;
+    out[0] = bb[0];
+    out[1] = bb[1];
+    out[2] = bb[2] - bb[0];
+    out[3] = bb[3] - bb[1];
+    return 1;
+}
+
+/* the union of what items [i0, i1) can draw (x0, y0, x1, y1, root space) */
+static void items_extent(const b1u_svg *s, int i0, int i1, float bb[4]) {
+    for (int i = i0; i < i1; i++) {
+        const item *it = &s->it[i];
+        const float *b;
+        if (it->kind == IT_SKIP) {
+            i = it->idx - 1;
+            continue;
+        }
+        if (it->kind == IT_SHAPE) b = s->sh[it->idx].bb;
+        else if (it->kind == IT_PUSH) {
+            b = s->gr[it->idx].bb;
+            i = s->gr[it->idx].end;
+        } else continue;
+        bb[0] = fminf(bb[0], b[0]);
+        bb[1] = fminf(bb[1], b[1]);
+        bb[2] = fmaxf(bb[2], b[2]);
+        bb[3] = fmaxf(bb[3], b[3]);
+    }
+}
+
+/* a rectangle (x, y, w, h) through m: its bounds (x0, y0, x1, y1) */
+static void rect_aabb(const float r[4], const float m[6], float out[4]) {
+    out[0] = out[1] = 1e30f;
+    out[2] = out[3] = -1e30f;
+    for (int k = 0; k < 4; k++) {
+        float x, y;
+        mat_apply(m, r[0] + (k & 1 ? r[2] : 0), r[1] + (k & 2 ? r[3] : 0), &x, &y);
+        out[0] = fminf(out[0], x);
+        out[1] = fminf(out[1], y);
+        out[2] = fmaxf(out[2], x);
+        out[3] = fmaxf(out[3], y);
+    }
+}
+
+static void rect_meet(float a[4], const float b[4]) {
+    a[0] = fmaxf(a[0], b[0]);
+    a[1] = fmaxf(a[1], b[1]);
+    a[2] = fminf(a[2], b[2]);
+    a[3] = fminf(a[3], b[3]);
+}
+
+static int attr_is(const xtag *t, const char *name, const char *val) {
+    const xattr *a = attr(t, name);
+    return a && name_is(a->v, a->vl, val);
+}
+
+/* a property from an attribute or from style="" (which wins); 1 when found */
+static int prop_of(const xtag *t, const char *name, const char **v, int *vl) {
+    int found = 0;
+    const xattr *a = attr(t, name);
+    if (a) {
+        *v = a->v;
+        *vl = a->vl;
+        found = 1;
+    }
+    const xattr *sa = attr(t, "style");
+    if (sa) {
+        const char *p = sa->v, *e = sa->v + sa->vl;
+        while (p < e) {
+            while (p < e && (is_ws(*p) || *p == ';')) p++;
+            const char *n = p;
+            while (p < e && *p != ':' && *p != ';') p++;
+            if (p >= e || *p != ':') continue;
+            const char *ne = p;
+            while (ne > n && is_ws(ne[-1])) ne--;
+            const char *q = ++p;
+            while (p < e && *p != ';') p++;
+            const char *qe = p;
+            while (q < qe && is_ws(*q)) q++;
+            while (qe > q && is_ws(qe[-1])) qe--;
+            if (name_is(n, (int)(ne - n), name)) {
+                *v = q;
+                *vl = (int)(qe - q);
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+/* an element with this id and local name: its start tag, and where its content starts */
+static long find_elem(const pctx *X, const char *id, const char *name, xtag *t, const char **content) {
+    if (!id[0]) return -1;
+    long off = find_id(X, id, (int)strlen(id));
+    if (off < 0) return -1;
+    int kind;
+    *content = xml_next(X->text + off, X->end, t, &kind);
+    if (kind != XT_START) return -1;
+    const char *ln = t->name;
+    int lnl = t->nl;
+    local_name(&ln, &lnl);
+    return name_is(ln, lnl, name) ? off : -1;
+}
+
+static int ref_push(pctx *X, long off) {
+    for (int i = 0; i < X->nrefs; i++)
+        if (X->refs[i] == off) return 0;
+    if (X->nrefs >= 32) return 0;
+    X->refs[X->nrefs++] = off;
+    return 1;
+}
+
+static int fx_input(const char *v, int vl, char names[][32], const int *idx, int nn, int def) {
+    if (name_is(v, vl, "SourceGraphic")) return FXI_SOURCE;
+    if (name_is(v, vl, "SourceAlpha")) return FXI_ALPHA;
+    if (name_is(v, vl, "BackgroundImage") || name_is(v, vl, "BackgroundAlpha") || name_is(v, vl, "FillPaint") || name_is(v, vl, "StrokePaint"))
+        return FXI_NONE;
+    for (int i = nn - 1; i >= 0; i--)
+        if (name_is(v, vl, names[i])) return idx[i];
+    return def;
+}
+
+static int fx_in_attr(const xtag *t, const char *an, char names[][32], const int *idx, int nn, int def) {
+    const xattr *a = attr(t, an);
+    if (!a) return def;
+    const char *v = a->v;
+    int vl = a->vl;
+    while (vl && is_ws(*v)) v++, vl--;
+    while (vl && is_ws(v[vl - 1])) vl--;
+    return fx_input(v, vl, names, idx, nn, def);
+}
+
+/* up to n numbers from an attribute; how many were read */
+static int attr_nums(const xtag *t, const char *name, float *out, int n) {
+    const xattr *a = attr(t, name);
+    if (!a) return 0;
+    const char *p = a->v, *e = a->v + a->vl;
+    int k = 0;
+    while (k < n) {
+        p = skip_wsc(p, e);
+        const char *q = parse_float(p, e, &out[k]);
+        if (q == p) break;
+        p = q;
+        k++;
+    }
+    return k;
+}
+
+static float attr_num(const xtag *t, const char *name, float def) {
+    float v;
+    return attr_nums(t, name, &v, 1) ? v : def;
+}
+
+static int cif_of(const xtag *t, int def) {
+    const char *v;
+    int vl;
+    if (!prop_of(t, "color-interpolation-filters", &v, &vl)) return def;
+    if (name_is(v, vl, "sRGB")) return 0;
+    if (name_is(v, vl, "linearRGB")) return 1;
+    return def;
+}
+
+static void fx_func(const xtag *t, b1u_fxfunc *f) {
+    const xattr *ty = attr(t, "type");
+    f->type = FXF_IDENTITY;
+    if (ty) {
+        if (name_is(ty->v, ty->vl, "table")) f->type = FXF_TABLE;
+        else if (name_is(ty->v, ty->vl, "discrete")) f->type = FXF_DISCRETE;
+        else if (name_is(ty->v, ty->vl, "linear")) f->type = FXF_LINEAR;
+        else if (name_is(ty->v, ty->vl, "gamma")) f->type = FXF_GAMMA;
+    }
+    f->nv = attr_nums(t, "tableValues", f->v, FX_MAX_TABLE);
+    if ((f->type == FXF_TABLE || f->type == FXF_DISCRETE) && !f->nv) f->type = FXF_IDENTITY;
+    f->slope = attr_num(t, "slope", 1);
+    f->intercept = attr_num(t, "intercept", 0);
+    f->amplitude = attr_num(t, "amplitude", 1);
+    f->exponent = attr_num(t, "exponent", 1);
+    f->offset = attr_num(t, "offset", 0);
+}
+
+static void fx_flood(const xtag *t, float c[4]) {
+    const char *v;
+    int vl;
+    c[0] = c[1] = c[2] = 0;
+    c[3] = 1;
+    if (prop_of(t, "flood-color", &v, &vl)) {
+        float k[4];
+        if (parse_color(v, v + vl, k)) memcpy(c, k, sizeof k);
+    }
+    if (prop_of(t, "flood-opacity", &v, &vl)) c[3] *= parse_opacity(v, v + vl);
+}
+
+#define FX_MAX_PRIM 64
+
+/* the filter with this id, read on first use; -1 when there is none */
+static int get_filter(pctx *X, const char *id) {
+    b1u_svg *s = X->s;
+    for (int i = 0; i < s->nfx; i++)
+        if (!strcmp(s->fx[i].id, id)) return i;
+    xtag t;
+    const char *p;
+    if (find_elem(X, id, "filter", &t, &p) < 0) return -1;
+    if (grow((void **)&s->fx, &s->capfx, s->nfx + 1, sizeof(b1u_fx))) return -1;
+    b1u_fx *f = &s->fx[s->nfx];
+    memset(f, 0, sizeof *f);
+    snprintf(f->id, sizeof f->id, "%s", id);
+    f->region_user = attr_is(&t, "filterUnits", "userSpaceOnUse");
+    f->prim_obb = attr_is(&t, "primitiveUnits", "objectBoundingBox");
+    float rw = f->region_user ? s->vb[2] : 1, rh = f->region_user ? s->vb[3] : 1;
+    f->region[0] = attr_len(&t, "x", rw, -0.1f * rw);
+    f->region[1] = attr_len(&t, "y", rh, -0.1f * rh);
+    f->region[2] = attr_len(&t, "width", rw, 1.2f * rw);
+    f->region[3] = attr_len(&t, "height", rh, 1.2f * rh);
+    int lin = cif_of(&t, 1);
+    f->p = calloc(FX_MAX_PRIM, sizeof(b1u_fxprim));
+    if (!f->p) return -1;
+    char names[FX_MAX_PRIM][32];
+    int nidx[FX_MAX_PRIM], nn = 0;
+    float pw = f->prim_obb ? 1 : s->vb[2], ph = f->prim_obb ? 1 : s->vb[3];
+    while (!t.selfclose && f->nprim < FX_MAX_PRIM) {
+        xtag c;
+        int kind;
+        p = xml_next(p, X->end, &c, &kind);
+        if (kind != XT_START) break;
+        const char *ln = c.name;
+        int lnl = c.nl;
+        local_name(&ln, &lnl);
+        b1u_fxprim *q = &f->p[f->nprim];
+        memset(q, 0, sizeof *q);
+        int i = f->nprim, def = i ? i - 1 : FXI_SOURCE;
+        q->in1 = fx_in_attr(&c, "in", names, nidx, nn, def);
+        q->in2 = fx_in_attr(&c, "in2", names, nidx, nn, def);
+        q->linear = cif_of(&c, lin);
+        static const char *sn[4] = {"x", "y", "width", "height"};
+        for (int k = 0; k < 4; k++) {
+            const xattr *a = attr(&c, sn[k]);
+            if (!a) continue;
+            int ok;
+            float v = parse_length_s(a->v, a->v + a->vl, k & 1 ? ph : pw, &ok);
+            if (ok) {
+                q->has_sub[k] = 1;
+                q->sub[k] = v;
+            }
+        }
+        int known = 1;
+        if (name_is(ln, lnl, "feGaussianBlur")) {
+            float v[2] = {0, 0};
+            int k = attr_nums(&c, "stdDeviation", v, 2);
+            q->type = FX_BLUR;
+            q->a = fmaxf(v[0], 0);
+            q->b = fmaxf(k > 1 ? v[1] : v[0], 0);
+        } else if (name_is(ln, lnl, "feOffset")) {
+            q->type = FX_OFFSET;
+            q->a = attr_num(&c, "dx", 0);
+            q->b = attr_num(&c, "dy", 0);
+        } else if (name_is(ln, lnl, "feFlood")) {
+            q->type = FX_FLOOD;
+            fx_flood(&c, q->c);
+        } else if (name_is(ln, lnl, "feDropShadow")) {
+            float v[2] = {2, 2};
+            int k = attr_nums(&c, "stdDeviation", v, 2);
+            q->type = FX_DROPSHADOW;
+            q->a = fmaxf(v[0], 0);
+            q->b = fmaxf(k > 1 ? v[1] : v[0], 0);
+            q->dx = attr_num(&c, "dx", 2);
+            q->dy = attr_num(&c, "dy", 2);
+            fx_flood(&c, q->c);
+        } else if (name_is(ln, lnl, "feComposite")) {
+            static const char *ops[] = {"over", "in", "out", "atop", "xor", "arithmetic", "lighter"};
+            const xattr *o = attr(&c, "operator");
+            q->type = FX_COMPOSITE;
+            for (int k = 0; o && k < 7; k++)
+                if (name_is(o->v, o->vl, ops[k])) q->op = k;
+            static const char *kn[4] = {"k1", "k2", "k3", "k4"};
+            for (int k = 0; k < 4; k++) q->k[k] = attr_num(&c, kn[k], 0);
+        } else if (name_is(ln, lnl, "feBlend")) {
+            static const char *modes[] = {"normal",     "multiply", "screen",     "darken",     "lighten", "overlay",
+                                          "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion",
+                                          "hue",        "saturation", "color",      "luminosity"};
+            const xattr *o = attr(&c, "mode");
+            q->type = FX_BLEND;
+            for (int k = 0; o && k < 16; k++)
+                if (name_is(o->v, o->vl, modes[k])) q->op = k;
+        } else if (name_is(ln, lnl, "feColorMatrix")) {
+            const xattr *ty = attr(&c, "type");
+            q->type = FX_CMATRIX;
+            if (ty && name_is(ty->v, ty->vl, "saturate")) {
+                q->op = 1;
+                q->m[0] = attr_num(&c, "values", 1);
+            } else if (ty && name_is(ty->v, ty->vl, "hueRotate")) {
+                q->op = 2;
+                q->m[0] = attr_num(&c, "values", 0);
+            } else if (ty && name_is(ty->v, ty->vl, "luminanceToAlpha")) {
+                q->op = 3;
+            } else if (attr_nums(&c, "values", q->m, 20) != 20) {
+                memset(q->m, 0, sizeof q->m); /* the identity */
+                q->m[0] = q->m[6] = q->m[12] = q->m[18] = 1;
+            }
+        } else if (name_is(ln, lnl, "feMorphology")) {
+            float v[2] = {0, 0};
+            int k = attr_nums(&c, "radius", v, 2);
+            q->type = FX_MORPH;
+            q->a = v[0];
+            q->b = k > 1 ? v[1] : v[0];
+            q->op = attr_is(&c, "operator", "dilate");
+        } else if (name_is(ln, lnl, "feTurbulence")) {
+            float v[2] = {0, 0};
+            int k = attr_nums(&c, "baseFrequency", v, 2);
+            q->type = FX_TURB;
+            q->a = fmaxf(v[0], 0);
+            q->b = fmaxf(k > 1 ? v[1] : v[0], 0);
+            q->op = attr_is(&c, "type", "fractalNoise");
+            q->op2 = (int)fminf(fmaxf(attr_num(&c, "numOctaves", 1), 0), 24);
+            q->k[0] = truncf(fminf(fmaxf(attr_num(&c, "seed", 0), -2e9f), 2e9f));
+            q->k[1] = attr_is(&c, "stitchTiles", "stitch");
+        } else if (name_is(ln, lnl, "feDisplacementMap")) {
+            static const char ch[] = "RGBA";
+            q->type = FX_DISP;
+            q->a = attr_num(&c, "scale", 0);
+            q->op = q->op2 = 3;
+            const xattr *xa = attr(&c, "xChannelSelector"), *ya = attr(&c, "yChannelSelector");
+            for (int k = 0; k < 4; k++) {
+                if (xa && xa->vl == 1 && xa->v[0] == ch[k]) q->op = k;
+                if (ya && ya->vl == 1 && ya->v[0] == ch[k]) q->op2 = k;
+            }
+        } else if (name_is(ln, lnl, "feTile")) {
+            q->type = FX_TILE;
+        } else if (name_is(ln, lnl, "feMerge") || name_is(ln, lnl, "feComponentTransfer")) {
+            int merge = name_is(ln, lnl, "feMerge");
+            q->type = merge ? FX_MERGE : FX_COMPONENT;
+            const char *cp = c.after;
+            while (!c.selfclose) {
+                xtag n;
+                int nk;
+                cp = xml_next(cp, X->end, &n, &nk);
+                if (nk != XT_START) break;
+                const char *nn2 = n.name;
+                int nl2 = n.nl;
+                local_name(&nn2, &nl2);
+                if (merge && name_is(nn2, nl2, "feMergeNode") && q->nmerge < FX_MAX_MERGE)
+                    q->merge[q->nmerge++] = fx_in_attr(&n, "in", names, nidx, nn, def);
+                else if (!merge && nl2 == 7 && !strncmp(nn2, "feFunc", 6)) {
+                    int k = nn2[6] == 'R' ? 0 : nn2[6] == 'G' ? 1 : nn2[6] == 'B' ? 2 : nn2[6] == 'A' ? 3 : -1;
+                    if (k >= 0) fx_func(&n, &q->fn[k]);
+                }
+                if (!n.selfclose) cp = skip_subtree(n.after, X->end);
+            }
+            p = c.selfclose ? p : skip_subtree(c.after, X->end);
+            goto named;
+        } else if (lnl > 2 && !strncmp(ln, "fe", 2)) {
+            known = 0;
+        } else { /* not a primitive (desc, title, animation) */
+            if (!c.selfclose) p = skip_subtree(p, X->end);
+            continue;
+        }
+        if (!known) {
+            q->type = FX_PASS;
+            f->unsupported++;
+            note_skip(s, ln, lnl);
+        }
+        if (!c.selfclose) p = skip_subtree(p, X->end);
+    named:;
+        const xattr *res = attr(&c, "result");
+        if (res && res->vl > 0 && res->vl < 32 && nn < FX_MAX_PRIM) {
+            memcpy(names[nn], res->v, (size_t)res->vl);
+            names[nn][res->vl] = 0;
+            nidx[nn++] = i;
+        }
+        f->nprim++;
+    }
+    return s->nfx++;
+}
+
+static int group_begin(pctx *X, style *st) {
+    if (X->in_clip || X->failed) return -1;
+    if (!(st->clip_url[0] || st->mask_url[0] || st->filter_url[0] || st->op_own < 1)) return -1;
+    b1u_svg *s = X->s;
+    if (grow((void **)&s->gr, &s->capgr, s->ngr + 1, sizeof(grp))) {
+        X->failed = 1;
+        return -1;
+    }
+    int gi = s->ngr;
+    grp *g = &s->gr[gi];
+    memset(g, 0, sizeof *g);
+    g->opacity = st->op_own;
+    g->fx = -1;
+    g->sh0 = s->nsh;
+    g->c0 = s->ncmd;
+    g->start = push_item(X, IT_PUSH, gi);
+    if (g->start < 0) return -1;
+    s->ngr++;
+    st->op_own = 1; /* the group applies it */
+    return gi;
+}
+
+static void group_drop(b1u_svg *s, int gi) {
+    grp *g = &s->gr[gi];
+    s->nit = g->start;
+    s->nsh = g->sh0;
+    s->ncmd = g->c0;
+    s->ngr = gi;
+}
+
+/* after the group's content: fold it into its one shape, drop it, or close it and read its
+ * clip path and mask */
+static void group_end(pctx *X, int gi, const style *st, int depth) {
+    b1u_svg *s = X->s;
+    if (X->failed) return;
+    grp *g = &s->gr[gi];
+    int start = g->start;
+    float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f}, box[4] = {0, 0, 0, 0}, O[6];
+    items_extent(s, start + 1, s->nit, bb);
+    int has_box = items_bbox(s, start + 1, s->nit, st->ctm, box) && box[2] > 0 && box[3] > 0;
+    O[0] = box[2];
+    O[1] = O[2] = 0;
+    O[3] = box[3];
+    O[4] = box[0];
+    O[5] = box[1];
+    if (g->opacity <= 0) {
+        group_drop(s, gi);
+        return;
+    }
+    int fxi = st->filter_url[0] ? get_filter(X, st->filter_url) : -1;
+    g = &s->gr[gi];
+    if (fxi >= 0) {
+        const b1u_fx *f = &s->fx[fxi];
+        if ((!f->region_user || f->prim_obb) && !has_box) { /* no box for its units: not drawn */
+            group_drop(s, gi);
+            return;
+        }
+        g->fx = fxi;
+        memcpy(g->freg, f->region, sizeof g->freg);
+        if (f->region_user) memcpy(g->fm, st->ctm, sizeof g->fm);
+        else b1u_mat_mul(O, st->ctm, g->fm);
+        if (f->prim_obb) b1u_mat_mul(O, st->ctm, g->ftf);
+        else memcpy(g->ftf, st->ctm, sizeof g->ftf);
+        if (g->freg[2] <= 0 || g->freg[3] <= 0) {
+            group_drop(s, gi);
+            return;
+        }
+        rect_aabb(g->freg, g->fm, bb); /* a filter draws anywhere in its region */
+    }
+    xtag ct, mt;
+    const char *cp = NULL, *mp = NULL;
+    long coff = find_elem(X, st->clip_url, "clipPath", &ct, &cp);
+    long moff = find_elem(X, st->mask_url, "mask", &mt, &mp);
+    if (coff < 0 && moff < 0 && g->fx < 0) {
+        if (s->nit == start + 1) { /* nothing inside */
+            group_drop(s, gi);
+            return;
+        }
+        if (s->nit == start + 2 && s->it[start + 1].kind == IT_SHAPE) {
+            shape *sh = &s->sh[s->it[start + 1].idx];
+            int fl = sh->fill.kind != PAINT_NONE && sh->fill_a > 0, sk = sh->stroke.kind != PAINT_NONE && sh->stroke_a > 0;
+            if (!(fl && sk)) { /* one paint: its alpha takes the opacity, exactly as a group would */
+                sh->fill_a *= g->opacity;
+                sh->stroke_a *= g->opacity;
+                s->it[start] = s->it[start + 1];
+                s->nit = start + 1;
+                s->ngr = gi;
+                return;
+            }
+        }
+    }
+    int end = push_item(X, IT_POP, gi);
+    if (end < 0) return;
+    s->gr[gi].end = end;
+    if (coff >= 0 || moff >= 0) {
+        int k = push_item(X, IT_SKIP, 0);
+        if (k < 0) return;
+        if (coff >= 0 && ref_push(X, coff)) {
+            int units_obb = attr_is(&ct, "clipPathUnits", "objectBoundingBox");
+            if (units_obb && !has_box) {
+                X->nrefs--;
+                group_drop(s, gi);
+                return;
+            }
+            style root, cs;
+            style_root(&root);
+            element_style(X, &ct, &root, &cs); /* clip-rule, and the clipPath's transform */
+            if (units_obb) b1u_mat_mul(cs.ctm, O, cs.ctm);
+            b1u_mat_mul(cs.ctm, st->ctm, cs.ctm);
+            int c0 = s->nit;
+            X->in_clip++;
+            if (!ct.selfclose) walk_children(X, cp, &cs, depth + 1);
+            X->in_clip--;
+            X->nrefs--;
+            if (X->failed) return;
+            g = &s->gr[gi];
+            g->clip0 = c0;
+            g->clip1 = s->nit;
+            if (g->clip1 == g->clip0) { /* an empty clip path clips everything away */
+                group_drop(s, gi);
+                return;
+            }
+            float cb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+            items_extent(s, g->clip0, g->clip1, cb);
+            rect_meet(bb, cb);
+        }
+        if (moff >= 0 && ref_push(X, moff)) {
+            int units_user = attr_is(&mt, "maskUnits", "userSpaceOnUse");
+            int content_obb = attr_is(&mt, "maskContentUnits", "objectBoundingBox");
+            if ((!units_user || content_obb) && !has_box) {
+                X->nrefs--;
+                group_drop(s, gi);
+                return;
+            }
+            float rw = units_user ? s->vb[2] : 1, rh = units_user ? s->vb[3] : 1, reg[4], rm[6];
+            reg[0] = attr_len(&mt, "x", rw, -0.1f * rw);
+            reg[1] = attr_len(&mt, "y", rh, -0.1f * rh);
+            reg[2] = attr_len(&mt, "width", rw, 1.2f * rw);
+            reg[3] = attr_len(&mt, "height", rh, 1.2f * rh);
+            if (units_user) memcpy(rm, st->ctm, sizeof rm);
+            else b1u_mat_mul(O, st->ctm, rm);
+            if (reg[2] <= 0 || reg[3] <= 0) {
+                X->nrefs--;
+                group_drop(s, gi);
+                return;
+            }
+            style root, ms;
+            style_root(&root);
+            element_style(X, &mt, &root, &ms);
+            mat_id(ms.ctm);
+            ms.op_own = 1;
+            if (content_obb) memcpy(ms.ctm, O, sizeof O);
+            b1u_mat_mul(ms.ctm, st->ctm, ms.ctm);
+            const char *v;
+            int vl, alpha = 0, linear = 0;
+            if (prop_of(&mt, "mask-type", &v, &vl)) alpha = name_is(v, vl, "alpha");
+            if (prop_of(&mt, "color-interpolation", &v, &vl)) linear = name_is(v, vl, "linearRGB");
+            int m0 = s->nit;
+            if (!mt.selfclose) walk_children(X, mp, &ms, depth + 1);
+            X->nrefs--;
+            if (X->failed) return;
+            g = &s->gr[gi];
+            g->has_mask = 1;
+            g->mask0 = m0;
+            g->mask1 = s->nit;
+            g->mask_alpha = alpha;
+            g->mask_linear = linear;
+            memcpy(g->mreg, reg, sizeof reg);
+            memcpy(g->mm, rm, sizeof rm);
+            if (g->mask1 == g->mask0) { /* an empty mask hides everything */
+                group_drop(s, gi);
+                return;
+            }
+            float mb[4];
+            rect_aabb(reg, rm, mb);
+            rect_meet(bb, mb);
+        }
+        s->it[k].idx = s->nit;
+    }
+    g = &s->gr[gi];
+    if (bb[0] >= bb[2] || bb[1] >= bb[3]) {
+        group_drop(s, gi);
+        return;
+    }
+    memcpy(g->bb, bb, sizeof bb);
+}
+
 /* one element whose start tag was just read (t), its content starting at p; returns the
  * position after the element */
 static const char *walk_element(pctx *X, const xtag *t, const char *p, const style *parent, int depth, const float *extra) {
@@ -1417,10 +2131,10 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
     /* never drawn in place */
     if (name_is(ln, lnl, "defs") || name_is(ln, lnl, "symbol") || name_is(ln, lnl, "linearGradient") || name_is(ln, lnl, "radialGradient") ||
         name_is(ln, lnl, "style") || name_is(ln, lnl, "title") || name_is(ln, lnl, "desc") || name_is(ln, lnl, "metadata") ||
-        name_is(ln, lnl, "script") || name_is(ln, lnl, "marker"))
+        name_is(ln, lnl, "script") || name_is(ln, lnl, "marker") || name_is(ln, lnl, "clipPath") || name_is(ln, lnl, "mask") ||
+        name_is(ln, lnl, "filter"))
         return SKIP();
-    if (name_is(ln, lnl, "text") || name_is(ln, lnl, "image") || name_is(ln, lnl, "filter") || name_is(ln, lnl, "clipPath") ||
-        name_is(ln, lnl, "mask") || name_is(ln, lnl, "pattern") || name_is(ln, lnl, "foreignObject")) {
+    if (name_is(ln, lnl, "text") || name_is(ln, lnl, "image") || name_is(ln, lnl, "pattern") || name_is(ln, lnl, "foreignObject")) {
         note_skip(X->s, ln, lnl);
         return SKIP();
     }
@@ -1428,6 +2142,28 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
     element_style(X, t, parent, &st);
     if (extra) b1u_mat_mul(extra, st.ctm, st.ctm);
     if (st.display_none) return SKIP();
+    int is_use = name_is(ln, lnl, "use");
+    int is_shape = name_is(ln, lnl, "path") || name_is(ln, lnl, "rect") || name_is(ln, lnl, "circle") || name_is(ln, lnl, "ellipse") ||
+                   name_is(ln, lnl, "line") || name_is(ln, lnl, "polyline") || name_is(ln, lnl, "polygon");
+    if (X->in_clip && !is_use && !is_shape) return SKIP(); /* a clip path holds shapes and <use> only */
+    if (is_use) { /* x and y translate the <use> itself, after its transform (as browsers do) */
+        float T[6];
+        mat_id(T);
+        T[4] = attr_len(t, "x", X->s->vb[2], 0);
+        T[5] = attr_len(t, "y", X->s->vb[3], 0);
+        b1u_mat_mul(T, st.ctm, st.ctm);
+    }
+    int gi = group_begin(X, &st);
+    const char *ret = walk_content(X, t, ln, lnl, p, &st, depth, is_use);
+    if (gi >= 0) group_end(X, gi, &st, depth);
+    return ret;
+#undef SKIP
+}
+
+/* the element's drawing: children, a <use> reference, or its shape */
+static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl, const char *p, style *stp, int depth, int is_use) {
+#define SKIP() (t->selfclose ? p : skip_subtree(p, X->end))
+    style st = *stp;
     if (name_is(ln, lnl, "g") || name_is(ln, lnl, "a") || name_is(ln, lnl, "switch") || name_is(ln, lnl, "svg")) {
         if (name_is(ln, lnl, "svg") && depth > 0) { /* a nested viewport */
             float rw = X->s->vb[2], rh = X->s->vb[3], M[6];
@@ -1437,7 +2173,7 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
         if (t->selfclose) return p;
         return walk_children(X, p, &st, depth + 1);
     }
-    if (name_is(ln, lnl, "use")) {
+    if (is_use) {
         const char *h = href_of(t);
         if (h && *h == '#') {
             const xattr *ha = attr(t, "href");
@@ -1447,7 +2183,6 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
                 X->uses++;
                 X->use_depth++;
                 float rw = X->s->vb[2], rh = X->s->vb[3];
-                float ux = attr_len(t, "x", rw, 0), uy = attr_len(t, "y", rh, 0);
                 xtag rt;
                 int kind;
                 const char *rp = xml_next(X->text + off, X->end, &rt, &kind);
@@ -1455,22 +2190,18 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
                     const char *rn = rt.name;
                     int rnl = rt.nl;
                     local_name(&rn, &rnl);
-                    float T[6];
-                    mat_id(T);
-                    T[4] = ux;
-                    T[5] = uy;
                     if (name_is(rn, rnl, "symbol")) {
                         float M[6];
-                        viewport_tf(&rt, ux, uy, attr_len(t, "width", rw, rw), attr_len(t, "height", rh, rh), M);
+                        viewport_tf(&rt, 0, 0, attr_len(t, "width", rw, rw), attr_len(t, "height", rh, rh), M);
                         style ss;
                         element_style(X, &rt, &st, &ss);
                         b1u_mat_mul(M, ss.ctm, ss.ctm);
                         if (!rt.selfclose) walk_children(X, rp, &ss, depth + 1);
                     } else {
                         style us = st; /* the referenced element inherits from <use> */
-                        b1u_mat_mul(T, us.ctm, us.ctm);
                         us.op_parent *= us.op_own;
                         us.op_own = 1;
+                        us.clip_url[0] = us.mask_url[0] = us.filter_url[0] = 0;
                         float I[6];
                         mat_id(I);
                         walk_element(X, &rt, rp, &us, depth + 1, I);
@@ -1852,6 +2583,10 @@ void b1u_svg_free(b1u_svg *s) {
     free(s->cmd);
     free(s->sh);
     free(s->g);
+    free(s->it);
+    free(s->gr);
+    for (int i = 0; i < s->nfx; i++) free(s->fx[i].p);
+    free(s->fx);
     free(s);
 }
 
@@ -2005,9 +2740,22 @@ typedef struct {
     int *act;
     int nact, capact;
     poly fillp, strokep, dashp;
-    int W, H;
-    int ya, yb; /* the band of rows this context draws */
+    int xa, xb, ya, yb; /* the rectangle drawn: columns [xa, xb), rows [ya, yb) */
+    int capw;           /* the row arrays hold capw + 2 */
+    int cw, chh;        /* the canvas size */
 } rctx;
+
+/* how far beyond the canvas a filter reads (a bound on its buffers) */
+#define FX_OUTSIDE 256
+
+/* where drawing goes: the canvas (8-bit RGB, or RGBA with straight alpha) or an offscreen
+ * buffer of premultiplied float RGBA whose top left pixel is (x0, y0) */
+typedef struct {
+    uint8_t *u8;
+    int ch, W;
+    float *f;
+    int x0, y0, x1, y1;
+} target;
 
 static void edge_add(rctx *R, float x0, float y0, float x1, float y1) {
     if (y0 == y1) return;
@@ -2076,8 +2824,7 @@ typedef struct {
     const paint *pt;
     float amul;
     float inv[6]; /* canvas -> gradient space */
-    uint8_t *px;
-    int ch, W;
+    const target *T;
 } painter;
 
 static float spread_t(float t, int sp) {
@@ -2145,17 +2892,25 @@ static void paint_at(const painter *Pn, float x, float y, float c[4]) {
     grad_color(g, t, c);
 }
 
+/* cov[i] is the coverage of pixel x0 + i */
 static void composite_row(const painter *Pn, int y, int x0, int x1, const float *cov) {
+    const target *T = Pn->T;
     for (int x = x0; x < x1; x++) {
-        float k = cov[x];
+        float k = cov[x - x0];
         if (k <= 0) continue;
         if (k > 1) k = 1;
         float c[4];
         paint_at(Pn, (float)x + 0.5f, (float)y + 0.5f, c);
         float a = k * c[3] * Pn->amul;
         if (a <= 0) continue;
-        uint8_t *d = Pn->px + ((size_t)y * (size_t)Pn->W + (size_t)x) * (size_t)Pn->ch;
-        if (Pn->ch == 3) {
+        if (T->f) {
+            float *d = T->f + ((size_t)(y - T->y0) * (size_t)(T->x1 - T->x0) + (size_t)(x - T->x0)) * 4;
+            for (int i = 0; i < 3; i++) d[i] = c[i] * a + d[i] * (1 - a);
+            d[3] = a + d[3] * (1 - a);
+            continue;
+        }
+        uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * (size_t)T->ch;
+        if (T->ch == 3) {
             for (int i = 0; i < 3; i++) {
                 float v = (float)d[i] + (c[i] * 255.0f - (float)d[i]) * a;
                 d[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5f));
@@ -2172,19 +2927,20 @@ static void composite_row(const painter *Pn, int y, int x0, int x1, const float 
     }
 }
 
+/* the row arrays are indexed from column R->xa */
 static void add_span(rctx *R, float xa, float xb, float wgt, int bx0, int bx1) {
     if (xa < (float)bx0) xa = (float)bx0;
     if (xb > (float)bx1) xb = (float)bx1;
     if (xb <= xa) return;
-    int ia = (int)floorf(xa), ib = (int)floorf(xb);
+    int ia = (int)floorf(xa), ib = (int)floorf(xb), o = R->xa;
     if (ia == ib) {
-        R->acc[ia] += (xb - xa) * wgt;
+        R->acc[ia - o] += (xb - xa) * wgt;
         return;
     }
-    R->acc[ia] += ((float)(ia + 1) - xa) * wgt;
-    R->run[ia + 1] += wgt;
-    R->run[ib] -= wgt;
-    if (ib < bx1) R->acc[ib] += (xb - (float)ib) * wgt;
+    R->acc[ia - o] += ((float)(ia + 1) - xa) * wgt;
+    R->run[ia + 1 - o] += wgt;
+    R->run[ib - o] -= wgt;
+    if (ib < bx1) R->acc[ib - o] += (xb - (float)ib) * wgt;
 }
 
 /* fill the edges in R with the rule, compositing with the painter */
@@ -2198,13 +2954,12 @@ static void fill_edges(rctx *R, int evenodd, const painter *Pn) {
         miny = fminf(miny, e->y0);
         maxy = fmaxf(maxy, e->y1);
     }
-    int W = R->W;
     int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
     if (y0 < R->ya) y0 = R->ya;
     if (y1 > R->yb) y1 = R->yb;
     int bx0 = (int)floorf(minx), bx1 = (int)ceilf(maxx);
-    if (bx0 < 0) bx0 = 0;
-    if (bx1 > W) bx1 = W;
+    if (bx0 < R->xa) bx0 = R->xa;
+    if (bx1 > R->xb) bx1 = R->xb;
     if (y0 >= y1 || bx0 >= bx1) return;
     qsort(R->E, (size_t)R->ne, sizeof(edge), cmp_edge_y);
     int next = 0;
@@ -2222,8 +2977,8 @@ static void fill_edges(rctx *R, int evenodd, const painter *Pn) {
             if (R->E[R->act[i]].y1 > (float)y) R->act[k++] = R->act[i];
         R->nact = k;
         if (!R->nact) continue;
-        memset(R->acc + bx0, 0, sizeof(float) * (size_t)(bx1 - bx0 + 1));
-        memset(R->run + bx0, 0, sizeof(float) * (size_t)(bx1 - bx0 + 1));
+        memset(R->acc + (bx0 - R->xa), 0, sizeof(float) * (size_t)(bx1 - bx0 + 1));
+        memset(R->run + (bx0 - R->xa), 0, sizeof(float) * (size_t)(bx1 - bx0 + 1));
         int touched = 0;
         for (int sidx = 0; sidx < SUBS; sidx++) {
             float sy = (float)y + ((float)sidx + 0.5f) / (float)SUBS;
@@ -2253,8 +3008,8 @@ static void fill_edges(rctx *R, int evenodd, const painter *Pn) {
         if (!touched) continue;
         float r = 0;
         for (int x = bx0; x < bx1; x++) {
-            r += R->run[x];
-            R->cov[x] = R->acc[x] + r;
+            r += R->run[x - R->xa];
+            R->cov[x - bx0] = R->acc[x - R->xa] + r;
         }
         composite_row(Pn, y, bx0, bx1, R->cov);
     }
@@ -2444,77 +3199,280 @@ static void dash_poly(const poly *P, const float *dash, int nd, float off, poly 
 
 /* ------------------------------------------------------------------ render */
 
-/* every shape, in order, over rows [ya, yb) */
+/* the row arrays for drawing columns [xa, xb) */
+static int rctx_cols(rctx *R, int xa, int xb) {
+    int w = xb - xa;
+    if (w > R->capw) {
+        float *a = realloc(R->acc, sizeof(float) * ((size_t)w + 2)), *b = a ? realloc(R->run, sizeof(float) * ((size_t)w + 2)) : NULL;
+        if (a) R->acc = a;
+        if (b) R->run = b;
+        float *c = b ? realloc(R->cov, sizeof(float) * ((size_t)w + 2)) : NULL;
+        if (c) R->cov = c;
+        if (!a || !b || !c) return -1;
+        R->capw = w;
+    }
+    R->xa = xa;
+    R->xb = xb;
+    return 0;
+}
+
+static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
+    float msc = mat_scale(m);
+    { /* skip shapes outside the target */
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (int k = 0; k < 4; k++) {
+            float x, y;
+            mat_apply(m, sh->bb[k & 1 ? 2 : 0], sh->bb[k & 2 ? 3 : 1], &x, &y);
+            x0 = fminf(x0, x);
+            y0 = fminf(y0, y);
+            x1 = fmaxf(x1, x);
+            y1 = fmaxf(y1, y);
+        }
+        if (x1 < (float)T->x0 || x0 > (float)T->x1 || y1 < (float)T->y0 || y0 > (float)T->y1) return;
+    }
+    flatten_shape(s, sh, m, &R->fillp);
+    for (int pass = 0; pass < 2; pass++) {
+        const paint *pt = pass ? &sh->stroke : &sh->fill;
+        float amul = (pass ? sh->stroke_a : sh->fill_a) * opacity;
+        if (pt->kind == PAINT_NONE || amul <= 0) continue;
+        painter Pn = {s, pt, amul, {1, 0, 0, 1, 0, 0}, T};
+        if (pt->kind == PAINT_GRAD) {
+            float G[6];
+            b1u_mat_mul(pt->gm, m, G);
+            if (!b1u_mat_inv(G, Pn.inv)) continue;
+        }
+        R->ne = 0;
+        if (!pass) {
+            edges_from_poly(R, &R->fillp);
+            fill_edges(R, sh->evenodd, &Pn);
+            continue;
+        }
+        float hw = sh->sw * msc * 0.5f;
+        if (hw <= 0) continue;
+        const poly *src = &R->fillp;
+        int dashed = 0;
+        if (sh->ndash) {
+            float dl[8];
+            for (int k = 0; k < sh->ndash; k++) dl[k] = sh->dash[k] * msc;
+            dash_poly(&R->fillp, dl, sh->ndash, sh->dash_off * msc, &R->dashp);
+            src = &R->dashp;
+            dashed = 1;
+        }
+        R->strokep.n = R->strokep.nc = 0;
+        for (int c = 0; c < src->nc; c++) {
+            if (dashed && src->closed[c] == 2) continue;
+            int a = src->start[c], b = c + 1 < src->nc ? src->start[c + 1] : src->n;
+            stroke_polyline(&R->strokep, src->xy + 2 * a, b - a, !dashed && src->closed[c], hw, sh->join, sh->cap, sh->miter);
+        }
+        edges_from_poly(R, &R->strokep);
+        fill_edges(R, 0, &Pn);
+    }
+}
+
+static int render_items(rctx *R, const b1u_svg *s, int i0, int i1, const target *T, const float m[6], float opacity);
+
+/* a premultiplied buffer over rectangle r (x0, y0, x1, y1) onto a target, times opacity */
+static void composite_buf(const target *T, const float *buf, const int r[4], float op) {
+    int bw = r[2] - r[0];
+    for (int y = r[1]; y < r[3]; y++)
+        for (int x = r[0]; x < r[2]; x++) {
+            const float *sp = buf + ((size_t)(y - r[1]) * (size_t)bw + (size_t)(x - r[0])) * 4;
+            float a = sp[3] * op;
+            if (a <= 0) continue;
+            if (T->f) {
+                float *d = T->f + ((size_t)(y - T->y0) * (size_t)(T->x1 - T->x0) + (size_t)(x - T->x0)) * 4;
+                for (int i = 0; i < 4; i++) d[i] = sp[i] * op + d[i] * (1 - a);
+                continue;
+            }
+            uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * (size_t)T->ch;
+            if (T->ch == 3) {
+                for (int i = 0; i < 3; i++) {
+                    float v = (float)d[i] * (1 - a) + sp[i] * op * 255.0f;
+                    d[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5f));
+                }
+            } else {
+                float da = (float)d[3] / 255.0f, oa = a + da * (1 - a);
+                for (int i = 0; i < 3; i++) {
+                    float v = oa > 0 ? (sp[i] * op * 255.0f + (float)d[i] * da * (1 - a)) / oa : 0;
+                    d[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5f));
+                }
+                float va = oa * 255.0f;
+                d[3] = (uint8_t)(va > 255 ? 255 : (int)(va + 0.5f));
+            }
+        }
+}
+
+/* render items into a new buffer over rectangle r; NULL when out of memory */
+static float *render_offscreen(rctx *R, const b1u_svg *s, int i0, int i1, const int r[4], const float m[6]) {
+    size_t n = (size_t)(r[2] - r[0]) * (size_t)(r[3] - r[1]);
+    float *buf = calloc(n * 4, sizeof(float));
+    if (!buf) return NULL;
+    int sxa = R->xa, sxb = R->xb, sya = R->ya, syb = R->yb;
+    target T = {NULL, 0, 0, buf, r[0], r[1], r[2], r[3]};
+    int rc = rctx_cols(R, r[0], r[2]);
+    R->ya = r[1];
+    R->yb = r[3];
+    if (!rc) rc = render_items(R, s, i0, i1, &T, m, 1);
+    R->ya = sya;
+    R->yb = syb;
+    if (rctx_cols(R, sxa, sxb)) rc = -1;
+    if (rc) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+/* one group: its content offscreen, then its filter, clip path, mask and opacity */
+static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T, const float m[6], float opacity) {
+    float ob[4];
+    float r4[4] = {g->bb[0], g->bb[1], g->bb[2] - g->bb[0], g->bb[3] - g->bb[1]};
+    rect_aabb(r4, m, ob);
+    int out[4] = {(int)floorf(ob[0]), (int)floorf(ob[1]), (int)ceilf(ob[2]), (int)ceilf(ob[3])};
+    if (out[0] < T->x0) out[0] = T->x0;
+    if (out[1] < T->y0) out[1] = T->y0;
+    if (out[2] > T->x1) out[2] = T->x1;
+    if (out[3] > T->y1) out[3] = T->y1;
+    if (out[0] >= out[2] || out[1] >= out[3]) return 0;
+    int cr[4];
+    memcpy(cr, out, sizeof cr);
+    const b1u_fx *f = g->fx >= 0 ? &s->fx[g->fx] : NULL;
+    b1u_fxrun run;
+    if (f) {
+        float M[6], fr[4];
+        b1u_mat_mul(g->fm, m, M);
+        rect_aabb(g->freg, M, fr);
+        memset(&run, 0, sizeof run);
+        /* the region in pixels, at most FX_OUTSIDE beyond the canvas */
+        float lim[4] = {-FX_OUTSIDE, -FX_OUTSIDE, (float)(R->cw + FX_OUTSIDE), (float)(R->chh + FX_OUTSIDE)};
+        rect_meet(fr, lim);
+        if (fr[0] >= fr[2] || fr[1] >= fr[3]) return 0;
+        run.region[0] = (int)floorf(fr[0]);
+        run.region[1] = (int)floorf(fr[1]);
+        run.region[2] = (int)ceilf(fr[2]);
+        run.region[3] = (int)ceilf(fr[3]);
+        b1u_mat_mul(g->ftf, m, run.tf);
+        int mx, my;
+        b1u_fx_margin(f, run.tf, &mx, &my);
+        cr[0] = out[0] - mx;
+        cr[1] = out[1] - my;
+        cr[2] = out[2] + mx;
+        cr[3] = out[3] + my;
+        for (int k = 0; k < 2; k++) {
+            if (cr[k] < run.region[k]) cr[k] = run.region[k];
+            if (cr[k + 2] > run.region[k + 2]) cr[k + 2] = run.region[k + 2];
+            if (out[k] < run.region[k]) out[k] = run.region[k];
+            if (out[k + 2] > run.region[k + 2]) out[k + 2] = run.region[k + 2];
+        }
+        if (cr[0] >= cr[2] || cr[1] >= cr[3] || out[0] >= out[2] || out[1] >= out[3]) return 0;
+    }
+    float *buf = render_offscreen(R, s, g->start + 1, g->end, cr, m);
+    if (!buf) return -1;
+    if (f) {
+        size_t n = (size_t)(cr[2] - cr[0]) * (size_t)(cr[3] - cr[1]);
+        float *res = malloc(sizeof(float) * 4 * n);
+        run.x0 = cr[0];
+        run.y0 = cr[1];
+        run.w = cr[2] - cr[0];
+        run.h = cr[3] - cr[1];
+        if (!res || b1u_fx_apply(f, &run, buf, res)) {
+            free(res);
+            free(buf);
+            return -1;
+        }
+        free(buf);
+        buf = res;
+    }
+    /* the result over the output rectangle only */
+    int ow = out[2] - out[0], oh = out[3] - out[1], cw = cr[2] - cr[0];
+    float *ob2 = buf;
+    if (memcmp(out, cr, sizeof out)) {
+        ob2 = malloc(sizeof(float) * 4 * (size_t)ow * (size_t)oh);
+        if (!ob2) {
+            free(buf);
+            return -1;
+        }
+        for (int y = 0; y < oh; y++)
+            memcpy(ob2 + (size_t)y * (size_t)ow * 4, buf + ((size_t)(y + out[1] - cr[1]) * (size_t)cw + (size_t)(out[0] - cr[0])) * 4,
+                   sizeof(float) * 4 * (size_t)ow);
+        free(buf);
+    }
+    size_t on = (size_t)ow * (size_t)oh;
+    if (g->clip1 > g->clip0) {
+        float *cb = render_offscreen(R, s, g->clip0, g->clip1, out, m);
+        if (!cb) {
+            free(ob2);
+            return -1;
+        }
+        for (size_t i = 0; i < on; i++)
+            for (int k = 0; k < 4; k++) ob2[4 * i + k] *= cb[4 * i + 3];
+        free(cb);
+    }
+    if (g->has_mask) {
+        float *mb = render_offscreen(R, s, g->mask0, g->mask1, out, m);
+        if (!mb) {
+            free(ob2);
+            return -1;
+        }
+        float M[6], q[4];
+        b1u_mat_mul(g->mm, m, M);
+        rect_aabb(g->mreg, M, q);
+        for (int y = 0; y < oh; y++) {
+            float cy = fminf((float)(out[1] + y + 1), q[3]) - fmaxf((float)(out[1] + y), q[1]);
+            for (int x = 0; x < ow; x++) {
+                float cx = fminf((float)(out[0] + x + 1), q[2]) - fmaxf((float)(out[0] + x), q[0]);
+                float *mp = mb + ((size_t)y * (size_t)ow + (size_t)x) * 4, v;
+                if (g->mask_alpha) v = mp[3];
+                else if (g->mask_linear) {
+                    float a = mp[3], l = 0;
+                    static const float w3[3] = {0.2126f, 0.7152f, 0.0722f};
+                    for (int k = 0; a > 0 && k < 3; k++) {
+                        float c = mp[k] / a;
+                        l += w3[k] * (c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f));
+                    }
+                    v = l * a;
+                } else v = 0.2126f * mp[0] + 0.7152f * mp[1] + 0.0722f * mp[2];
+                v *= clamp01(cx) * clamp01(cy);
+                float *d = ob2 + ((size_t)y * (size_t)ow + (size_t)x) * 4;
+                for (int k = 0; k < 4; k++) d[k] *= v;
+            }
+        }
+        free(mb);
+    }
+    composite_buf(T, ob2, out, g->opacity * opacity);
+    free(ob2);
+    return 0;
+}
+
+/* items [i0, i1) onto a target; opacity multiplies each one at this level */
+static int render_items(rctx *R, const b1u_svg *s, int i0, int i1, const target *T, const float m[6], float opacity) {
+    for (int i = i0; i < i1; i++) {
+        const item *it = &s->it[i];
+        if (it->kind == IT_SKIP) {
+            i = it->idx - 1;
+            continue;
+        }
+        if (it->kind == IT_SHAPE) draw_shape(R, s, &s->sh[it->idx], T, m, opacity);
+        else if (it->kind == IT_PUSH) {
+            const grp *g = &s->gr[it->idx];
+            if (render_group(R, s, g, T, m, opacity)) return -1;
+            i = g->end;
+        }
+    }
+    return 0;
+}
+
+/* every item, in order, over rows [ya, yb) */
 static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, const float m[6], float opacity, int ya, int yb) {
     rctx R;
     memset(&R, 0, sizeof R);
-    R.W = W;
-    R.H = H;
+    R.cw = W;
+    R.chh = H;
     R.ya = ya;
     R.yb = yb;
-    R.acc = calloc((size_t)W + 2, sizeof(float));
-    R.run = calloc((size_t)W + 2, sizeof(float));
-    R.cov = calloc((size_t)W + 2, sizeof(float));
-    if (!R.acc || !R.run || !R.cov) {
-        free(R.acc);
-        free(R.run);
-        free(R.cov);
-        return -1;
-    }
-    float msc = mat_scale(m);
-    opacity = clamp01(opacity);
-    for (int i = 0; i < s->nsh; i++) {
-        const shape *sh = &s->sh[i];
-        { /* skip shapes outside the band */
-            float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-            for (int k = 0; k < 4; k++) {
-                float x, y;
-                mat_apply(m, sh->bb[k & 1 ? 2 : 0], sh->bb[k & 2 ? 3 : 1], &x, &y);
-                x0 = fminf(x0, x);
-                y0 = fminf(y0, y);
-                x1 = fmaxf(x1, x);
-                y1 = fmaxf(y1, y);
-            }
-            if (x1 < 0 || x0 > (float)W || y1 < (float)ya || y0 > (float)yb) continue;
-        }
-        flatten_shape(s, sh, m, &R.fillp);
-        for (int pass = 0; pass < 2; pass++) {
-            const paint *pt = pass ? &sh->stroke : &sh->fill;
-            float amul = (pass ? sh->stroke_a : sh->fill_a) * opacity;
-            if (pt->kind == PAINT_NONE || amul <= 0) continue;
-            painter Pn = {s, pt, amul, {1, 0, 0, 1, 0, 0}, px, ch, W};
-            if (pt->kind == PAINT_GRAD) {
-                float G[6];
-                b1u_mat_mul(pt->gm, m, G);
-                if (!b1u_mat_inv(G, Pn.inv)) continue;
-            }
-            R.ne = 0;
-            if (!pass) {
-                edges_from_poly(&R, &R.fillp);
-                fill_edges(&R, sh->evenodd, &Pn);
-                continue;
-            }
-            float hw = sh->sw * msc * 0.5f;
-            if (hw <= 0) continue;
-            const poly *src = &R.fillp;
-            int dashed = 0;
-            if (sh->ndash) {
-                float dl[8];
-                for (int k = 0; k < sh->ndash; k++) dl[k] = sh->dash[k] * msc;
-                dash_poly(&R.fillp, dl, sh->ndash, sh->dash_off * msc, &R.dashp);
-                src = &R.dashp;
-                dashed = 1;
-            }
-            R.strokep.n = R.strokep.nc = 0;
-            for (int c = 0; c < src->nc; c++) {
-                if (dashed && src->closed[c] == 2) continue;
-                int a = src->start[c], b = c + 1 < src->nc ? src->start[c + 1] : src->n;
-                stroke_polyline(&R.strokep, src->xy + 2 * a, b - a, !dashed && src->closed[c], hw, sh->join, sh->cap, sh->miter);
-            }
-            edges_from_poly(&R, &R.strokep);
-            fill_edges(&R, 0, &Pn);
-        }
-    }
+    int rc = rctx_cols(&R, 0, W);
+    target T = {px, ch, W, NULL, 0, ya, W, yb};
+    if (!rc) rc = render_items(&R, s, 0, s->nit, &T, m, clamp01(opacity));
     free(R.E);
     free(R.acc);
     free(R.run);
@@ -2530,7 +3488,7 @@ static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, cons
     free(R.dashp.xy);
     free(R.dashp.start);
     free(R.dashp.closed);
-    return 0;
+    return rc;
 }
 
 typedef struct {
@@ -2557,6 +3515,19 @@ static int render_any(const b1u_svg *s, uint8_t *px, int W, int H, int ch, const
     if (nt > 16) nt = 16;
     if (nt > H / 32) nt = H / 32;
     if ((size_t)W * (size_t)H < 65536 || s->nsh < 2) nt = 1;
+    { /* a filter reads rows beyond its band: keep bands at least twice that tall */
+        int reach = 0;
+        for (int i = 0; i < s->ngr; i++) {
+            if (s->gr[i].fx < 0) continue;
+            float tf[6];
+            int mx, my;
+            b1u_mat_mul(s->gr[i].ftf, m, tf);
+            b1u_fx_margin(&s->fx[s->gr[i].fx], tf, &mx, &my);
+            if (my > reach) reach = my;
+        }
+        if (reach > 16 && nt > H / (2 * reach)) nt = H / (2 * reach);
+        if (nt < 1) nt = 1;
+    }
     if (nt <= 1) return render_band(s, px, W, H, ch, m, opacity, 0, H);
     band_job J[16];
     pthread_t th[16];

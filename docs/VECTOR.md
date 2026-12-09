@@ -129,7 +129,7 @@ opacity, not the sum of each shape's.
 
 A scene renders the same bytes every time, at any thread count.
 
-## The renderer (`src/svg/svg.c`)
+## The renderer (`src/svg/svg.c`, `src/svg/svgfx.c`)
 
 From scratch in C, like B1U's codecs. It supports the following:
 
@@ -144,28 +144,78 @@ From scratch in C, like B1U's codecs. It supports the following:
   colours, `rgb()`/`rgba()`, `#rgb`/`#rrggbb`/`#rrggbbaa`, and the opacity properties.
 - **Strokes.** Miter, round and bevel joins with the miter limit, butt/round/square caps,
   and dash arrays with offsets. A closed path's last dash joins its first.
+- **Compositing groups.** `opacity` on a group, or on a shape with both a fill and a
+  stroke, draws the content offscreen first, so overlaps do not darken. A group with one
+  single-paint shape folds its opacity into that shape instead, with the same result.
+- **Clip paths.** `clipPath` in user or bounding-box units, its own `transform`,
+  `clip-rule`, and `<use>` inside it. The coverage is anti-aliased. An empty clip path
+  hides the element.
+- **Masks.** `mask` with luminance (the default) or `mask-type: alpha`, `maskUnits` and
+  `maskContentUnits`, the mask region, and `color-interpolation: linearRGB`.
+- **Filters.** `feGaussianBlur`, `feOffset`, `feFlood`, `feComposite` (all operators,
+  arithmetic included), `feMerge`, `feBlend` (all 16 modes), `feColorMatrix`,
+  `feComponentTransfer`, `feDropShadow`, `feMorphology`, `feTurbulence` (the
+  specification's reference noise, stitching included), `feDisplacementMap` and `feTile`.
+  Also `in`/`in2`/`result` chains, `SourceGraphic`/`SourceAlpha`, filter and primitive
+  units, filter regions and primitive subregions, and `color-interpolation-filters`
+  (linearRGB by default). The order is the specification's: filter, then clip, then
+  mask, then opacity.
 - **Rasterization.** 16 sub-scanlines per row with exact horizontal coverage, and the
-  nonzero and evenodd fill rules. Output is sRGB over RGB or RGBA. Rows render in bands
-  on threads, with per-shape culling; the bytes do not depend on the thread count.
+  nonzero and evenodd fill rules. Curves are flattened to within a tenth of a pixel.
+  Output is sRGB over RGB or RGBA. Rows render in bands on threads, with per-shape
+  culling.
 
-Not drawn, but counted and named in the reader's stats: `text`, `image`, `filter`,
-`clipPath`, `mask`, `pattern`, `foreignObject`. Opacity on a group inside one SVG
-multiplies into each shape; it is not a separate offscreen group.
+**Threads and exactness.** The bytes do not depend on the thread count, filters
+included. A blur reads rows beyond its band, so each band draws that margin of rows too.
+Blurs are three box blurs on exact integer sums (the specification's approximation, which
+browsers use for every deviation). Every other filter is computed per pixel. Bands are
+kept at least twice a filter's reach tall, so a large blur does not repeat most of its
+work in every band.
 
-**Accuracy.** Measured against Chromium on five feature sheets (shapes, paths and arcs,
-gradients, transforms/CSS/use/symbol, strokes and dashes):
+**Not drawn**, but counted and named in the reader's stats: `text`, `image`, `pattern`,
+`foreignObject`, and the filter primitives `feImage`, `feConvolveMatrix` and the two
+lighting filters. Those primitives pass their input through unchanged. None of them are
+in Unlimited-SVG's filter vocabulary, which is blur, offset, flood, composite, merge,
+blend, colour matrix, turbulence and displacement. Text is in its vocabulary, so traced
+lettering is missing for now.
 
-- Mean difference: 0.19–0.43 of 255.
-- Pixels off by more than 64: 0.000–0.027%.
-- All differences are at anti-aliased edges or at the ends of dashes on curves. Dash
-  lengths there are measured along the flattened curve.
+**Limits.** A filter reads at most 256 pixels beyond the canvas, which bounds its buffers.
+Morphology radii are capped at 128 pixels and turbulence at 24 octaves. Under a rotation,
+filter regions, mask regions and primitive subregions use their axis-aligned bounds.
 
-**Speed.** 6,000 curved filled shapes:
+**Accuracy.** Measured against Chromium (headless, via Playwright) on eleven feature
+sheets:
+
+| Sheet | Mean diff (of 255) | Pixels off by more than 64 |
+| --- | --- | --- |
+| shapes | 0.30 | 0.000% |
+| paths and arcs | 0.21 | 0.000% |
+| gradients | 0.21 | 0.000% |
+| transforms, CSS, use, symbol | 0.21 | 0.000% |
+| strokes and dashes | 0.42 | 0.027% |
+| group opacity | 0.46 | 0.000% |
+| clip paths | 0.11 | 0.000% |
+| masks | 0.14 | 0.000% |
+| blurs and a drop shadow | 0.18 | 0.000% |
+| colour filters, morphology, turbulence | 0.61 | 0.078% |
+| all of it nested, rotated, tiled, displaced | 0.71 | 0.455% |
+
+- Most differences are at anti-aliased edges, or at the ends of dashes on curves, where
+  dash lengths are measured along the flattened curve.
+- Blurs with a deviation of 2 or more match Chromium's to within 1 of 255.
+- The largest component-transfer differences are in the darkest linear-light values.
+  B1U keeps filter results in floats. Chromium most likely keeps them in 8 bits; that is
+  an inference from the numbers, not checked in its source.
+- The last sheet's outliers are in `feDisplacementMap`, where a displacement of one
+  pixel more or less moves a sharp line. Rounding to the nearest pixel matched Chromium
+  best of the rules tried; the rest is probably its 8-bit map (again an inference).
+
+**Speed.** 6,000 curved filled shapes, best of three runs:
 
 | Size | 1 thread | 4 threads |
 | --- | --- | --- |
-| 960² | 0.32 s | 0.10 s |
-| 1920² | 1.25 s | 0.29 s |
+| 960² | 0.26 s | 0.09 s |
+| 1920² | 0.81 s | 0.33 s |
 
 ## How fast the model is here
 

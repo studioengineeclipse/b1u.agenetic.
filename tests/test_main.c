@@ -2270,6 +2270,163 @@ static void put_text(const char *path, const char *txt) {
     b1u_write_file(path, txt, strlen(txt));
 }
 
+/* one pixel of an RGB canvas */
+static const uint8_t *svg_px(const uint8_t *px, int w, int x, int y) { return px + ((size_t)y * (size_t)w + (size_t)x) * 3; }
+
+static void test_svg_groups(void) {
+    section("svg groups: opacity, clip paths, masks, filters");
+    /* group opacity: two overlapping opaque squares at 0.5 show no darker overlap */
+    uint8_t *px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='30' height='10'><g opacity='0.5'>"
+                           "<rect width='20' height='10' fill='#000'/><rect x='10' width='20' height='10' fill='#000'/></g></svg>", 30, 10);
+    if (px) {
+        int a = svg_px(px, 30, 5, 5)[0], b = svg_px(px, 30, 15, 5)[0];
+        CHECK(abs(a - 128) <= 1 && a == b, "group opacity: one layer %d, overlap %d", a, b);
+        free(px);
+    }
+    /* element opacity with fill and stroke: the fill does not show through the stroke */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>"
+                  "<rect x='10' y='10' width='20' height='20' fill='#f00' stroke='#00f' stroke-width='6' opacity='0.5'/></svg>", 40, 40);
+    if (px) {
+        const uint8_t *e = svg_px(px, 40, 11, 20);
+        CHECK(e[0] >= 126 && e[0] <= 129 && e[1] >= 126 && e[1] <= 129 && e[2] == 255, "stroke over fill at 0.5 is blue over white only: %d,%d,%d", e[0], e[1],
+              e[2]);
+        free(px);
+    }
+    /* a clip path in user space: a circle cut from a square */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><defs><clipPath id='c'><circle cx='50' cy='50' r='30'/></clipPath></defs>"
+                  "<rect width='100' height='100' fill='#000' clip-path='url(#c)'/></svg>", 100, 100);
+    if (px) {
+        double ink = svg_ink(px, 100, 100, 0), want = 3.14159265 * 900;
+        CHECK(fabs(ink - want) / want < 0.005, "circle clip leaves pi r^2: %.1f vs %.1f", ink, want);
+        CHECK(svg_px(px, 100, 5, 5)[0] == 255 && svg_px(px, 100, 50, 50)[0] == 0, "clipped corner white, centre black");
+        free(px);
+    }
+    /* objectBoundingBox clip units, a clip-rule hole, an empty clip path */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'><defs>"
+                  "<clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='0.5' height='1'/></clipPath>"
+                  "<clipPath id='h' clip-rule='evenodd'><path d='M40 0h20v40h-20z M45 15h10v10h-10z'/></clipPath><clipPath id='e'/></defs>"
+                  "<rect x='0' y='0' width='40' height='40' fill='#000' clip-path='url(#b)'/>"
+                  "<rect x='40' y='0' width='20' height='40' fill='#000' clip-path='url(#h)'/>"
+                  "<rect x='60' y='0' width='40' height='40' fill='#000' clip-path='url(#e)'/></svg>", 100, 40);
+    if (px) {
+        CHECK(svg_px(px, 100, 10, 20)[0] == 0 && svg_px(px, 100, 30, 20)[0] == 255, "bounding-box clip keeps the left half");
+        CHECK(svg_px(px, 100, 42, 5)[0] == 0 && svg_px(px, 100, 50, 20)[0] == 255, "evenodd clip-rule leaves the hole");
+        CHECK(svg_px(px, 100, 80, 20)[0] == 255, "an empty clip path draws nothing");
+        free(px);
+    }
+    /* <use> x and y move its clip path with it (as browsers do) */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'><defs><rect id='r' width='20' height='20'/>"
+                  "<clipPath id='c'><rect width='10' height='20'/></clipPath></defs>"
+                  "<use href='#r' x='30' clip-path='url(#c)'/></svg>", 60, 20);
+    if (px) {
+        CHECK(svg_px(px, 60, 35, 10)[0] == 0 && svg_px(px, 60, 45, 10)[0] == 255, "use x/y translates its clip: %d %d", svg_px(px, 60, 35, 10)[0],
+              svg_px(px, 60, 45, 10)[0]);
+        free(px);
+    }
+    /* masks: luminance (white keeps, black hides, grey halves) and alpha */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'><defs>"
+                  "<mask id='l' maskUnits='userSpaceOnUse' x='0' y='0' width='60' height='20'><rect width='20' height='20' fill='#fff'/>"
+                  "<rect x='20' width='20' height='20' fill='#000'/><rect x='40' width='20' height='20' fill='rgb(128,128,128)'/></mask>"
+                  "<mask id='a' style='mask-type:alpha'><rect width='60' height='10' fill='#000'/></mask></defs>"
+                  "<rect width='60' height='20' fill='#000' mask='url(#l)'/></svg>", 60, 20);
+    if (px) {
+        int g = svg_px(px, 60, 50, 10)[0];
+        CHECK(svg_px(px, 60, 10, 10)[0] == 0 && svg_px(px, 60, 30, 10)[0] == 255 && abs(g - 127) <= 2, "luminance mask: white, black, grey -> %d", g);
+        free(px);
+    }
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'><defs><mask id='a' style='mask-type:alpha'>"
+                  "<rect width='60' height='10' fill='#000'/></mask></defs><rect width='60' height='20' fill='#00f' mask='url(#a)'/></svg>", 60, 20);
+    if (px) {
+        CHECK(svg_px(px, 60, 30, 5)[2] == 255 && svg_px(px, 60, 30, 5)[0] == 0 && svg_px(px, 60, 30, 15)[0] == 255, "alpha mask: black keeps");
+        free(px);
+    }
+    /* filters: a flood fills the default region (the box plus 10% each side) */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><defs><filter id='f'><feFlood flood-color='#000'/></filter></defs>"
+                  "<rect x='25' y='25' width='50' height='50' fill='#fff' filter='url(#f)'/></svg>", 100, 100);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 100, 100, 0) - 60 * 60) < 0.5, "flood covers 120%% of the box: %.1f", svg_ink(px, 100, 100, 0));
+        free(px);
+    }
+    /* an offset moves by whole pixels; a blur keeps the ink and softens the edge */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><defs><filter id='o' x='-1' y='-1' width='3' height='3'><feOffset dx='7' dy='3'/></filter></defs>"
+                  "<rect x='10' y='10' width='20' height='20' filter='url(#o)'/></svg>", 60, 60);
+    if (px) {
+        CHECK(svg_px(px, 60, 17, 13)[0] == 0 && svg_px(px, 60, 16, 20)[0] == 255 && svg_px(px, 60, 36, 32)[0] == 0 && svg_px(px, 60, 37, 32)[0] == 255,
+              "offset 7, 3");
+        free(px);
+    }
+    const char *blur = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><defs><filter id='b' x='-1' y='-1' width='3' height='3'>"
+                       "<feGaussianBlur stdDeviation='4'/></filter></defs><rect x='40' y='40' width='40' height='40' filter='url(#b)'/>"
+                       "<circle cx='20' cy='20' r='5' fill='#00f'/></svg>";
+    px = svg_draw(blur, 120, 120);
+    if (px) {
+        double ink = svg_ink(px, 120, 120, 2); /* the blue channel: the blurred black square without the blue disc */
+        int edge = svg_px(px, 120, 40, 60)[0], in = svg_px(px, 120, 60, 60)[0];
+        CHECK(fabs(ink - 1600) < 4, "blur keeps the ink: %.1f", ink);
+        CHECK(edge > 100 && edge < 155 && in == 0, "blurred edge mid grey %d, centre black %d", edge, in);
+        CHECK(svg_px(px, 120, 60, 40)[0] == svg_px(px, 120, 40, 60)[0] && svg_px(px, 120, 79, 60)[0] == svg_px(px, 120, 60, 79)[0], "blur is symmetric");
+        free(px);
+    }
+    /* banded threads give the same bytes as one, with a blur crossing the bands */
+    b1u_svg *s = svg_of(blur);
+    if (s) {
+        int W = 300, H = 300;
+        uint8_t *a = malloc((size_t)W * H * 3), *b = malloc((size_t)W * H * 3);
+        float m[6];
+        b1u_svg_fit(s, W, H, 0, m);
+        memset(a, 255, (size_t)W * H * 3);
+        memset(b, 255, (size_t)W * H * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, W, H, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, W, H, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, (size_t)W * H * 3), "blur: 7 bands = 1 band, byte for byte");
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+    /* colour matrix, component transfer, blend, composite, merge */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='50' height='10'><defs>"
+                  "<filter id='l2a' color-interpolation-filters='sRGB'><feColorMatrix type='luminanceToAlpha'/></filter>"
+                  "<filter id='inv' color-interpolation-filters='sRGB'><feComponentTransfer><feFuncR type='table' tableValues='1 0'/></feComponentTransfer></filter>"
+                  "<filter id='mul'><feFlood flood-color='#0f0' result='g'/><feBlend in='SourceGraphic' in2='g' mode='multiply'/></filter>"
+                  "<filter id='in'><feFlood flood-color='#f00'/><feComposite in2='SourceAlpha' operator='in'/></filter>"
+                  "<filter id='mg'><feFlood flood-color='#00f' result='b'/><feMerge><feMergeNode in='b'/><feMergeNode in='SourceGraphic'/></feMerge></filter></defs>"
+                  "<rect width='10' height='10' fill='#fff' filter='url(#l2a)'/><rect x='10' width='10' height='10' fill='#000' filter='url(#inv)'/>"
+                  "<rect x='20' width='10' height='10' fill='#ff0' filter='url(#mul)'/><rect x='32' y='2' width='6' height='6' fill='#000' filter='url(#in)'/>"
+                  "<rect x='41' y='1' width='8' height='8' fill='none' stroke='#000' stroke-width='2' filter='url(#mg)'/></svg>", 50, 10);
+    if (px) {
+        const uint8_t *a = svg_px(px, 50, 5, 5), *b = svg_px(px, 50, 15, 5), *c = svg_px(px, 50, 25, 5), *d = svg_px(px, 50, 35, 5), *e = svg_px(px, 50, 45, 5);
+        CHECK(a[0] == 0 && a[1] == 0 && a[2] == 0, "white to luminance alpha: black at full alpha %d,%d,%d", a[0], a[1], a[2]);
+        CHECK(b[0] == 255 && b[1] == 0 && b[2] == 0, "table 1 0 inverts red: %d,%d,%d", b[0], b[1], b[2]);
+        CHECK(c[0] == 0 && c[1] == 255 && c[2] == 0, "yellow multiply green = green: %d,%d,%d", c[0], c[1], c[2]);
+        CHECK(d[0] == 255 && d[1] == 0 && svg_px(px, 50, 31, 5)[1] == 255, "flood in the source alpha: %d,%d,%d", d[0], d[1], d[2]);
+        CHECK(e[0] == 0 && e[1] == 0 && e[2] == 255 && svg_px(px, 50, 41, 5)[2] == 0, "merge: flood under the source");
+        free(px);
+    }
+    /* unknown primitives pass their input through and are reported; cycles do not loop */
+    s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><filter id='f'><feSpecularLighting/></filter>"
+               "<clipPath id='c'><use href='#u'/></clipPath><rect id='u' width='5' height='5' clip-path='url(#c)'/>"
+               "<mask id='m'><rect width='20' height='20' fill='#fff' mask='url(#m)'/></mask></defs>"
+               "<rect width='10' height='10' filter='url(#f)'/><rect x='10' width='10' height='10' clip-path='url(#c)'/>"
+               "<rect y='10' width='10' height='10' mask='url(#m)'/></svg>");
+    CHECK(s, "filter, clip and mask cycles parse");
+    if (s) {
+        b1u_svg_info inf;
+        b1u_svg_stats(s, &inf);
+        CHECK(inf.skipped == 1 && !strcmp(inf.skipped_names, "feSpecularLighting"), "unknown primitive reported: %d (%s)", inf.skipped,
+              inf.skipped_names);
+        uint8_t p3[20 * 20 * 3];
+        memset(p3, 255, sizeof p3);
+        float m[6];
+        b1u_svg_fit(s, 20, 20, 0, m);
+        CHECK(!b1u_svg_render(s, p3, 20, 20, m, 1), "cycle document renders");
+        CHECK(svg_px(p3, 20, 5, 5)[0] == 0 && svg_px(p3, 20, 5, 15)[0] == 0, "pass-through filter and self-referencing mask still draw");
+        b1u_svg_free(s);
+    }
+}
+
 static void test_vscene(void) {
     section("vscene: SVG layers, keys, camera parallax, sequences, trace plumbing");
     char dir[512];
@@ -2423,6 +2580,7 @@ int main(void) {
     test_weapons();
     test_backview();
     test_svg();
+    test_svg_groups();
     test_vscene();
     test_game();
     test_synth();

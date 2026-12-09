@@ -227,6 +227,16 @@ run "svg to png" "$B" svg "$OUT/sky.svg" -w 320 -o "$OUT/sky.png"
 run "render a vector scene frame" "$B" render "$OUT/scene.b1v" -t 0.5 -o "$OUT/scene.png"
 run "animate a vector scene (avi + music)" "$B" animate "$OUT/scene.b1v" -o "$OUT/scene.avi"
 run "video of one svg (gif, push-in)" "$B" video "$OUT/sky.svg" -w 160 -d 1 --fps 8 -o "$OUT/sky.gif"
+cat > "$OUT/fx.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><defs><clipPath id="c"><circle cx="50" cy="45" r="40"/></clipPath>
+<mask id="m"><rect width="160" height="90" fill="#fff"/><circle cx="50" cy="45" r="12" fill="#000"/></mask>
+<filter id="s" x="-20%" y="-20%" width="150%" height="150%"><feGaussianBlur in="SourceAlpha" stdDeviation="3"/><feOffset dx="3" dy="3"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+<rect width="160" height="90" fill="#eef"/><g clip-path="url(#c)" mask="url(#m)" opacity="0.8"><rect width="100" height="90" fill="#c33"/><rect y="30" width="100" height="20" fill="#33c"/></g>
+<g filter="url(#s)"><rect x="100" y="20" width="40" height="40" rx="6" fill="#fc0"/></g></svg>
+SVG
+run "svg with clip path, mask, opacity and a blur filter" env B1U_SVG_THREADS=1 "$B" svg "$OUT/fx.svg" -w 640 -o "$OUT/fx1.png"
+run "the same on 4 threads" env B1U_SVG_THREADS=4 "$B" svg "$OUT/fx.svg" -w 640 -o "$OUT/fx4.png"
+if cmp -s "$OUT/fx1.png" "$OUT/fx4.png"; then ok "filtered svg: 4 threads = 1 thread, byte for byte"; else bad "filtered svg differs across threads"; fi
 if command -v python3 >/dev/null 2>&1; then
     run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" -o "$OUT/traced.svg"
 fi
