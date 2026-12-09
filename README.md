@@ -3,11 +3,15 @@
 B1U is a deterministic generative media engine. You give it a prompt, a scene file, or
 a hand-written atom program. It returns images, video with synchronized audio, live
 streams, and quantum-circuit results. Everything is computed by **B1U's own machine, the
-Atom Fabric**, from (input, seed). It uses no neural networks, no machine learning, no
-external image or audio services, and no third-party libraries. Every component lives in
-this repository: the virtual machine, the compilers, every codec, the synthesizer, and
-the HTTP server. They are about 15k lines of C11 that build with only a C compiler,
-`libc`, `libm`, and pthreads.
+Atom Fabric**, from (input, seed). The engine uses no neural networks, no machine
+learning, no external image or audio services, and no third-party libraries. Every
+component lives in this repository: the virtual machine, the compilers, every codec, the
+synthesizer, the SVG rasterizer, and the HTTP server. It is C11 that builds with only a C
+compiler, `libc`, `libm`, and pthreads.
+
+The one exception is optional: `b1u vectorize` traces pictures and video frames into SVG
+with Baidu's Unlimited-SVG model, run as a Python sidecar. B1U's own code then draws and
+animates the SVGs. See [docs/VECTOR.md](docs/VECTOR.md).
 
 ```
 prompt ──► semantic compiler ──► scene IR (.b1s) ──► compiler ──► atom program (.b1a / .b1x)
@@ -23,8 +27,8 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 541 unit/property + 70 end-to-end + 16 C++ SDK + 14 Java checks, then
-                     # 16 C# + 16 Dart + 16 Swift + 7 Kotlin checks where those toolchains exist
+make test            # 704 unit/property + 78 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+                     # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
 
@@ -221,6 +225,31 @@ Prompt words fix what they name, such as "snowy mountains at dawn", "cherry blos
 lake", or "autumn meadow at sunset". The seed composes everything else, so each seed is a
 different world. The world can be painted, drawn, or printed with the STROKE finishes.
 
+## Vector: traced pictures, SVG, vector scenes
+
+```sh
+./bin/b1u vectorize ref.png -o ref.svg --png        # Unlimited-SVG redraws the picture as SVG (needs the model)
+./bin/b1u vectorize clip.mp4 --every 0.5 -o shots/  # frames of a video, with frames.txt timing
+./bin/b1u svg ref.svg -w 3840 -o ref-4k.png         # B1U's own rasterizer, any size
+./bin/b1u animate scene.b1v -o scene.avi            # SVG layers, keys, camera parallax, music
+./bin/b1u video shots/ -o retrace.avi               # render/video take .b1v, .svg and traced dirs too
+```
+
+**Tracing.** Unlimited-SVG converts an existing image into editable SVG. It does not
+make images from text. It runs on a CUDA GPU, or on the CPU in bf16. On this repository's
+4-core test machine, the CPU run is about 20 minutes per complex image. Traces are cached
+by content, so each picture is traced once.
+
+**Rendering.** The SVG reader and rasterizer are B1U's own code. They match Chromium to
+within edge anti-aliasing: mean error 0.2–0.4 of 255.
+
+**Scenes.** A `.b1v` scene animates SVG layers into video: eased keys, an idle sway, and a
+camera with per-layer depth for parallax. Sequence layers play traced frames, with
+cross-fades.
+
+Setup, the scene format, the measurements and the limits are in
+[docs/VECTOR.md](docs/VECTOR.md).
+
 ## PAINT: dense painted frames
 
 PAINT mode (`mode paint` in a `.b1s`, chosen for every prompt) spends the
@@ -397,6 +426,7 @@ Live streaming adapts resolution to hold the requested frame rate.
 - **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library. Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
 - **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
+- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process). It redraws pictures it is given; it does not generate pictures from prompts. Its weights (6.7 GB) are not part of this repository. Drawing, animating and encoding the SVGs are B1U's own code.
 - **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
 
 ## Layout
@@ -410,6 +440,7 @@ src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
+src/svg/         SVG reader + anti-aliased rasterizer, vector scenes (.b1v), tracing plumbing
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio
@@ -417,6 +448,7 @@ src/game/        ORB DRIFT
 tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
 tools/eval/      evaluation gate (Python): metrics, baseline, regression check
+tools/usvg/      Unlimited-SVG sidecar (Python): image -> SVG on CUDA or CPU, used by b1u vectorize
 tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
 tools/farm/      render farm (Go, stdlib only): shards a video across processes, bit-identical
 tools/api/       the HTTP API as a typed contract + client (TypeScript), with a contract test

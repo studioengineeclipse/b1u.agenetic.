@@ -18,6 +18,10 @@
 5. **Audio** (`src/audio`) is a seeded arrangement with Karplus-Strong plucks, a Schroeder reverb, foley from choreography contacts, and Japanese formant speech. `b1u_music_state_at()` exposes the same clock to the visuals.
 6. **Codecs** (`src/codec`): DEFLATE (LZ77 with dynamic, fixed, or stored blocks), inflate, PNG encode/decode, baseline JPEG, GIF, AVI/MJPEG+PCM, WAV, and Y4M.
 7. **Surfaces:** the CLI (`src/cli`), the live HTTP studio (`src/serve`), and the game (`src/game`).
+8. **Vector** (`src/svg`, docs/VECTOR.md).
+   - `svg.c` reads SVG (XML, CSS, transforms, paths and arcs, shapes, gradients, `use`/`symbol`) in two passes and normalises every shape to moves, lines, cubics and closes in root user space. It rasterizes with 16 sub-scanlines and exact horizontal coverage. Strokes are a nonzero union of quads, joins and caps. Rows are drawn in bands on threads; the bytes are the same at any thread count.
+   - `vscene.c` animates SVG layers from a `.b1v` scene (eased keys, sway, camera with per-layer depth, traced sequences with cross-fades). It exports through the engine's own codecs, with music from the audio engine.
+   - `trace.c` runs the Unlimited-SVG sidecar (`tools/usvg/vectorize.py`, PyTorch). One process takes a batch, cached by content hash, and every result is read back with `svg.c`. This is the only machine-learning component, and it is optional.
 
 ## Determinism contract
 

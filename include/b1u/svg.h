@@ -58,6 +58,41 @@ int b1u_svg_render_rgba(const b1u_svg *s, uint8_t *rgba, int w, int h, const flo
 void b1u_mat_mul(const float a[6], const float b[6], float r[6]);
 int b1u_mat_inv(const float a[6], float r[6]);
 
+
+/* ---- tracing: images and video frames into SVG (Unlimited-SVG through the Python
+ * sidecar tools/usvg/vectorize.py; src/svg/trace.c). The model redraws an existing
+ * picture as SVG; it does not make pictures from text. */
+typedef struct {
+    const char *python;    /* interpreter; NULL: $B1U_USVG_PYTHON or python3 */
+    const char *script;    /* sidecar; NULL: $B1U_USVG_SCRIPT or ../tools/usvg next to the binary */
+    const char *model;     /* model directory; NULL: $B1U_USVG_MODEL or ~/.cache/b1u/models/Unlimited-SVG */
+    const char *cache_dir; /* NULL: $B1U_USVG_CACHE or ~/.cache/b1u/usvg */
+    const char *device;    /* auto | cpu | cuda */
+    int threads;           /* CPU threads for the model; 0: all */
+    int max_tokens;        /* the decoding limit (30000, as upstream); a cut-off SVG is repaired */
+    int keep_pad;          /* keep the padded 2048 square as the viewBox */
+    int no_cache;
+} b1u_trace_opts;
+
+typedef struct {
+    int ok, cached, complete, repaired, tokens;
+    float seconds, prefill_seconds, tokens_per_second;
+    char error[256];
+    b1u_svg_info info; /* what the native reader found in the result */
+} b1u_trace_result;
+
+void b1u_trace_defaults(b1u_trace_opts *o);
+/* trace n images (in[i] -> out[i] SVG files) in one model load; res has n entries.
+ * Returns 0 when every image was traced. */
+int b1u_trace_images(const b1u_trace_opts *o, const char *const *in, const char *const *out, int n, b1u_trace_result *res,
+                     char *err, size_t errn);
+/* what the sidecar finds installed (packages, model files, weights); 0 when ready */
+int b1u_trace_check(const b1u_trace_opts *o, char *report, size_t rn);
+/* frames of a video every `every` seconds into dir/src_00000.png ...; the frame count or -1 */
+int b1u_video_extract(const char *video, const char *dir, float every, int max_frames, char *err, size_t errn);
+int b1u_trace_is_video(const char *path);
+int b1u_mkdirs(const char *path);
+
 #ifdef __cplusplus
 }
 #endif

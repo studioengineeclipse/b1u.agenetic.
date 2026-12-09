@@ -1,8 +1,10 @@
 /*
  * b1u — command line interface for the B1U engine.
  */
+#include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #include "b1u/b1u.h"
@@ -63,6 +65,10 @@ static void usage(void) {
             "  bench                                              fabric throughput\n"
             "  svg     in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info]\n"
             "                                                     draw an SVG with the native rasterizer\n"
+            "  vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device auto|cpu|cuda] [--png] [--check]\n"
+            "                                                     trace pictures into SVG with Unlimited-SVG (docs/VECTOR.md)\n"
+            "  animate scene.b1v | a.svg [b.svg ...] | dir  [-o out.avi|.gif|.y4m|dir/prefix] [-d s] [--fps N] [--hold s] [--fade s]\n"
+            "          [--push zoom] [--audio \"prompt\"]       vector scenes and traced clips to video (render/video take them too)\n"
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
             "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
@@ -910,6 +916,347 @@ static int cmd_dataset(int argc, char **argv) {
     return rc;
 }
 
+static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+static int is_image_name(const char *p) {
+    const char *d = strrchr(p, '.');
+    if (!d) return 0;
+    static const char *ext[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".PNG", ".JPG", ".JPEG"};
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) if (!strcmp(d, ext[i])) return 1;
+    return 0;
+}
+
+/* render an SVG to a PNG at its own size (the traced image's size) */
+static int svg_preview(const char *svg, const char *png) {
+    char err[256];
+    b1u_svg *s = b1u_svg_load(svg, err, sizeof err);
+    if (!s) return -1;
+    b1u_svg_info inf;
+    b1u_svg_stats(s, &inf);
+    int w = (int)(inf.width + 0.5f), h = (int)(inf.height + 0.5f);
+    if (w < 1 || h < 1 || w > 8192 || h > 8192) { b1u_svg_free(s); return -1; }
+    uint8_t *px = malloc((size_t)w * h * 3);
+    memset(px, 255, (size_t)w * h * 3);
+    float m[6];
+    b1u_svg_fit(s, w, h, 0, m);
+    b1u_svg_render(s, px, w, h, m, 1);
+    b1u_buf pb;
+    b1u_buf_init(&pb);
+    b1u_png_encode(px, w, h, 3, 6, NULL, 0, &pb);
+    int rc = b1u_write_file(png, pb.data, pb.len);
+    b1u_buf_free(&pb);
+    free(px);
+    b1u_svg_free(s);
+    return rc;
+}
+
+/* b1u vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device d]
+ *   [--threads n] [--model dir] [--png] [--keep-pad] [--no-cache] [--check] */
+static int cmd_vectorize(int argc, char **argv) {
+    b1u_trace_opts to;
+    b1u_trace_defaults(&to);
+    const char *out = NULL, *ins[256];
+    int nin = 0, check = 0, png = 0, maxf = 0;
+    float every = 1;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "--every") && i + 1 < argc) every = num("--every", argv[++i], 0.01f, 3600);
+        else if (!strcmp(a, "--max") && i + 1 < argc) maxf = (int)num("--max", argv[++i], 1, 100000);
+        else if (!strcmp(a, "--max-tokens") && i + 1 < argc) to.max_tokens = (int)num("--max-tokens", argv[++i], 16, 200000);
+        else if (!strcmp(a, "--device") && i + 1 < argc) to.device = argv[++i];
+        else if (!strcmp(a, "--threads") && i + 1 < argc) to.threads = (int)num("--threads", argv[++i], 1, 256);
+        else if (!strcmp(a, "--model") && i + 1 < argc) to.model = argv[++i];
+        else if (!strcmp(a, "--python") && i + 1 < argc) to.python = argv[++i];
+        else if (!strcmp(a, "--png")) png = 1;
+        else if (!strcmp(a, "--keep-pad")) to.keep_pad = 1;
+        else if (!strcmp(a, "--no-cache")) to.no_cache = 1;
+        else if (!strcmp(a, "--check")) check = 1;
+        else if (a[0] == '-') { fprintf(stderr, "b1u vectorize: unknown option %s\n", a); return 2; }
+        else if (nin < 256) ins[nin++] = a;
+    }
+    if (check) {
+        char rep[4096];
+        int rc = b1u_trace_check(&to, rep, sizeof rep);
+        fprintf(stderr, "%s", rep);
+        if (rc)
+            fprintf(stderr, "\nnot ready. The model is baidu/Unlimited-SVG (MIT); put its Hugging Face files, with the 6.7 GB\n"
+                            "model-00001-of-000001.safetensors, in the model directory above (or --model DIR / B1U_USVG_MODEL),\n"
+                            "and the Python packages in the interpreter above (or --python / B1U_USVG_PYTHON). docs/VECTOR.md\n");
+        else fprintf(stderr, "\nready\n");
+        return rc ? 1 : 0;
+    }
+    if (!nin) {
+        fprintf(stderr, "b1u vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device auto|cpu|cuda]\n"
+                        "              [--threads n] [--model dir] [--png] [--keep-pad] [--no-cache] [--check]\n");
+        return 2;
+    }
+    /* the jobs */
+    int cap = 64, n = 0, video = 0;
+    char **in = malloc(sizeof(char *) * cap), **op = malloc(sizeof(char *) * cap);
+    float *times = malloc(sizeof(float) * cap);
+    int single = nin == 1 && !b1u_trace_is_video(ins[0]) && out && strlen(out) > 4 && !strcmp(out + strlen(out) - 4, ".svg");
+    const char *dir = single ? NULL : (out ? out : "b1u-vector");
+    if (dir && b1u_mkdirs(dir)) { fprintf(stderr, "b1u: cannot create %s\n", dir); return 1; }
+    char err[512];
+    for (int k = 0; k < nin; k++) {
+        const char *a = ins[k];
+        char *list[4096];
+        int nl = 0;
+        float lt[4096];
+        if (b1u_trace_is_video(a)) {
+            if (nin > 1) { fprintf(stderr, "b1u vectorize: give one video at a time\n"); return 2; }
+            char src[4096];
+            snprintf(src, sizeof src, "%s/src", dir);
+            int cnt = b1u_video_extract(a, src, every, maxf, err, sizeof err);
+            if (cnt <= 0) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+            for (int i = 0; i < cnt && nl < 4096; i++) {
+                char p[4096];
+                snprintf(p, sizeof p, "%s/src_%05d.png", src, i);
+                lt[nl] = i * every;
+                list[nl++] = strdup(p);
+            }
+            video = 1;
+            fprintf(stderr, "  %s: %d frames, one every %g s\n", a, cnt, (double)every);
+        } else if (is_image_name(a)) {
+            lt[nl] = 0;
+            list[nl++] = strdup(a);
+        } else {
+            DIR *d = opendir(a);
+            if (!d) { fprintf(stderr, "b1u vectorize: %s is not an image, a video or a directory\n", a); return 2; }
+            struct dirent *de;
+            while ((de = readdir(d)) && nl < 4096) {
+                if (!is_image_name(de->d_name)) continue;
+                char p[4096];
+                snprintf(p, sizeof p, "%s/%s", a, de->d_name);
+                lt[nl] = 0;
+                list[nl++] = strdup(p);
+            }
+            closedir(d);
+            qsort(list, (size_t)nl, sizeof(char *), cmp_str);
+        }
+        for (int i = 0; i < nl; i++) {
+            if (maxf && n >= maxf) { free(list[i]); continue; }
+            if (n == cap) {
+                cap *= 2;
+                in = realloc(in, sizeof(char *) * cap);
+                op = realloc(op, sizeof(char *) * cap);
+                times = realloc(times, sizeof(float) * cap);
+            }
+            in[n] = list[i];
+            times[n] = lt[i];
+            char o[4096];
+            if (single) snprintf(o, sizeof o, "%s", out);
+            else if (video) snprintf(o, sizeof o, "%s/frame_%05d.svg", dir, i);
+            else {
+                const char *b = strrchr(list[i], '/');
+                b = b ? b + 1 : list[i];
+                const char *dot = strrchr(b, '.');
+                snprintf(o, sizeof o, "%s/%.*s.svg", dir, (int)(dot ? dot - b : (long)strlen(b)), b);
+            }
+            op[n++] = strdup(o);
+        }
+    }
+    if (!n) { fprintf(stderr, "b1u vectorize: no images found\n"); return 1; }
+    b1u_trace_result *res = calloc((size_t)n, sizeof *res);
+    double t0 = b1u_now_ms();
+    fprintf(stderr, "  tracing %d image%s with Unlimited-SVG (device %s, up to %d tokens each)\n", n, n > 1 ? "s" : "", to.device,
+            to.max_tokens);
+    b1u_trace_images(&to, (const char *const *)in, (const char *const *)op, n, res, err, sizeof err);
+    if (err[0]) fprintf(stderr, "b1u: %s\n", err);
+    int nok = 0;
+    for (int i = 0; i < n; i++) {
+        const b1u_trace_result *r = &res[i];
+        if (!r->ok) { fprintf(stderr, "  %s: FAILED: %s\n", in[i], r->error); continue; }
+        nok++;
+        fprintf(stderr, "  %s -> %s: %d shapes, %d gradients", in[i], op[i], r->info.shapes, r->info.gradients);
+        if (r->cached) fprintf(stderr, " (from the cache)");
+        else fprintf(stderr, "; %d tokens in %.0f s (%.1f s to the first, then %.1f/s)%s", r->tokens, (double)r->seconds,
+                     (double)r->prefill_seconds, (double)r->tokens_per_second, r->complete ? "" : r->repaired ? "; cut off at the token limit and closed" : "");
+        if (r->info.skipped) fprintf(stderr, "; not drawn natively: %s", r->info.skipped_names);
+        fprintf(stderr, "\n");
+        if (png) {
+            char pp[4096];
+            snprintf(pp, sizeof pp, "%.*s.png", (int)strlen(op[i]) - 4, op[i]);
+            if (!svg_preview(op[i], pp)) fprintf(stderr, "    preview %s\n", pp);
+        }
+    }
+    if (video && nok) { /* the timing of the frames, for b1u animate */
+        char mp[4096];
+        snprintf(mp, sizeof mp, "%s/frames.txt", dir);
+        FILE *f = fopen(mp, "w");
+        if (f) {
+            fprintf(f, "# b1u vectorize: %s, one frame every %g s\n", ins[0], (double)every);
+            for (int i = 0; i < n; i++)
+                if (res[i].ok) {
+                    const char *b = strrchr(op[i], '/');
+                    fprintf(f, "%.3f %s\n", (double)times[i], b ? b + 1 : op[i]);
+                }
+            fclose(f);
+            fprintf(stderr, "  wrote %s\n", mp);
+        }
+    }
+    fprintf(stderr, "  %d of %d traced in %.1f s\n", nok, n, (b1u_now_ms() - t0) / 1000.0);
+    for (int i = 0; i < n; i++) { free(in[i]); free(op[i]); }
+    free(in);
+    free(op);
+    free(times);
+    free(res);
+    return nok == n ? 0 : 1;
+}
+
+static int ends_with_ci(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && !strcasecmp(s + a - b, suf);
+}
+
+/* a .b1v scene, an .svg, or a directory of SVGs (a traced video) */
+static int is_vector_input(const char *p) {
+    if (ends_with_ci(p, ".b1v") || ends_with_ci(p, ".svg")) return 1;
+    struct stat st;
+    if (stat(p, &st) || !S_ISDIR(st.st_mode)) return 0;
+    DIR *d = opendir(p);
+    if (!d) return 0;
+    struct dirent *de;
+    int found = 0;
+    while (!found && (de = readdir(d))) found = ends_with_ci(de->d_name, ".svg") || !strcmp(de->d_name, "frames.txt");
+    closedir(d);
+    return found;
+}
+
+/* b1u animate <scene.b1v | a.svg [b.svg ...] | dir> [-o out] [-w W] [-h H] [--fps N] [-d s] [-t s]
+ *   [--hold s] [--fade s] [--push z] [--fit meet|slice] [--audio "prompt"] [--no-audio] [--bg #rrggbb] [--seed n]
+ * still: write one frame at -t to a PNG (b1u render) */
+static int cmd_animate(int argc, char **argv, int still) {
+    const char *out = NULL, *ins[512], *audio = NULL, *bg = "#000000", *fit = "meet";
+    int nin = 0, w = 0, h = 0, with_audio = 1;
+    float fps = 0, dur = 0, t = 0, hold = 2, fade = 0.5f, push = 1.08f;
+    unsigned long long seed = 1;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "-w") && i + 1 < argc) w = (int)num("-w", argv[++i], 2, 8192);
+        else if (!strcmp(a, "-h") && i + 1 < argc) h = (int)num("-h", argv[++i], 2, 8192);
+        else if (!strcmp(a, "--fps") && i + 1 < argc) fps = num("--fps", argv[++i], 1, 240);
+        else if (!strcmp(a, "-d") && i + 1 < argc) dur = num("-d", argv[++i], 0.05f, 36000);
+        else if (!strcmp(a, "-t") && i + 1 < argc) t = num("-t", argv[++i], 0, 36000);
+        else if (!strcmp(a, "--hold") && i + 1 < argc) hold = num("--hold", argv[++i], 0.04f, 3600);
+        else if (!strcmp(a, "--fade") && i + 1 < argc) fade = num("--fade", argv[++i], 0, 60);
+        else if (!strcmp(a, "--push") && i + 1 < argc) push = num("--push", argv[++i], 0.1f, 10);
+        else if (!strcmp(a, "--fit") && i + 1 < argc) fit = argv[++i];
+        else if (!strcmp(a, "--audio") && i + 1 < argc) audio = argv[++i];
+        else if (!strcmp(a, "--no-audio")) with_audio = 0;
+        else if (!strcmp(a, "--bg") && i + 1 < argc) bg = argv[++i];
+        else if (!strcmp(a, "--seed") && i + 1 < argc) seed = strtoull(argv[++i], NULL, 0);
+        else if (a[0] == '-' && a[1]) { fprintf(stderr, "b1u animate: unknown option %s\n", a); return 2; }
+        else if (nin < 512) ins[nin++] = a;
+    }
+    if (!nin) {
+        fprintf(stderr, "b1u animate <scene.b1v | a.svg [b.svg ...] | dir> [-o out.avi|.gif|.y4m|dir/prefix] [-w W -h H] [--fps N] [-d s]\n"
+                        "            [--hold s] [--fade s] [--push zoom] [--fit meet|slice] [--audio \"prompt\"] [--no-audio] [--bg #rrggbb]\n");
+        return 2;
+    }
+    char err[512];
+    b1u_vscene *v = NULL;
+    if (nin == 1 && ends_with_ci(ins[0], ".b1v")) {
+        v = b1u_vscene_load(ins[0], err, sizeof err);
+    } else {
+        /* a scene written for the inputs: one SVG with a slow push-in, a list of SVGs one
+         * after another with cross-fades, or a directory as a timed sequence */
+        b1u_buf sc;
+        b1u_buf_init(&sc);
+        char line[8192];
+        int ew = w, eh = h;
+        if (!ew || !eh) { /* the size from the first SVG's shape, 1280 wide */
+            const char *first = ins[0];
+            char probe[4096];
+            struct stat st;
+            if (!stat(first, &st) && S_ISDIR(st.st_mode)) {
+                DIR *d = opendir(first);
+                struct dirent *de;
+                probe[0] = 0;
+                while (d && (de = readdir(d)))
+                    if (ends_with_ci(de->d_name, ".svg") && (!probe[0] || strcmp(de->d_name, strrchr(probe, '/') + 1) < 0))
+                        snprintf(probe, sizeof probe, "%s/%s", first, de->d_name);
+                if (d) closedir(d);
+                first = probe;
+            }
+            b1u_svg *s0 = first[0] ? b1u_svg_load(first, err, sizeof err) : NULL;
+            float aspect = 16.0f / 9.0f;
+            if (s0) {
+                b1u_svg_info si;
+                b1u_svg_stats(s0, &si);
+                if (si.viewbox[3] > 0) aspect = si.viewbox[2] / si.viewbox[3];
+                b1u_svg_free(s0);
+            }
+            if (!ew && !eh) ew = 1280;
+            if (!ew) ew = (int)(eh * aspect + 0.5f);
+            if (!eh) eh = (int)(ew / aspect + 0.5f);
+            ew += ew & 1;
+            eh += eh & 1;
+        }
+        snprintf(line, sizeof line, "size %d %d\nbackground %s\nseed %llu\n", ew, eh, bg, seed);
+        b1u_buf_put(&sc, line, strlen(line));
+        if (audio) { snprintf(line, sizeof line, "audio \"%s\"\n", audio); b1u_buf_put(&sc, line, strlen(line)); }
+        struct stat st;
+        if (nin == 1 && !stat(ins[0], &st) && S_ISDIR(st.st_mode)) {
+            snprintf(line, sizeof line, "layer seq \"%s\" fit=%s hold=%g fade=%g\n", ins[0], fit, (double)hold, (double)fade);
+            b1u_buf_put(&sc, line, strlen(line));
+        } else if (nin == 1) {
+            float d = dur > 0 ? dur : 6;
+            snprintf(line, sizeof line, "duration %g\nlayer a \"%s\" fit=%s\ncamera 0 zoom=1\ncamera %g zoom=%g\n", (double)d, ins[0], fit,
+                     (double)d, (double)push);
+            b1u_buf_put(&sc, line, strlen(line));
+        } else {
+            for (int i = 0; i < nin; i++) {
+                float st0 = hold * i, en = hold * (i + 1) + (i + 1 < nin ? fade : 0);
+                snprintf(line, sizeof line, "layer s%d \"%s\" fit=%s start=%g end=%g\n", i, ins[i], fit, (double)st0, (double)en);
+                b1u_buf_put(&sc, line, strlen(line));
+                if (i > 0 && fade > 0) {
+                    snprintf(line, sizeof line, "key s%d %g opacity=0\nkey s%d %g opacity=1\n", i, (double)st0, i, (double)(st0 + fade));
+                    b1u_buf_put(&sc, line, strlen(line));
+                }
+            }
+            snprintf(line, sizeof line, "duration %g\n", (double)(hold * nin));
+            b1u_buf_put(&sc, line, strlen(line));
+        }
+        b1u_buf_put(&sc, "", 1);
+        v = b1u_vscene_parse((const char *)sc.data, NULL, err, sizeof err);
+        b1u_buf_free(&sc);
+    }
+    if (!v) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+    b1u_vscene_info vi;
+    b1u_vscene_stats(v, &vi);
+    if (!w) w = vi.w;
+    if (!h) h = vi.h;
+    fprintf(stderr, "  vector scene: %d layers, %d SVGs, %d shapes; %dx%d, %.2f s @ %g fps%s%s\n", vi.layers, vi.svgs, vi.shapes, w, h,
+            (double)(dur > 0 ? dur : vi.duration), (double)(fps > 0 ? fps : vi.fps), vi.audio[0] ? "; music: " : "", vi.audio);
+    int rc = 0;
+    double t0 = b1u_now_ms();
+    if (still) {
+        if (!out) out = "b1u.png";
+        uint8_t *px = malloc((size_t)w * h * 3);
+        rc = b1u_vscene_render(v, t, px, w, h);
+        if (!rc) {
+            b1u_buf pb;
+            b1u_buf_init(&pb);
+            b1u_png_encode(px, w, h, 3, 6, NULL, 0, &pb);
+            rc = b1u_write_file(out, pb.data, pb.len);
+            b1u_buf_free(&pb);
+        }
+        free(px);
+        if (!rc) fprintf(stderr, "  wrote %s (%dx%d, t=%g s) in %.1f ms\n", out, w, h, (double)t, b1u_now_ms() - t0);
+    } else {
+        if (!out) out = "b1u.avi";
+        int fmt = ends_with(out, ".gif") ? B1U_FMT_GIF : ends_with(out, ".y4m") ? B1U_FMT_Y4M : ends_with(out, ".avi") ? B1U_FMT_AVI : B1U_FMT_PNGSEQ;
+        rc = b1u_vscene_export(v, out, fmt, w, h, fps, dur, with_audio, progress, NULL, err, sizeof err);
+        if (rc) fprintf(stderr, "b1u: %s\n", err);
+        else fprintf(stderr, "  wrote %s in %.1f s\n", out, (b1u_now_ms() - t0) / 1000.0);
+    }
+    b1u_vscene_free(v);
+    return rc ? 1 : 0;
+}
+
 /* b1u svg in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info] */
 static int cmd_svg(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *bg = "#ffffff";
@@ -1004,6 +1351,11 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "learn")) return cmd_learn(argc - 2, argv + 2);
     if (!strcmp(cmd, "dataset")) return cmd_dataset(argc, argv);
     if (!strcmp(cmd, "svg")) return cmd_svg(argc - 2, argv + 2);
+    if (!strcmp(cmd, "vectorize")) return cmd_vectorize(argc - 2, argv + 2);
+    if (!strcmp(cmd, "animate")) return cmd_animate(argc - 2, argv + 2, 0);
+    /* render and video take a vector scene, an SVG or a traced directory as well as a prompt */
+    if ((!strcmp(cmd, "render") || !strcmp(cmd, "video")) && argc > 2 && is_vector_input(argv[2]))
+        return cmd_animate(argc - 2, argv + 2, !strcmp(cmd, "render"));
     if (parse(argc, argv, 2, &o)) return 2;
     char err[512] = {0};
 

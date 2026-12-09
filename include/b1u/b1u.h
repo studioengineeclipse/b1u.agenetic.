@@ -21,6 +21,7 @@
 #include "b1u/tensor.h"
 #include "b1u/synth.h"
 #include "b1u/svg.h"
+#include "b1u/vscene.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

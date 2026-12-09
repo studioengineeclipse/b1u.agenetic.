@@ -217,6 +217,23 @@ if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy, PIL" >/dev/nu
 else
     echo "  (python3+numpy+PIL not found: gate skipped)"
 fi
+echo "[vector: svg, animate, vectorize plumbing]"
+cat > "$OUT/sky.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#102"/><stop offset="1" stop-color="#46a"/></linearGradient></defs>
+<rect width="160" height="90" fill="url(#g)"/><circle cx="120" cy="25" r="12" fill="#ffd"/><path d="M0 70 Q 40 55 80 66 T 160 60 V90 H0Z" fill="#123"/></svg>
+SVG
+printf 'size 320 180\nfps 10\nduration 1\naudio "calm night"\nlayer sky sky.svg fit=slice depth=0.3\ncamera 1 zoom=1.2\n' > "$OUT/scene.b1v"
+run "svg to png" "$B" svg "$OUT/sky.svg" -w 320 -o "$OUT/sky.png"
+run "render a vector scene frame" "$B" render "$OUT/scene.b1v" -t 0.5 -o "$OUT/scene.png"
+run "animate a vector scene (avi + music)" "$B" animate "$OUT/scene.b1v" -o "$OUT/scene.avi"
+run "video of one svg (gif, push-in)" "$B" video "$OUT/sky.svg" -w 160 -d 1 --fps 8 -o "$OUT/sky.gif"
+if command -v python3 >/dev/null 2>&1; then
+    run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" -o "$OUT/traced.svg"
+fi
+if command -v ffprobe >/dev/null 2>&1; then
+    if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/scene.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: vector AVI = MJPEG + PCM"; else bad "ffprobe vector AVI"; fi
+fi
+
 echo "[independent validation of B1U-written files]"
 if command -v ffprobe >/dev/null 2>&1; then
     if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/city.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: AVI = MJPEG + PCM"; else bad "ffprobe AVI"; fi

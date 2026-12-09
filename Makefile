@@ -121,6 +121,7 @@ bindings-test:
 test: bin/b1u-test bin/b1u
 	./bin/b1u-test
 	./tests/integration.sh
+	@if command -v python3 >/dev/null 2>&1; then python3 tools/usvg/test_vectorize.py; else echo "(no python3: vectorize sidecar test skipped)"; fi
 	@if command -v $(CXX) >/dev/null 2>&1; then $(MAKE) --no-print-directory cpp-test; else echo "(no C++ compiler: C++ SDK test skipped)"; fi
 	@if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then $(MAKE) --no-print-directory java-test; else echo "(no JDK: Java binding test skipped)"; fi
 	@$(MAKE) --no-print-directory bindings-test

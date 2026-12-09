@@ -1,0 +1,202 @@
+# Vector: Unlimited-SVG tracing, the SVG renderer, and vector scenes
+
+B1U has a vector path next to its procedural one. A picture or a video frame is redrawn
+as an SVG by Baidu's [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) model (MIT).
+The SVG is drawn by B1U's own rasterizer at any size. SVG layers are animated by a scene
+file (keys, camera, parallax, sway, traced sequences) and exported as video with the
+engine's music.
+
+```
+image / video ──► b1u vectorize ──► Unlimited-SVG (Python sidecar) ──► .svg (+ cache)
+                                                                          │
+.b1v scene (layers, keys, camera) ─────────────────────────────────────► vector scene
+                                                                          │
+               PNG / GIF / AVI (MJPEG + music) / Y4M ◄── native SVG rasterizer (C)
+```
+
+## What the model does and does not do
+
+Unlimited-SVG **converts an existing image into SVG**: shapes, colours and gradients that
+redraw the picture as editable vectors. It does **not** make images from a text prompt.
+The pictures it traces come from somewhere else: your references, frames of a clip, or
+art you made. B1U's text prompts still go to the procedural engine. The procedural
+painter (PAINT/STROKE) is kept as it is; no further work is planned on it.
+
+The model is the one part of B1U that is machine learning. It runs only inside `b1u
+vectorize`, in Python (PyTorch), as a separate process. Everything after tracing is
+B1U's own C code: reading SVG, rasterizing, animating, encoding.
+
+## Setup
+
+The sidecar is `tools/usvg/vectorize.py`. It needs:
+
+- Python 3.10+ with `torch torchvision transformers==4.46.3 tokenizers==0.20.3
+  safetensors einops addict easydict pillow tqdm`. The transformers version is the one
+  the model's code was written against.
+- The model: every file of the Hugging Face repository `baidu/Unlimited-SVG`, including
+  `model-00001-of-000001.safetensors` (6.7 GB). Put it in
+  `~/.cache/b1u/models/Unlimited-SVG`, or pass `--model DIR` / set `B1U_USVG_MODEL`.
+
+```sh
+python3 -m venv ~/.venvs/usvg
+~/.venvs/usvg/bin/pip install torch torchvision "transformers==4.46.3" "tokenizers==0.20.3" \
+    safetensors einops addict easydict pillow tqdm huggingface_hub
+~/.venvs/usvg/bin/hf download baidu/Unlimited-SVG --local-dir ~/.cache/b1u/models/Unlimited-SVG
+export B1U_USVG_PYTHON=~/.venvs/usvg/bin/python
+./bin/b1u vectorize --check        # lists anything missing; "ready" when it can run
+```
+
+On a machine with an NVIDIA GPU (bf16), the model runs there. Without one, it runs on
+the CPU in bf16: the model code's `.cuda()` and `autocast("cuda")` calls are redirected
+to the CPU.
+
+## Commands
+
+```sh
+b1u vectorize photo.png -o photo.svg --png         # one image; --png also writes a preview
+b1u vectorize refs/ -o traced/                      # every image in a directory
+b1u vectorize clip.mp4 --every 0.5 -o shots/        # a frame every 0.5 s -> frame_00000.svg ..., frames.txt
+b1u svg photo.svg -w 3840 -o photo-4k.png           # draw an SVG at any size
+b1u animate photo.svg -d 6 --push 1.1 -o shot.avi   # one SVG with a slow push-in, with no music
+b1u animate a.svg b.svg c.svg --hold 2 --fade 0.5 -o board.gif   # cross-faded board
+b1u animate shots/ --fade 0.1 -o retrace.avi        # a traced clip played back as vectors
+b1u animate scene.b1v -o scene.avi                  # a layered scene with music
+b1u render scene.b1v -t 2.5 -o frame.png            # render and video take .b1v, .svg and traced dirs too
+b1u video scene.b1v -w 1920 -h 1080 -o scene.avi
+```
+
+`vectorize` options:
+
+- `--max-tokens N` sets the decoding limit (30000, as upstream). An SVG cut off by the
+  limit keeps its complete elements and is closed. The run reports this as "cut off at
+  the token limit and closed".
+- `--device auto|cpu|cuda`, `--threads N` choose where and how the model runs.
+- `--keep-pad` keeps the padded square as the viewBox.
+- `--no-cache` traces again even when the cache has a result.
+
+Every result is read back by the native reader, and its shape count is reported. Any
+elements the rasterizer cannot draw are listed by name.
+
+**The cache.** The key is the image's bytes plus the options that change the output. Only
+complete traces are cached, in `~/.cache/b1u/usvg` (`B1U_USVG_CACHE` moves it). A traced
+image is never traced twice.
+
+**One model load per batch.** All of a command's images go to one sidecar process, so the
+6.7 GB model loads once.
+
+**The padding is undone.** The model sees each image padded to 2048 x 2048 on grey
+(127, 127, 127), as upstream does. The sidecar narrows the SVG's viewBox to the image's
+own area and sets its width and height to the image's size. The SVG therefore lines up
+with the source picture, and the grey border falls outside the view.
+
+## Vector scenes (`.b1v`)
+
+```
+size 1280 720
+fps 24
+duration 8
+background #0b0d18
+audio "quiet night forest, soft piano"     # engine music for this prompt (AVI); audio none for silence
+seed 7
+layer sky   night.svg   fit=slice depth=0.2
+layer girl  girl.svg    fit=meet x=0.62 y=0.56 scale=0.8 depth=1
+key girl 0   opacity=0 x=0.66
+key girl 1.5 opacity=1 x=0.62
+sway girl amp=0.004 rate=0.3 rot=0.5
+camera 4 zoom=1.12 x=0.03
+layer clip  shots/   fit=meet fade=0.15 start=4    # a traced sequence (frames.txt)
+```
+
+**Layers.** Layers draw in order. Each fits its SVG into the frame (`fit=meet|slice|fill`),
+then applies scale, rotation and flip about the frame centre, then moves to `x, y` (frame
+fractions).
+
+**Keys.** `x y scale rot opacity` ease (smoothstep) between keys. Before the first key, a
+property eases from the layer's own value at time 0.
+
+**Camera.** `x y zoom rot` move each layer by its `depth`: 1 moves fully with the camera,
+0 stays put. The difference between layers is the parallax.
+
+**Sway.** A slow idle motion: `amp` in frame heights, `rate` in Hz, `rot` in degrees.
+
+**Sequences.** A directory layer plays its SVGs at the times in `frames.txt`, or
+`hold=` seconds each when there is none. `fade=` cross-fades between SVGs and `loop=1`
+repeats the sequence. `start=` and `end=` limit when a layer shows.
+
+**Layer opacity and fades.** A layer with opacity below 1, or in a cross-fade, is drawn
+to its own transparent buffer and then composited. Its opacity is therefore the group's
+opacity, not the sum of each shape's.
+
+A scene renders the same bytes every time, at any thread count.
+
+## The renderer (`src/svg/svg.c`)
+
+From scratch in C, like B1U's codecs. It supports the following:
+
+- **Document structure.** XML with comments, CDATA and entities. `<style>` CSS with
+  simple selectors (`tag`, `.class`, `#id`, combinations; rules apply in document order),
+  presentation attributes and `style=""`, and transforms. Nested `<svg>`, `<use>` and
+  `<symbol>`.
+- **Shapes.** Every path command, arcs included. `rect` (rounded), `circle`, `ellipse`,
+  `line`, `polyline`, `polygon`.
+- **Paint.** Linear and radial gradients: focal points, `href` chains, both unit systems,
+  `pad`/`reflect`/`repeat` and `gradientTransform`. Also `currentColor`, the CSS named
+  colours, `rgb()`/`rgba()`, `#rgb`/`#rrggbb`/`#rrggbbaa`, and the opacity properties.
+- **Strokes.** Miter, round and bevel joins with the miter limit, butt/round/square caps,
+  and dash arrays with offsets. A closed path's last dash joins its first.
+- **Rasterization.** 16 sub-scanlines per row with exact horizontal coverage, and the
+  nonzero and evenodd fill rules. Output is sRGB over RGB or RGBA. Rows render in bands
+  on threads, with per-shape culling; the bytes do not depend on the thread count.
+
+Not drawn, but counted and named in the reader's stats: `text`, `image`, `filter`,
+`clipPath`, `mask`, `pattern`, `foreignObject`. Opacity on a group inside one SVG
+multiplies into each shape; it is not a separate offscreen group.
+
+**Accuracy.** Measured against Chromium on five feature sheets (shapes, paths and arcs,
+gradients, transforms/CSS/use/symbol, strokes and dashes):
+
+- Mean difference: 0.19–0.43 of 255.
+- Pixels off by more than 64: 0.000–0.027%.
+- All differences are at anti-aliased edges or at the ends of dashes on curves. Dash
+  lengths there are measured along the flattened curve.
+
+**Speed.** 6,000 curved filled shapes:
+
+| Size | 1 thread | 4 threads |
+| --- | --- | --- |
+| 960² | 0.32 s | 0.10 s |
+| 1920² | 1.25 s | 0.29 s |
+
+## How fast the model is here
+
+Measured on this machine (4 CPU cores with AMX/AVX-512 bf16, no GPU), using the model's
+exact architecture built from its config with **random weights**. The real weights could
+not be downloaded here. The output of such a run is meaningless, but the arithmetic, and
+so the speed, is the same.
+
+- **Image encoding and prefill:** 21–25 s per image.
+- **Decoding:** 15 tokens/s at the start, falling as the context grows. The average was
+  9.9/s over 3,000 tokens, with other work sharing the CPU for part of the run.
+
+Upstream says a complex image needs more than 10,000 tokens. On this CPU, that is on the
+order of 20 minutes per image. A traced video at one frame per second therefore takes
+hours on a CPU. The cache makes each frame a one-time cost. A CUDA GPU is the intended
+setting.
+
+## Tests
+
+- `bin/b1u-test` covers the renderer and vector scenes:
+  - exact rect coverage; circle area within 0.5%; fill rules;
+  - relative commands and arcs; stroke, cap and dash areas;
+  - gradient midpoints; transforms, CSS class and `use`;
+  - opacity; fit; matrices; hostile input;
+  - parallax zoom by depth; eased camera; fades and cross-fades; scene errors; GIF export.
+- `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
+  sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
+  the weights.
+- `tools/usvg/test_vectorize.py` checks:
+  - the pad geometry, against PIL itself, on 47 sizes;
+  - the viewBox crop;
+  - the repair of outputs cut off by the token limit.
+- `tests/integration.sh` covers the CLI: `svg`, `render`/`video`/`animate` of scenes, and
+  `ffprobe` on the AVI.

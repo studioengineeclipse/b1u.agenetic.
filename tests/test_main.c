@@ -2265,6 +2265,138 @@ static void test_svg(void) {
     }
 }
 
+/* ---- vector scenes and the tracing plumbing ---- */
+static void put_text(const char *path, const char *txt) {
+    b1u_write_file(path, txt, strlen(txt));
+}
+
+static void test_vscene(void) {
+    section("vscene: SVG layers, keys, camera parallax, sequences, trace plumbing");
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/b1u-vscene-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    CHECK(!b1u_mkdirs(dir), "mkdirs %s", dir);
+    char p[700];
+    /* a red full-frame layer (depth 0) and a small blue square in the middle (depth 1) */
+    snprintf(p, sizeof p, "%s/red.svg", dir);
+    put_text(p, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50'><rect width='100' height='50' fill='#ff0000'/></svg>");
+    snprintf(p, sizeof p, "%s/blue.svg", dir);
+    put_text(p, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50'><rect x='40' y='15' width='20' height='20' fill='#0000ff'/></svg>");
+    char err[256];
+    const char *txt = "# test scene\nsize 100 50\nfps 10\nbackground #00ff00\n"
+                      "layer bg red.svg fit=fill depth=0\nlayer sq blue.svg depth=1\n"
+                      "camera 2 zoom=2\nkey sq 2 opacity=1\n";
+    b1u_vscene *v = b1u_vscene_parse(txt, dir, err, sizeof err);
+    CHECK(v, "scene parses: %s", err);
+    if (v) {
+        b1u_vscene_info vi;
+        b1u_vscene_stats(v, &vi);
+        CHECK(vi.w == 100 && vi.h == 50 && vi.layers == 2 && vi.svgs == 2 && vi.background == 0x00ff00, "scene info");
+        CHECK(fabsf(vi.duration - 2) < 1e-6f, "duration from the last key: %g", (double)vi.duration);
+        uint8_t a[100 * 50 * 3], b[100 * 50 * 3], c[100 * 50 * 3];
+        b1u_vscene_render(v, 0, a, 100, 50);
+        b1u_vscene_render(v, 2, b, 100, 50);
+        b1u_vscene_render(v, 2, c, 100, 50);
+        CHECK(!memcmp(b, c, sizeof b), "a frame renders the same bytes twice");
+        /* at t=0 the square is 20 px; the camera zooms 2x by t=2 for depth 1: 40 px wide.
+         * The depth-0 red layer does not move: its corner pixel stays red. */
+        int wa = 0, wb = 0;
+        for (int x = 0; x < 100; x++) {
+            wa += a[(25 * 100 + x) * 3 + 2] > 128;
+            wb += b[(25 * 100 + x) * 3 + 2] > 128;
+        }
+        CHECK(wa == 20 && wb == 40, "parallax zoom: square %d px then %d px", wa, wb);
+        CHECK(a[0] == 255 && b[0] == 255 && b[1] == 0, "depth-0 layer stays");
+        /* the camera eases from zoom 1 at t=0 to 2 at t=2: halfway in time is halfway in zoom */
+        b1u_vscene_render(v, 1, c, 100, 50);
+        int wc = 0;
+        for (int x = 0; x < 100; x++) wc += c[(25 * 100 + x) * 3 + 2] > 128;
+        CHECK(wc == 30, "eased camera at t=1: %d px", wc);
+        b1u_vscene_free(v);
+    }
+    /* opacity keys and the background: a fading layer is half mixed at its midpoint */
+    v = b1u_vscene_parse("size 10 10\nbackground #000000\nlayer a red.svg fit=fill\nkey a 0 opacity=0\nkey a 1 opacity=1\n", dir, err, sizeof err);
+    if (v) {
+        uint8_t f[300];
+        b1u_vscene_render(v, 0.5f, f, 10, 10);
+        CHECK(abs(f[0] - 128) <= 1 && f[1] == 0, "half-faded layer %d", f[0]);
+        b1u_vscene_free(v);
+    }
+    /* a sequence from frames.txt with a cross-fade */
+    char sq[700];
+    snprintf(sq, sizeof sq, "%s/seq", dir);
+    b1u_mkdirs(sq);
+    snprintf(p, sizeof p, "%s/seq/a.svg", dir);
+    put_text(p, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10' fill='#ffffff'/></svg>");
+    snprintf(p, sizeof p, "%s/seq/b.svg", dir);
+    put_text(p, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10' fill='#000000'/></svg>");
+    snprintf(p, sizeof p, "%s/seq/frames.txt", dir);
+    put_text(p, "# frames\n0 a.svg\n1 b.svg\n");
+    v = b1u_vscene_parse("size 10 10\nbackground #ff0000\nlayer s seq fade=0.5\n", dir, err, sizeof err);
+    CHECK(v, "sequence parses: %s", err);
+    if (v) {
+        b1u_vscene_info vi;
+        b1u_vscene_stats(v, &vi);
+        CHECK(vi.svgs == 2 && fabsf(vi.duration - 2) < 1e-6f, "sequence: %d svgs, %g s", vi.svgs, (double)vi.duration);
+        uint8_t f[300];
+        b1u_vscene_render(v, 0.2f, f, 10, 10);
+        CHECK(f[0] == 255 && f[1] == 255, "first frame shows");
+        b1u_vscene_render(v, 0.75f, f, 10, 10);
+        CHECK(abs(f[0] - 128) <= 1 && abs(f[1] - 128) <= 1, "cross-fade midway: %d,%d", f[0], f[1]);
+        b1u_vscene_render(v, 1.5f, f, 10, 10);
+        CHECK(f[0] == 0 && f[1] == 0, "second frame shows");
+        b1u_vscene_free(v);
+    }
+    /* errors name the line */
+    v = b1u_vscene_parse("size 10 10\nlayer a red.svg\nkey nope 1 x=0\n", dir, err, sizeof err);
+    CHECK(!v && strstr(err, "line 3") && strstr(err, "nope"), "unknown layer: %s", err);
+    v = b1u_vscene_parse("size 10 10\nlayer a red.svg wobble=2\n", dir, err, sizeof err);
+    CHECK(!v && strstr(err, "wobble"), "unknown property: %s", err);
+    v = b1u_vscene_parse("size 10 10\n", dir, err, sizeof err);
+    CHECK(!v && strstr(err, "no layers"), "empty scene: %s", err);
+    v = b1u_vscene_parse("size 10 10\nlayer a missing.svg\n", dir, err, sizeof err);
+    CHECK(!v && strstr(err, "missing.svg"), "missing file: %s", err);
+    /* export: a GIF of the scene */
+    v = b1u_vscene_parse("size 16 8\nfps 5\nduration 1\nlayer a red.svg fit=fill\n", dir, err, sizeof err);
+    if (v) {
+        snprintf(p, sizeof p, "%s/out.gif", dir);
+        CHECK(!b1u_vscene_export(v, p, B1U_FMT_GIF, 0, 0, 0, 0, 0, NULL, NULL, err, sizeof err), "gif export: %s", err);
+        size_t n = 0;
+        uint8_t *g = b1u_read_file(p, &n);
+        CHECK(g && n > 20 && !memcmp(g, "GIF89a", 6), "gif written");
+        free(g);
+        b1u_vscene_free(v);
+    }
+    /* the tracing plumbing, with the test stub in place of the model (no weights here) */
+    if (system("python3 -c '' >/dev/null 2>&1") == 0 && access("tests/fixtures/usvg_stub.py", R_OK) == 0) {
+        b1u_trace_opts o;
+        b1u_trace_defaults(&o);
+        o.script = "tests/fixtures/usvg_stub.py";
+        char cache[700], img[700], out[700];
+        snprintf(cache, sizeof cache, "%s/cache", dir);
+        o.cache_dir = cache;
+        snprintf(img, sizeof img, "%s/in.png", dir);
+        snprintf(out, sizeof out, "%s/in.svg", dir);
+        uint8_t rgb[6 * 4 * 3] = {0};
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(rgb, 6, 4, 3, 1, NULL, 0, &pb);
+        b1u_write_file(img, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        const char *in1[1] = {img}, *out1[1] = {out};
+        b1u_trace_result r;
+        int rc = b1u_trace_images(&o, in1, out1, 1, &r, err, sizeof err);
+        CHECK(rc == 0 && r.ok && !r.cached && r.tokens == 7 && r.complete, "stub trace: rc %d ok %d tokens %d %s", rc, r.ok, r.tokens, r.error);
+        CHECK(r.info.shapes == 1 && fabsf(r.info.width - 6) < 1e-6f, "trace result read natively: %d shapes", r.info.shapes);
+        rc = b1u_trace_images(&o, in1, out1, 1, &r, err, sizeof err);
+        CHECK(rc == 0 && r.ok && r.cached, "second trace from the cache");
+        const char *bad[1] = {"/nonexistent.png"};
+        rc = b1u_trace_images(&o, bad, out1, 1, &r, err, sizeof err);
+        CHECK(rc != 0 && !r.ok && strstr(r.error, "no such"), "missing image: %s", r.error);
+    } else {
+        fprintf(stderr, "  (python3 or the stub missing: trace plumbing not checked)\n");
+    }
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -2291,6 +2423,7 @@ int main(void) {
     test_weapons();
     test_backview();
     test_svg();
+    test_vscene();
     test_game();
     test_synth();
     test_ffi();
