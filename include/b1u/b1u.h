@@ -20,6 +20,7 @@
 #include "b1u/quantum.h"
 #include "b1u/tensor.h"
 #include "b1u/synth.h"
+#include "b1u/svg.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

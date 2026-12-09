@@ -61,6 +61,8 @@ static void usage(void) {
             "  serve   [--port 8080] [--host 127.0.0.1] [--corpus c.b1w]  live server (MJPEG streaming)\n"
             "  inspect image.png                                  image analysis on the fabric\n"
             "  bench                                              fabric throughput\n"
+            "  svg     in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info]\n"
+            "                                                     draw an SVG with the native rasterizer\n"
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
             "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
@@ -908,6 +910,75 @@ static int cmd_dataset(int argc, char **argv) {
     return rc;
 }
 
+/* b1u svg in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info] */
+static int cmd_svg(int argc, char **argv) {
+    const char *in = NULL, *out = NULL, *bg = "#ffffff";
+    int w = 0, h = 0, slice = 0, info_only = 0;
+    float scale = 1;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "-w") && i + 1 < argc) w = (int)num("-w", argv[++i], 1, 16384);
+        else if (!strcmp(a, "-h") && i + 1 < argc) h = (int)num("-h", argv[++i], 1, 16384);
+        else if (!strcmp(a, "--scale") && i + 1 < argc) scale = num("--scale", argv[++i], 0.01f, 64);
+        else if (!strcmp(a, "--slice")) slice = 1;
+        else if (!strcmp(a, "--bg") && i + 1 < argc) bg = argv[++i];
+        else if (!strcmp(a, "--info")) info_only = 1;
+        else if (a[0] == '-') { fprintf(stderr, "b1u svg: unknown option %s\n", a); return 2; }
+        else in = a;
+    }
+    if (!in) {
+        fprintf(stderr, "b1u svg in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info]\n");
+        return 2;
+    }
+    char err[256];
+    b1u_svg *s = b1u_svg_load(in, err, sizeof err);
+    if (!s) { fprintf(stderr, "b1u: %s\n", err); return 1; }
+    b1u_svg_info inf;
+    b1u_svg_stats(s, &inf);
+    fprintf(stderr, "  %s: %g x %g, viewBox %g %g %g %g; %d shapes, %d path commands, %d gradients", in, (double)inf.width,
+            (double)inf.height, (double)inf.viewbox[0], (double)inf.viewbox[1], (double)inf.viewbox[2], (double)inf.viewbox[3],
+            inf.shapes, inf.commands, inf.gradients);
+    if (inf.skipped) fprintf(stderr, "; not drawn: %d (%s)", inf.skipped, inf.skipped_names);
+    fprintf(stderr, "\n");
+    if (info_only) { b1u_svg_free(s); return 0; }
+    /* the size: given, or from the other side and the aspect, or the intrinsic size times --scale */
+    float aspect = inf.viewbox[3] > 0 ? inf.viewbox[2] / inf.viewbox[3] : 1;
+    if (!w && !h) { w = (int)(inf.width * scale + 0.5f); h = (int)(inf.height * scale + 0.5f); }
+    else if (!w) w = (int)(h * aspect + 0.5f);
+    else if (!h) h = (int)(w / aspect + 0.5f);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (w > 16384 || h > 16384) { fprintf(stderr, "b1u svg: %dx%d is too large\n", w, h); b1u_svg_free(s); return 1; }
+    int ch = strcmp(bg, "none") ? 3 : 4;
+    uint8_t *px = calloc((size_t)w * h, (size_t)ch);
+    if (!px) { b1u_svg_free(s); return 1; }
+    if (ch == 3) {
+        unsigned v = 0xffffff;
+        if (bg[0] == '#' && strlen(bg) == 7) v = (unsigned)strtoul(bg + 1, NULL, 16);
+        else { fprintf(stderr, "b1u svg: --bg expects #rrggbb or none\n"); free(px); b1u_svg_free(s); return 2; }
+        for (size_t i = 0; i < (size_t)w * h; i++) { px[3 * i] = (uint8_t)(v >> 16); px[3 * i + 1] = (uint8_t)(v >> 8); px[3 * i + 2] = (uint8_t)v; }
+    }
+    float m[6];
+    b1u_svg_fit(s, w, h, slice, m);
+    double t0 = b1u_now_ms();
+    int rc = ch == 3 ? b1u_svg_render(s, px, w, h, m, 1) : b1u_svg_render_rgba(s, px, w, h, m, 1);
+    double ms = b1u_now_ms() - t0;
+    if (!rc) {
+        if (!out) out = "b1u-svg.png";
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(px, w, h, ch, 6, NULL, 0, &pb);
+        rc = b1u_write_file(out, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        if (!rc) fprintf(stderr, "  wrote %s (%dx%d) in %.1f ms\n", out, w, h, ms);
+        else fprintf(stderr, "b1u: cannot write %s\n", out);
+    }
+    free(px);
+    b1u_svg_free(s);
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
     const char *cmd = argv[1];
@@ -932,6 +1003,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "tensor")) return cmd_tensor(argc - 2, argv + 2);
     if (!strcmp(cmd, "learn")) return cmd_learn(argc - 2, argv + 2);
     if (!strcmp(cmd, "dataset")) return cmd_dataset(argc, argv);
+    if (!strcmp(cmd, "svg")) return cmd_svg(argc - 2, argv + 2);
     if (parse(argc, argv, 2, &o)) return 2;
     char err[512] = {0};
 

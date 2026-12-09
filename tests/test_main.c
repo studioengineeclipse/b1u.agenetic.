@@ -2098,6 +2098,173 @@ static void test_backview(void) {
     free(h);
 }
 
+/* ---- native SVG renderer ---- */
+static b1u_svg *svg_of(const char *txt) {
+    char err[128];
+    b1u_svg *s = b1u_svg_parse(txt, strlen(txt), err, sizeof err);
+    if (!s) fprintf(stderr, "  svg parse: %s\n", err);
+    return s;
+}
+
+/* render at the SVG's own size (viewBox mapped 1:1 when it matches) onto white */
+static uint8_t *svg_draw(const char *txt, int w, int h) {
+    b1u_svg *s = svg_of(txt);
+    if (!s) return NULL;
+    uint8_t *px = malloc((size_t)w * h * 3);
+    memset(px, 255, (size_t)w * h * 3);
+    float m[6];
+    b1u_svg_fit(s, w, h, 0, m);
+    b1u_svg_render(s, px, w, h, m, 1);
+    b1u_svg_free(s);
+    return px;
+}
+
+/* the summed darkness (0..1 per pixel) of channel c below white */
+static double svg_ink(const uint8_t *px, int w, int h, int c) {
+    double t = 0;
+    for (int i = 0; i < w * h; i++) t += (255 - px[3 * i + c]) / 255.0;
+    return t;
+}
+
+static void test_svg(void) {
+    section("svg");
+    /* an axis-aligned rect on pixel edges is exact; half-pixel edges are half covered */
+    uint8_t *px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'>"
+                           "<rect x='2' y='3' width='5' height='4' fill='#000'/>"
+                           "<rect x='10.5' y='2' width='3' height='5' fill='black'/></svg>", 20, 10);
+    CHECK(px, "svg rect parse");
+    if (px) {
+        CHECK(px[(3 * 20 + 2) * 3] == 0 && px[(6 * 20 + 6) * 3] == 0, "rect interior solid");
+        CHECK(px[(3 * 20 + 7) * 3] == 255 && px[(2 * 20 + 2) * 3] == 255 && px[(7 * 20 + 2) * 3] == 255, "rect exterior untouched");
+        int v = px[(4 * 20 + 10) * 3];
+        CHECK(v >= 126 && v <= 129, "half-covered pixel at x=10.5 is mid grey: %d", v);
+        CHECK(fabs(svg_ink(px, 20, 10, 0) - 35.0) < 0.05, "rect ink area 20 + 15 = %.3f", svg_ink(px, 20, 10, 0));
+        free(px);
+    }
+    /* a circle's ink is pi r^2 */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='30'/></svg>", 100, 100);
+    if (px) {
+        double a = svg_ink(px, 100, 100, 0), want = 3.14159265 * 900;
+        CHECK(fabs(a - want) / want < 0.005, "circle area %.1f vs %.1f", a, want);
+        free(px);
+    }
+    /* fill rules: the hole of a same-direction ring shows only with evenodd */
+    const char *ring = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><path fill-rule='%s' d='M5 5H35V35H5Z M15 15H25V25H15Z'/></svg>";
+    char buf[512];
+    snprintf(buf, sizeof buf, ring, "evenodd");
+    px = svg_draw(buf, 40, 40);
+    if (px) { CHECK(px[(20 * 40 + 20) * 3] == 255 && px[(8 * 40 + 8) * 3] == 0, "evenodd leaves the hole"); free(px); }
+    snprintf(buf, sizeof buf, ring, "nonzero");
+    px = svg_draw(buf, 40, 40);
+    if (px) { CHECK(px[(20 * 40 + 20) * 3] == 0, "nonzero fills the same-direction hole"); free(px); }
+    /* relative commands, H/V, arcs: a relative square with a half-disc cap */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+                  "<path d='m20 20 h40 v40 h-40 z'/><path d='M20 90 a20 20 0 0 1 40 0 z'/></svg>", 100, 100);
+    if (px) {
+        double a = svg_ink(px, 100, 100, 0), want = 1600 + 3.14159265 * 400 / 2;
+        CHECK(fabs(a - want) / want < 0.005, "square + half disc area %.1f vs %.1f", a, want);
+        free(px);
+    }
+    /* a stroke covers width x length (butt caps) */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>"
+                  "<line x1='10' y1='20' x2='90' y2='20' stroke='#000' stroke-width='6'/></svg>", 100, 40);
+    if (px) { CHECK(fabs(svg_ink(px, 100, 40, 0) - 480) < 1, "stroke area %.2f vs 480", svg_ink(px, 100, 40, 0)); free(px); }
+    /* round caps add a disc */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>"
+                  "<line x1='10' y1='20' x2='90' y2='20' stroke='#000' stroke-width='10' stroke-linecap='round'/></svg>", 100, 40);
+    if (px) {
+        double want = 800 + 3.14159265 * 25;
+        CHECK(fabs(svg_ink(px, 100, 40, 0) - want) / want < 0.01, "round-capped stroke %.1f vs %.1f", svg_ink(px, 100, 40, 0), want);
+        free(px);
+    }
+    /* a dash array: 10 on, 10 off over 80 = 40 on */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>"
+                  "<line x1='10' y1='20' x2='90' y2='20' stroke='#000' stroke-width='4' stroke-dasharray='10 10'/></svg>", 100, 40);
+    if (px) { CHECK(fabs(svg_ink(px, 100, 40, 0) - 160) < 1, "dashed stroke %.2f vs 160", svg_ink(px, 100, 40, 0)); free(px); }
+    /* a linear gradient from red to blue: the middle column is half and half */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='101' height='10'><defs>"
+                  "<linearGradient id='g'><stop offset='0' stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs>"
+                  "<rect width='101' height='10' fill='url(#g)'/></svg>", 101, 10);
+    if (px) {
+        const uint8_t *m = px + (5 * 101 + 50) * 3;
+        CHECK(abs(m[0] - 128) <= 2 && abs(m[2] - 128) <= 2 && m[1] == 0, "gradient middle %d,%d,%d", m[0], m[1], m[2]);
+        CHECK(px[(5 * 101) * 3] > 250 && px[(5 * 101 + 100) * 3 + 2] > 250, "gradient ends");
+        free(px);
+    }
+    /* transforms, a CSS class and <use>: a translated, scaled square in class colour */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='60' height='60'>"
+                  "<style>.c{fill:#00ff00}</style><defs><rect id='r' width='5' height='5'/></defs>"
+                  "<g transform='translate(10 20) scale(2)'><use xlink:href='#r' class='c'/></g>"
+                  "<use href='#r' x='40' y='40' fill='rgb(0,0,255)'/></svg>", 60, 60);
+    if (px) {
+        const uint8_t *a = px + (25 * 60 + 15) * 3, *b = px + (42 * 60 + 42) * 3, *o = px + (35 * 60 + 25) * 3;
+        CHECK(a[0] == 0 && a[1] == 255 && a[2] == 0, "use + class + transform: %d,%d,%d", a[0], a[1], a[2]);
+        CHECK(b[0] == 0 && b[1] == 0 && b[2] == 255, "use x/y with own fill: %d,%d,%d", b[0], b[1], b[2]);
+        CHECK(o[0] == 255 && o[1] == 255, "outside the scaled square stays white");
+        CHECK(fabs(svg_ink(px, 60, 60, 0) - 100 - 25) < 0.1, "scaled square is 10x10 (+5x5)");
+        free(px);
+    }
+    /* opacity multiplies; display:none hides; text is counted as not drawn */
+    b1u_svg *s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>"
+                        "<g opacity='0.5'><rect width='10' height='10' fill='#000' fill-opacity='0.5'/></g>"
+                        "<rect width='10' height='10' style='display:none'/><text x='1' y='5'>hi</text></svg>");
+    CHECK(s, "opacity svg parses");
+    if (s) {
+        b1u_svg_info inf;
+        b1u_svg_stats(s, &inf);
+        CHECK(inf.shapes == 1 && inf.skipped == 1 && !strcmp(inf.skipped_names, "text"), "shapes %d skipped %d (%s)", inf.shapes, inf.skipped,
+              inf.skipped_names);
+        uint8_t p3[300];
+        memset(p3, 255, sizeof p3);
+        float m[6];
+        b1u_svg_fit(s, 10, 10, 0, m);
+        b1u_svg_render(s, p3, 10, 10, m, 1);
+        CHECK(abs(p3[0] - 191) <= 1, "0.5 x 0.5 black over white is 191: %d", p3[0]);
+        /* RGBA onto transparent: alpha is the coverage times opacity */
+        uint8_t p4[400];
+        memset(p4, 0, sizeof p4);
+        b1u_svg_render_rgba(s, p4, 10, 10, m, 1);
+        CHECK(abs(p4[3] - 64) <= 1 && p4[0] == 0, "rgba alpha %d", p4[3]);
+        /* determinism: the same input renders the same bytes */
+        uint8_t q3[300];
+        memset(q3, 255, sizeof q3);
+        b1u_svg_render(s, q3, 10, 10, m, 1);
+        CHECK(!memcmp(p3, q3, sizeof q3), "svg render is deterministic");
+        b1u_svg_free(s);
+    }
+    /* fit: meet centres a wide viewBox in a square canvas */
+    s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'/>");
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 100, 100, 0, m);
+        CHECK(fabsf(m[0] - 0.5f) < 1e-6f && fabsf(m[5] - 25) < 1e-4f, "meet fit %g %g", (double)m[0], (double)m[5]);
+        b1u_svg_fit(s, 100, 100, 1, m);
+        CHECK(fabsf(m[0] - 1) < 1e-6f && fabsf(m[4] + 50) < 1e-4f, "slice fit %g %g", (double)m[0], (double)m[4]);
+        b1u_svg_free(s);
+    }
+    /* matrices: inverse round trip */
+    float a[6] = {1.5f, 0.2f, -0.3f, 0.8f, 10, -4}, ai[6], r[6];
+    CHECK(b1u_mat_inv(a, ai), "invertible");
+    b1u_mat_mul(a, ai, r);
+    CHECK(fabsf(r[0] - 1) < 1e-5f && fabsf(r[3] - 1) < 1e-5f && fabsf(r[1]) < 1e-5f && fabsf(r[4]) < 1e-4f && fabsf(r[5]) < 1e-4f, "a * a^-1 = I");
+    /* errors: not SVG; and hostile input does not crash */
+    char err[128];
+    CHECK(!b1u_svg_parse("<html></html>", 13, err, sizeof err) && strstr(err, "svg"), "non-svg rejected: %s", err);
+    const char *bad[] = {"<svg", "<svg><path d='M 1 2 L'/><rect width='-3'/></svg>", "<svg><path d='M1e999 1 L 2 2 Z'/></svg>",
+                         "<svg><g id='a'><use href='#a'/><use href='#a'/></g></svg>", "<svg><circle r='1e30'/><path d='A'/></svg>"};
+    for (int i = 0; i < 5; i++) {
+        b1u_svg *h = b1u_svg_parse(bad[i], strlen(bad[i]), err, sizeof err);
+        if (h) {
+            uint8_t z[16 * 16 * 3];
+            float m[6];
+            b1u_svg_fit(h, 16, 16, 0, m);
+            b1u_svg_render(h, z, 16, 16, m, 1);
+            b1u_svg_free(h);
+        }
+        CHECK(1, "hostile svg %d", i);
+    }
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     test_core();
@@ -2123,6 +2290,7 @@ int main(void) {
     test_robots();
     test_weapons();
     test_backview();
+    test_svg();
     test_game();
     test_synth();
     test_ffi();
