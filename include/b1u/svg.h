@@ -7,14 +7,17 @@
  * threads, with the same bytes at any thread count). Text depends on the fonts installed:
  * the same fonts give the same pixels (B1U_FONT_PATH and B1U_FONT_SYSTEM=0 pin them).
  *
- * Supported: <svg> (viewBox, nested), <g>, <a>, <switch>, <path> (every command, arcs
- * included), <rect> (rounded), <circle>, <ellipse>, <line>, <polyline>, <polygon>, <use>,
- * <symbol>, <linearGradient> and <radialGradient> (stops, href chains, units, transform,
- * pad/reflect/repeat), <style> (type, class, id and * selectors), presentation attributes
- * and style="", every transform, fill/stroke/opacity, fill-rule, stroke joins and caps,
+ * Supported: <svg> (viewBox, preserveAspectRatio, nested viewports clipped unless overflow
+ * is visible), <g>, <a>, <switch>, <path> (every command, arcs included), <rect> (rounded),
+ * <circle>, <ellipse>, <line>, <polyline>, <polygon>, <use>, <symbol> (a clipped viewport),
+ * <linearGradient> and <radialGradient> (stops, href chains, units, transform,
+ * pad/reflect/repeat), <pattern> (both unit systems, viewBox, patternTransform, href
+ * chains), <marker> (start/mid/end, orient auto and auto-start-reverse, markerUnits),
+ * pathLength, <style> (type, class, id and * selectors), presentation attributes and
+ * style="", every transform, fill/stroke/opacity, fill-rule, stroke joins and caps,
  * stroke-dasharray, currentColor, the CSS named colours, group opacity, <clipPath>,
  * <mask>, <filter> (the primitives docs/VECTOR.md lists), and <text>/<tspan> drawn from the
- * machine's fonts. Not drawn (counted in b1u_svg_info.skipped): raster images, patterns,
+ * machine's fonts. Not drawn (counted in b1u_svg_info.skipped): raster images,
  * foreignObject, textPath, tref, a few filter primitives, and text when no font is found.
  */
 #ifndef B1U_SVG_H
@@ -33,7 +36,7 @@ typedef struct {
     int shapes;        /* drawn shapes (one per element with a visible fill or stroke) */
     int commands;      /* path commands after normalisation (moves, lines, cubics, closes) */
     int gradients;     /* gradient definitions */
-    int skipped;       /* elements not drawn: image, pattern, textPath, ... */
+    int skipped;       /* elements not drawn: image, foreignObject, textPath, ... */
     char skipped_names[96]; /* the kinds skipped, comma separated */
     float viewbox[4];  /* x, y, width, height of the root viewBox */
     float width, height; /* the root's intrinsic size in px (viewBox size when not given) */

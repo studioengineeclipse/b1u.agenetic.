@@ -95,13 +95,21 @@ typedef struct {
     float p[6];
 } pcmd;
 
-enum { PAINT_NONE = 0, PAINT_COLOR, PAINT_GRAD };
+enum { PAINT_NONE = 0, PAINT_COLOR, PAINT_GRAD, PAINT_PAT };
 typedef struct {
     int kind;
     float c[4];  /* colour (straight alpha) */
-    int grad;    /* gradient index */
-    float gm[6]; /* gradient space -> root user space */
+    int grad;    /* gradient index, or (PAINT_PAT) pattern tile index */
+    float gm[6]; /* gradient space (or pattern tile space) -> root user space */
 } paint;
+
+/* a pattern's tile: its content's items (drawn in tile space), and its size there */
+typedef struct {
+    long off;    /* the <pattern> holding the content */
+    float C[6];  /* content -> tile space (viewBox, or bounding box units) */
+    float tw, th;
+    int i0, i1;
+} patr;
 
 typedef struct {
     float off, c[4];
@@ -160,7 +168,7 @@ typedef struct {
     float freg[4], fm[6]; /* the filter region and its space -> root */
     float ftf[6];         /* filter primitive units -> root */
     float bb[4];          /* what the group can draw, in root space */
-    int sh0, c0;          /* the shape and command counts when it began */
+    int sh0, c0, pt0;     /* the shape, command and pattern counts when it began */
 } grp;
 
 struct b1u_svg {
@@ -179,12 +187,19 @@ struct b1u_svg {
     int nfx, capfx;
     int skipped;
     char skipped_names[96];
+    int par_al, par_sl; /* the root's preserveAspectRatio */
+    patr *pat;
+    int npat, cappat;
 };
 
 /* parsing context (not kept) */
+struct istyle;
+
 typedef struct {
     b1u_svg *s;
     const char *text, *end;
+    struct istyle *isc; /* inherited styles already found, by element offset */
+    int nisc, capisc;
     cssrule *css;
     int ncss, capcss;
     idref *ids;
@@ -201,6 +216,11 @@ typedef struct {
     int nrefs;
     const float *bbox_over; /* text: the object bounding box for the next shape's paint */
     float emb;              /* text: synthetic bold for the next shape (local units) */
+    unsigned char *lflag;   /* per loc command: 1 for an arc's pieces before its last */
+    int caplflag, arc_inner;
+    long markers;  /* marker instances drawn (a bound) */
+    int pdepth;    /* the depth of the element being drawn */
+    long patterns; /* pattern contents walked (a bound) */
 } pctx;
 
 /* ------------------------------------------------------------------ numbers and colours */
@@ -623,6 +643,8 @@ typedef struct {
     /* text, not inherited */
     int bshift_kind, align_base, decor; /* baseline-shift: 0 none, 1 length, 2 sub, 3 super */
     float bshift;
+    char mk[3][64];   /* marker-start, marker-mid, marker-end (inherited) */
+    int overflow_vis; /* overflow: visible or auto (not inherited) */
 } style;
 
 static void style_root(style *st) {
@@ -649,6 +671,7 @@ static void style_child(const style *p, style *c) {
     c->fs_parent = p->font_size;
     c->bshift_kind = c->align_base = c->decor = 0;
     c->bshift = 0;
+    c->overflow_vis = 0;
 }
 
 /* "url(#id)" (or "none") into out */
@@ -929,6 +952,15 @@ static void apply_prop(style *st, const char *n, int nl, const char *v, int vl) 
         float x;
         if (word_is(v, e, "normal")) st->word_sp = 0;
         else if (text_length_prop(v, e, st->font_size, &x)) st->word_sp = x;
+    } else if (IS("marker-start") || IS("marker-mid") || IS("marker-end") || IS("marker")) {
+        char u[64];
+        parse_url(v, e, u);
+        if (!u[0] && !word_is(v, e, "none")) return; /* not a value: the inherited one stays */
+        for (int k = 0; k < 3; k++)
+            if (IS("marker") || (k == 0 && IS("marker-start")) || (k == 1 && IS("marker-mid")) || (k == 2 && IS("marker-end")))
+                memcpy(st->mk[k], u, sizeof u);
+    } else if (IS("overflow")) {
+        st->overflow_vis = word_is(v, e, "visible") || word_is(v, e, "auto");
     } else if (IS("text-decoration") || IS("text-decoration-line")) {
         int d = 0;
         for (const char *q = v; q < e;) {
@@ -973,7 +1005,8 @@ static const char *presentation[] = {"fill", "stroke", "color", "fill-opacity", 
                                      "stroke-dashoffset", "display", "visibility", "clip-rule", "clip-path", "mask", "filter",
                                      "font-family", "font-size", "font-weight", "font-style", "font", "text-anchor",
                                      "dominant-baseline", "alignment-baseline", "baseline-shift", "letter-spacing",
-                                     "word-spacing", "text-decoration"};
+                                     "word-spacing", "text-decoration", "marker-start", "marker-mid", "marker-end",
+                                     "overflow"};
 
 /* does a simple selector (tag, .class, #id, tag.class, .a.b, *) match this element */
 static int sel_match(const char *sel, const xtag *t, const char *ln, int lnl) {
@@ -1105,7 +1138,8 @@ static int parse_transform(const char *p, const char *e, float out[6]) {
 /* ------------------------------------------------------------------ path data */
 
 static int loc_push(pctx *X, int op, const float *p) {
-    if (grow((void **)&X->loc, &X->caploc, X->nloc + 1, sizeof(pcmd))) return -1;
+    if (grow((void **)&X->loc, &X->caploc, X->nloc + 1, sizeof(pcmd)) || grow((void **)&X->lflag, &X->caplflag, X->nloc + 1, 1)) return -1;
+    X->lflag[X->nloc] = (unsigned char)X->arc_inner;
     pcmd *c = &X->loc[X->nloc++];
     c->op = op;
     memset(c->p, 0, sizeof c->p);
@@ -1166,7 +1200,9 @@ static void arc_to(pctx *X, float x0, float y0, float rx, float ry, float rot, i
             q[4] = x;
             q[5] = y;
         }
+        X->arc_inner = i < nseg - 1; /* one vertex for the arc, for markers */
         loc_cubic(X, q[0], q[1], q[2], q[3], q[4], q[5]);
+        X->arc_inner = 0;
         th += d;
     }
 }
@@ -1476,6 +1512,8 @@ static void make_paint(const b1u_svg *s, const style *st, int kind, const float 
     out->c[3] = 1;
 }
 
+static int pattern_paint(pctx *X, const style *st, const char *url, const float bb[4], paint *out);
+
 static int push_item(pctx *X, int kind, int idx) {
     b1u_svg *s = X->s;
     if (grow((void **)&s->it, &s->capit, s->nit + 1, sizeof(item))) {
@@ -1501,8 +1539,11 @@ static void add_shape(pctx *X, const style *st) {
         sh.fill_a = 1;
         sh.evenodd = st->clip_rule;
     } else {
-        make_paint(s, st, st->fill_k, st->fill_c, st->fill_url, st->fill_fb, st->fill_hasfb, bb, &sh.fill);
-        make_paint(s, st, st->stroke_k, st->stroke_c, st->stroke_url, st->stroke_fb, st->stroke_hasfb, bb, &sh.stroke);
+        if (!(st->fill_k == PK_URL && pattern_paint(X, st, st->fill_url, bb, &sh.fill)))
+            make_paint(s, st, st->fill_k, st->fill_c, st->fill_url, st->fill_fb, st->fill_hasfb, bb, &sh.fill);
+        if (!(st->stroke_k == PK_URL && pattern_paint(X, st, st->stroke_url, bb, &sh.stroke)))
+            make_paint(s, st, st->stroke_k, st->stroke_c, st->stroke_url, st->stroke_fb, st->stroke_hasfb, bb, &sh.stroke);
+        if (X->failed) return;
         float op = st->op_parent * st->op_own;
         sh.fill_a = st->fill_op * op;
         sh.stroke_a = st->stroke_op * op;
@@ -2270,33 +2311,90 @@ static long find_id(const pctx *X, const char *id, int idl) {
 static const char *walk_children(pctx *X, const char *p, const style *st, int depth);
 static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl, const char *p, style *stp, int depth, int is_use);
 
-/* a viewport (nested <svg>, or a <symbol> through <use>): x, y, width, height, viewBox */
-static void viewport_tf(const xtag *t, float x, float y, float w, float h, float M[6]) {
-    mat_id(M);
-    M[4] = x;
-    M[5] = y;
+static int next_word(const char **p, const char *e, const char **w) {
+    const char *q = *p;
+    while (q < e && is_ws(*q)) q++;
+    *w = q;
+    while (q < e && !is_ws(*q)) q++;
+    *p = q;
+    return (int)(q - *w);
+}
+
+/* preserveAspectRatio: *al is 0 for none, else 1 + x + 3 y (0 min, 1 mid, 2 max); *sl is
+ * 1 for slice. An invalid value is the default, xMidYMid meet. */
+static void par_of(const xtag *t, int *al, int *sl) {
+    *al = 5;
+    *sl = 0;
+    const xattr *a = attr(t, "preserveAspectRatio");
+    if (!a) return;
+    const char *p = a->v, *e = a->v + a->vl, *w;
+    int n = next_word(&p, e, &w), a2, s2 = 0;
+    if (n == 5 && !memcmp(w, "defer", 5)) n = next_word(&p, e, &w);
+    if (n == 4 && !memcmp(w, "none", 4)) a2 = 0;
+    else if (n == 8 && w[0] == 'x' && w[4] == 'Y') {
+        static const char *k[3] = {"Min", "Mid", "Max"};
+        int xa = -1, ya = -1;
+        for (int i = 0; i < 3; i++) {
+            if (!memcmp(w + 1, k[i], 3)) xa = i;
+            if (!memcmp(w + 5, k[i], 3)) ya = i;
+        }
+        if (xa < 0 || ya < 0) return;
+        a2 = 1 + xa + 3 * ya;
+    } else
+        return;
+    n = next_word(&p, e, &w);
+    if (n == 5 && !memcmp(w, "slice", 5)) s2 = 1;
+    else if (n && !(n == 4 && !memcmp(w, "meet", 4))) return;
+    if (next_word(&p, e, &w)) return;
+    *al = a2;
+    *sl = s2;
+}
+
+/* the viewBox (x, y, w, h): 1 when there is a valid one, 0 when there is none (or it is
+ * malformed or negative, and ignored), -1 when a zero size disables rendering */
+static int viewbox_of(const xtag *t, float v[4]) {
     const xattr *vb = attr(t, "viewBox");
-    if (!vb) return;
-    float v[4];
+    if (!vb) return 0;
     const char *p = vb->v, *e = vb->v + vb->vl;
     for (int i = 0; i < 4; i++) {
         p = skip_wsc(p, e);
         const char *q = parse_float(p, e, &v[i]);
-        if (q == p) return;
+        if (q == p) return 0;
         p = q;
     }
-    if (v[2] <= 0 || v[3] <= 0 || w <= 0 || h <= 0) return;
-    float sc = fminf(w / v[2], h / v[3]);
-    const xattr *par = attr(t, "preserveAspectRatio");
-    float sx = sc, sy = sc;
-    if (par && par->vl >= 4 && !strncmp(par->v, "none", 4)) {
-        sx = w / v[2];
-        sy = h / v[3];
-    }
+    if (v[2] < 0 || v[3] < 0) return 0;
+    return v[2] == 0 || v[3] == 0 ? -1 : 1;
+}
+
+/* a viewBox v into the viewport (x, y, w, h) by preserveAspectRatio (al, sl) */
+static void fit_box(const float v[4], int al, int sl, float x, float y, float w, float h, float M[6]) {
+    float sx = w / v[2], sy = h / v[3];
+    if (al) sx = sy = sl ? fmaxf(sx, sy) : fminf(sx, sy);
     M[0] = sx;
+    M[1] = M[2] = 0;
     M[3] = sy;
-    M[4] = x + (w - v[2] * sx) * 0.5f - v[0] * sx;
-    M[5] = y + (h - v[3] * sy) * 0.5f - v[1] * sy;
+    M[4] = x - v[0] * sx;
+    M[5] = y - v[1] * sy;
+    if (al) {
+        M[4] += (w - v[2] * sx) * 0.5f * (float)((al - 1) % 3);
+        M[5] += (h - v[3] * sy) * 0.5f * (float)((al - 1) / 3);
+    }
+}
+
+/* a viewport (nested <svg>, a <symbol> through <use>, a <marker>): x, y, width, height
+ * and the element's viewBox. Returns 0 when the viewBox disables rendering. */
+static int viewport_tf(const xtag *t, float x, float y, float w, float h, float M[6]) {
+    mat_id(M);
+    M[4] = x;
+    M[5] = y;
+    float v[4];
+    int k = viewbox_of(t, v);
+    if (k < 0) return 0;
+    if (!k || w <= 0 || h <= 0) return 1;
+    int al, sl;
+    par_of(t, &al, &sl);
+    fit_box(v, al, sl, x, y, w, h, M);
+    return 1;
 }
 
 
@@ -2693,7 +2791,17 @@ static int get_filter(pctx *X, const char *id) {
 /* what an element defined elsewhere (a clip path's or mask's content) inherits: the
  * properties of its own ancestors, found by walking the document to its start tag at off.
  * Not their transforms or opacity: those come from where it is used. */
+struct istyle {
+    long off;
+    style st;
+};
+
 static void inherited_style(pctx *X, long off, style *out) {
+    for (int i = 0; i < X->nisc; i++) /* each element is looked up once: a resource used by many is cheap */
+        if (X->isc[i].off == off) {
+            *out = X->isc[i].st;
+            return;
+        }
     style_root(out);
     style *stk = malloc(sizeof(style) * (MAX_DEPTH + 2));
     if (!stk) return;
@@ -2727,6 +2835,10 @@ static void inherited_style(pctx *X, long off, style *out) {
     mat_id(out->ctm);
     out->op_parent = out->op_own = 1;
     out->display_none = 0;
+    if (!grow((void **)&X->isc, &X->capisc, X->nisc + 1, sizeof(struct istyle))) {
+        X->isc[X->nisc].off = off;
+        X->isc[X->nisc++].st = *out;
+    }
 }
 
 static int group_begin(pctx *X, style *st) {
@@ -2744,6 +2856,7 @@ static int group_begin(pctx *X, style *st) {
     g->fx = -1;
     g->sh0 = s->nsh;
     g->c0 = s->ncmd;
+    g->pt0 = s->npat;
     g->start = push_item(X, IT_PUSH, gi);
     if (g->start < 0) return -1;
     s->ngr++;
@@ -2756,6 +2869,7 @@ static void group_drop(b1u_svg *s, int gi) {
     s->nit = g->start;
     s->nsh = g->sh0;
     s->ncmd = g->c0;
+    s->npat = g->pt0; /* tiles whose content was inside */
     s->ngr = gi;
 }
 
@@ -2916,6 +3030,533 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
     memcpy(g->bb, bb, sizeof bb);
 }
 
+/* a rectangle (x, y, w, h, in the space ctm maps to root) as a coverage shape */
+static void add_cover_rect(pctx *X, const float r[4], const float ctm[6]) {
+    b1u_svg *s = X->s;
+    if (grow((void **)&s->cmd, &s->capcmd, s->ncmd + 5, sizeof(pcmd)) || grow((void **)&s->sh, &s->capsh, s->nsh + 1, sizeof(shape))) {
+        X->failed = 1;
+        return;
+    }
+    shape sh;
+    memset(&sh, 0, sizeof sh);
+    sh.fill.kind = PAINT_COLOR;
+    sh.fill.c[0] = sh.fill.c[1] = sh.fill.c[2] = sh.fill.c[3] = 1;
+    sh.fill_a = 1;
+    sh.c0 = s->ncmd;
+    sh.nc = 5;
+    sh.bb[0] = sh.bb[1] = 1e30f;
+    sh.bb[2] = sh.bb[3] = -1e30f;
+    static const int ux[4] = {0, 1, 1, 0}, uy[4] = {0, 0, 1, 1};
+    for (int k = 0; k < 5; k++) {
+        pcmd c;
+        memset(&c, 0, sizeof c);
+        c.op = k == 4 ? PC_CLOSE : k ? PC_LINE : PC_MOVE;
+        if (k < 4) {
+            mat_apply(ctm, r[0] + r[2] * (float)ux[k], r[1] + r[3] * (float)uy[k], &c.p[0], &c.p[1]);
+            sh.bb[0] = fminf(sh.bb[0], c.p[0]);
+            sh.bb[1] = fminf(sh.bb[1], c.p[1]);
+            sh.bb[2] = fmaxf(sh.bb[2], c.p[0]);
+            sh.bb[3] = fmaxf(sh.bb[3], c.p[1]);
+        }
+        s->cmd[s->ncmd++] = c;
+    }
+    s->sh[s->nsh] = sh;
+    if (push_item(X, IT_SHAPE, s->nsh) < 0) return;
+    s->nsh++;
+}
+
+/* a group whose content is clipped to a viewport (overflow: hidden): begin it before the
+ * content, end it after with the rectangle (x, y, w, h, in the space ctm maps to root) */
+static int vclip_begin(pctx *X) {
+    if (X->in_clip || X->failed) return -1;
+    b1u_svg *s = X->s;
+    if (grow((void **)&s->gr, &s->capgr, s->ngr + 1, sizeof(grp))) {
+        X->failed = 1;
+        return -1;
+    }
+    int gi = s->ngr;
+    grp *g = &s->gr[gi];
+    memset(g, 0, sizeof *g);
+    g->opacity = 1;
+    g->fx = -1;
+    g->sh0 = s->nsh;
+    g->c0 = s->ncmd;
+    g->pt0 = s->npat;
+    g->start = push_item(X, IT_PUSH, gi);
+    if (g->start < 0) return -1;
+    s->ngr++;
+    return gi;
+}
+
+static void vclip_end(pctx *X, int gi, const float r[4], const float ctm[6]) {
+    b1u_svg *s = X->s;
+    if (X->failed) return;
+    grp *g = &s->gr[gi];
+    int start = g->start;
+    float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f}, rb[4], in[4];
+    items_extent(s, start + 1, s->nit, bb);
+    rect_aabb(r, ctm, rb);
+    memcpy(in, bb, sizeof in);
+    rect_meet(in, rb);
+    if (in[0] >= in[2] || in[1] >= in[3]) { /* nothing drawn, or nothing inside */
+        group_drop(s, gi);
+        return;
+    }
+    int axis = (ctm[1] == 0 && ctm[2] == 0) || (ctm[0] == 0 && ctm[3] == 0);
+    if (axis && bb[0] >= rb[0] && bb[1] >= rb[1] && bb[2] <= rb[2] && bb[3] <= rb[3]) {
+        s->it[start].kind = IT_SKIP; /* nothing reaches outside: the group is a no-op */
+        s->it[start].idx = start + 1;
+        return;
+    }
+    int end = push_item(X, IT_POP, gi);
+    if (end < 0) return;
+    s->gr[gi].end = end;
+    int k = push_item(X, IT_SKIP, 0);
+    if (k < 0) return;
+    int c0 = s->nit;
+    add_cover_rect(X, r, ctm);
+    if (X->failed) return;
+    g = &s->gr[gi];
+    g->clip0 = c0;
+    g->clip1 = s->nit;
+    s->it[k].idx = s->nit;
+    memcpy(g->bb, in, sizeof in);
+}
+
+/* ------------------------------------------------------------------ markers */
+
+/*
+ * Markers sit on a path's vertices: one per path command (an arc is one command, however
+ * many cubics draw it), marker-start on the first, marker-end on the last, marker-mid on
+ * the rest. With orient="auto" a marker turns to the path's direction there: the incoming
+ * and outgoing tangents bisected, the outgoing one alone at the start of a subpath and the
+ * incoming one alone at the end of an open one. Closing a subpath bisects the closing
+ * segment with its first segment, at both of its ends. This follows Blink's marker data.
+ */
+
+typedef struct {
+    float x, y, ang; /* degrees */
+    int type;        /* 0 start, 1 mid, 2 end */
+} mvert;
+
+/* the bisector of two directions (degrees). Exactly opposite ones turn left of the
+ * incoming direction, as Chromium does: the turn is taken in [-180, 180). */
+static float bisect_deg(float in, float out) {
+    float d = out - in;
+    while (d >= 180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    if (d > 179.999f) d = -180.0f;
+    return in + d * 0.5f;
+}
+
+static float vec_deg(float dx, float dy) { return atan2f(dy, dx) * (180.0f / SVG_PI); }
+
+/* the tangents of a quadratic (Blink's rule for degenerate ones) */
+static void quad_tangents(float x0, float y0, float x1, float y1, float x2, float y2, float t[4]) {
+    t[0] = x1 - x0;
+    t[1] = y1 - y0;
+    t[2] = x2 - x1;
+    t[3] = y2 - y1;
+    if (t[0] == 0 && t[1] == 0) {
+        t[0] = t[2];
+        t[1] = t[3];
+    } else if (t[2] == 0 && t[3] == 0) {
+        t[2] = t[0];
+        t[3] = t[1];
+    }
+}
+
+/* the start and end tangents (t[0..1], t[2..3]) of the cubic from (x0, y0) through p; a
+ * control point on its end point falls back to the quadratic through the other one */
+static void cubic_tangents(float x0, float y0, const float *p, float t[4]) {
+    t[0] = p[0] - x0;
+    t[1] = p[1] - y0;
+    t[2] = p[4] - p[2];
+    t[3] = p[5] - p[3];
+    if (t[0] == 0 && t[1] == 0) quad_tangents(p[0], p[1], p[2], p[3], p[4], p[5], t);
+    else if (t[2] == 0 && t[3] == 0) quad_tangents(x0, y0, p[0], p[1], p[2], p[3], t);
+}
+
+/* the vertices of path c (n commands, inner[] marking an arc's inner pieces) with their
+ * directions; returns the count, the array in *out (free it) */
+static int marker_verts(const pcmd *c, const unsigned char *inner, int n, mvert **out) {
+    *out = NULL;
+    mvert *v = NULL;
+    int nv = 0, cap = 0;
+    float ox = 0, oy = 0, sx = 0, sy = 0; /* the current point and the subpath's start */
+    float ix = 0, iy = 0;                 /* the incoming tangent at the last vertex */
+    float fx = 0, fy = 0;                 /* the subpath's first outgoing tangent */
+    int last = -1, move_at = 0, first_set = 0;
+    for (int i = 0; i < n; i++) {
+        int op = c[i].op, j = i;
+        if (op == PC_CUBIC)
+            while (inner[j] && j + 1 < n && c[j + 1].op == PC_CUBIC) j++;
+        float px, py, tsx, tsy, tex, tey;
+        if (op == PC_CUBIC) {
+            float ax = ox, ay = oy; /* the last piece starts where the one before it ends */
+            if (j > i) {
+                ax = c[j - 1].p[4];
+                ay = c[j - 1].p[5];
+            }
+            float t0[4], t1[4];
+            cubic_tangents(ox, oy, c[i].p, t0);
+            cubic_tangents(ax, ay, c[j].p, t1);
+            tsx = t0[0];
+            tsy = t0[1];
+            tex = t1[2];
+            tey = t1[3];
+            px = c[j].p[4];
+            py = c[j].p[5];
+        } else if (op == PC_CLOSE) {
+            px = sx;
+            py = sy;
+            tsx = tex = sx - ox;
+            tsy = tey = sy - oy;
+        } else {
+            px = c[i].p[0];
+            py = c[i].p[1];
+            tsx = tex = px - ox;
+            tsy = tey = py - oy;
+        }
+        if (nv > 0) { /* the previous vertex now has its outgoing tangent */
+            float a;
+            if (last == PC_CLOSE) a = bisect_deg(vec_deg(ix, iy), vec_deg(fx, fy));
+            else if (op == PC_MOVE) a = vec_deg(ix, iy);
+            else if (last == PC_MOVE) a = vec_deg(tsx, tsy);
+            else a = bisect_deg(vec_deg(ix, iy), vec_deg(tsx, tsy));
+            v[nv - 1].ang = a;
+            if (last == PC_CLOSE) v[move_at].ang = a;
+        }
+        if (last == PC_MOVE && op != PC_MOVE && !first_set) {
+            fx = tsx;
+            fy = tsy;
+            first_set = 1;
+        }
+        if (op == PC_MOVE) {
+            sx = px;
+            sy = py;
+            move_at = nv;
+            first_set = 0;
+        }
+        if (grow((void **)&v, &cap, nv + 1, sizeof(mvert))) {
+            free(v);
+            return 0;
+        }
+        v[nv].x = px;
+        v[nv].y = py;
+        v[nv].ang = 0;
+        v[nv].type = nv ? 1 : 0;
+        nv++;
+        ix = tex;
+        iy = tey;
+        ox = px;
+        oy = py;
+        last = op;
+        i = j;
+    }
+    if (nv > 0) {
+        float a = last == PC_CLOSE ? bisect_deg(vec_deg(ix, iy), vec_deg(fx, fy)) : vec_deg(ix, iy);
+        v[nv - 1].ang = a;
+        if (last == PC_CLOSE) v[move_at].ang = a;
+        v[nv - 1].type = 2;
+    }
+    *out = v;
+    return nv;
+}
+
+/* a marker element, read once for all the vertices that use it */
+typedef struct {
+    long off;
+    const char *content;
+    style ms;     /* its content's starting style */
+    float V[6];   /* viewBox -> marker viewport */
+    float ref[2]; /* the reference point, in the viewport */
+    float mw, mh;
+    int user_units, orient_auto, clip; /* orient_auto: 1 auto, 2 auto-start-reverse */
+    float orient;                      /* degrees, when not auto */
+} mdef;
+
+/* refX / refY: a number, a length, or (SVG 2) a keyword: left/top, center, right/bottom */
+static float marker_ref(const xtag *t, const char *name, float o, float len) {
+    const xattr *a = attr(t, name);
+    if (!a) return 0;
+    if (name_is(a->v, a->vl, "left") || name_is(a->v, a->vl, "top")) return o;
+    if (name_is(a->v, a->vl, "center")) return o + len * 0.5f;
+    if (name_is(a->v, a->vl, "right") || name_is(a->v, a->vl, "bottom")) return o + len;
+    int ok;
+    float v = parse_length_s(a->v, a->v + a->vl, len, &ok);
+    return ok ? v : 0;
+}
+
+/* an angle: a number of degrees, or with deg, rad, grad or turn */
+static int parse_angle(const char *p, const char *e, float *out) {
+    p = skip_wsc(p, e);
+    float v;
+    const char *q = parse_float(p, e, &v);
+    if (q == p) return 0;
+    const char *u = q;
+    while (q < e && !is_ws(*q)) q++;
+    int ul = (int)(q - u);
+    if (ul == 3 && !memcmp(u, "rad", 3)) v *= 180.0f / SVG_PI;
+    else if (ul == 4 && !memcmp(u, "grad", 4)) v *= 0.9f;
+    else if (ul == 4 && !memcmp(u, "turn", 4)) v *= 360.0f;
+    else if (ul && !(ul == 3 && !memcmp(u, "deg", 3))) return 0;
+    *out = v;
+    return 1;
+}
+
+static int marker_def(pctx *X, const char *id, mdef *d) {
+    xtag t;
+    long off = find_elem(X, id, "marker", &t, &d->content);
+    if (off < 0 || t.selfclose) return 0;
+    d->off = off;
+    float rw = X->s->vb[2], rh = X->s->vb[3];
+    d->mw = attr_len(&t, "markerWidth", rw, 3);
+    d->mh = attr_len(&t, "markerHeight", rh, 3);
+    if (d->mw <= 0 || d->mh <= 0) return 0;
+    if (!viewport_tf(&t, 0, 0, d->mw, d->mh, d->V)) return 0;
+    float vb[4];
+    int hv = viewbox_of(&t, vb) > 0;
+    float rx = marker_ref(&t, "refX", hv ? vb[0] : 0, hv ? vb[2] : d->mw), ry = marker_ref(&t, "refY", hv ? vb[1] : 0, hv ? vb[3] : d->mh);
+    mat_apply(d->V, rx, ry, &d->ref[0], &d->ref[1]);
+    d->user_units = attr_is(&t, "markerUnits", "userSpaceOnUse");
+    d->orient_auto = 0;
+    d->orient = 0;
+    const xattr *o = attr(&t, "orient");
+    if (o) {
+        if (name_is(o->v, o->vl, "auto")) d->orient_auto = 1;
+        else if (name_is(o->v, o->vl, "auto-start-reverse")) d->orient_auto = 2;
+        else if (!parse_angle(o->v, o->v + o->vl, &d->orient)) d->orient = 0;
+    }
+    style root;
+    inherited_style(X, off, &root);
+    element_style(X, &t, &root, &d->ms); /* the marker's own properties pass to its content */
+    mat_id(d->ms.ctm);
+    d->ms.op_own = 1;
+    d->clip = !d->ms.overflow_vis;
+    return 1;
+}
+
+/* the markers of a shape whose path (local units) is in X->loc, drawn in vertex order */
+static void draw_markers(pctx *X, const style *st, int depth) {
+    mvert *v;
+    int nv = marker_verts(X->loc, X->lflag, X->nloc, &v);
+    if (!nv) return;
+    mdef d[3];
+    int have[3];
+    for (int k = 0; k < 3; k++) have[k] = st->mk[k][0] && marker_def(X, st->mk[k], &d[k]);
+    for (int i = 0; i < nv && !X->failed; i++) {
+        int k = v[i].type;
+        if (!have[k] || X->markers >= 200000) continue;
+        const mdef *m = &d[k];
+        float sc = m->user_units ? 1 : st->sw;
+        if (sc <= 0 || !ref_push(X, m->off)) continue;
+        X->markers++;
+        float a = m->orient_auto ? v[i].ang + (m->orient_auto == 2 && k == 0 ? 180.0f : 0.0f) : m->orient, r = a * (SVG_PI / 180.0f);
+        float A[6] = {sc, 0, 0, sc, -m->ref[0] * sc, -m->ref[1] * sc}, R[6] = {cosf(r), sinf(r), -sinf(r), cosf(r), v[i].x, v[i].y}, C[6];
+        b1u_mat_mul(A, R, C);
+        b1u_mat_mul(C, st->ctm, C); /* marker viewport -> root */
+        style cs = m->ms;
+        b1u_mat_mul(m->V, C, cs.ctm);
+        int vc = m->clip ? vclip_begin(X) : -1;
+        walk_children(X, m->content, &cs, depth + 1);
+        if (vc >= 0) {
+            float vr[4] = {0, 0, m->mw, m->mh};
+            vclip_end(X, vc, vr, C);
+        }
+        X->nrefs--;
+    }
+    free(v);
+}
+
+/* the length of path c (n commands), for pathLength */
+static float cubic_len(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, int depth) {
+    float chord = hypotf(x3 - x0, y3 - y0), net = hypotf(x1 - x0, y1 - y0) + hypotf(x2 - x1, y2 - y1) + hypotf(x3 - x2, y3 - y2);
+    if (depth >= 12 || net - chord <= 1e-4f * net) return (chord + net) * 0.5f;
+    float ax = (x0 + x1) * 0.5f, ay = (y0 + y1) * 0.5f, bx = (x1 + x2) * 0.5f, by = (y1 + y2) * 0.5f, cx = (x2 + x3) * 0.5f, cy = (y2 + y3) * 0.5f;
+    float dx = (ax + bx) * 0.5f, dy = (ay + by) * 0.5f, ex = (bx + cx) * 0.5f, ey = (by + cy) * 0.5f, mx = (dx + ex) * 0.5f, my = (dy + ey) * 0.5f;
+    return cubic_len(x0, y0, ax, ay, dx, dy, mx, my, depth + 1) + cubic_len(mx, my, ex, ey, cx, cy, x3, y3, depth + 1);
+}
+
+static float path_len(const pcmd *c, int n) {
+    float L = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+    for (int i = 0; i < n; i++) {
+        const float *p = c[i].p;
+        if (c[i].op == PC_MOVE) {
+            cx = sx = p[0];
+            cy = sy = p[1];
+        } else if (c[i].op == PC_LINE) {
+            L += hypotf(p[0] - cx, p[1] - cy);
+            cx = p[0];
+            cy = p[1];
+        } else if (c[i].op == PC_CUBIC) {
+            L += cubic_len(cx, cy, p[0], p[1], p[2], p[3], p[4], p[5], 0);
+            cx = p[4];
+            cy = p[5];
+        } else {
+            L += hypotf(sx - cx, sy - cy);
+            cx = sx;
+            cy = sy;
+        }
+    }
+    return L;
+}
+
+/* ------------------------------------------------------------------ patterns */
+
+/*
+ * A pattern paints a tile, repeated without end. Its attributes come from the first
+ * element of its href chain that has them, its content from the first that has child
+ * elements (as Blink collects them). The content goes into the display list as a skipped
+ * block, drawn in tile space; the renderer rasterizes the tile at the device scale and
+ * repeats it.
+ */
+
+#define PAT_MAX_WALKS 4096 /* pattern contents walked in one document */
+
+static int has_child_element(const pctx *X, const char *content) {
+    xtag t;
+    int kind;
+    xml_next(content, X->end, &t, &kind);
+    return kind == XT_START;
+}
+
+/* the paint for url (a pattern) on a shape with local bounding box bb (x0, y0, x1, y1):
+ * 0 when url names no pattern or the pattern cannot paint (the fallback colour applies) */
+static int pattern_paint(pctx *X, const style *st, const char *url, const float bb[4], paint *out) {
+    b1u_svg *s = X->s;
+    xtag t, ct, P;
+    const char *content, *cp = NULL;
+    long off = find_elem(X, url, "pattern", &t, &content), coff = -1, seen[8];
+    if (off < 0) return 0;
+    static const char *names[] = {"x", "y", "width", "height", "patternUnits", "patternContentUnits", "patternTransform", "viewBox", "preserveAspectRatio"};
+    memset(&P, 0, sizeof P);
+    int ns = 0;
+    for (;;) {
+        seen[ns++] = off;
+        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            const xattr *a = attr(&t, names[k]);
+            if (a && !attr(&P, names[k])) P.a[P.na++] = *a;
+        }
+        if (coff < 0 && !t.selfclose && has_child_element(X, content)) {
+            coff = off;
+            ct = t;
+            cp = content;
+        }
+        const xattr *h = attr(&t, "href");
+        if (!h) h = attr(&t, "xlink:href");
+        if (ns >= 8 || !h || h->vl < 2 || h->v[0] != '#') break;
+        long o2 = find_id(X, h->v + 1, h->vl - 1);
+        int kind, dup = 0;
+        for (int i = 0; i < ns; i++) dup |= seen[i] == o2;
+        if (o2 < 0 || dup) break;
+        const char *c2 = xml_next(X->text + o2, X->end, &t, &kind);
+        const char *ln = t.name;
+        int lnl = t.nl;
+        local_name(&ln, &lnl);
+        if (kind != XT_START || !name_is(ln, lnl, "pattern")) break; /* only patterns are followed */
+        off = o2;
+        content = c2;
+    }
+    if (coff < 0) return 0; /* no content: not a paint */
+    int units_obb = !attr_is(&P, "patternUnits", "userSpaceOnUse"), content_obb = attr_is(&P, "patternContentUnits", "objectBoundingBox");
+    float vb[4], bw = bb[2] - bb[0], bh = bb[3] - bb[1];
+    int hv = viewbox_of(&P, vb);
+    if (hv < 0) return 0; /* an empty viewBox disables it */
+    if ((units_obb || (content_obb && hv == 0)) && !(bw > 0 && bh > 0)) return 0;
+    float rw = units_obb ? 1 : s->vb[2], rh = units_obb ? 1 : s->vb[3];
+    float tx = attr_len(&P, "x", rw, 0), ty = attr_len(&P, "y", rh, 0), tw = attr_len(&P, "width", rw, 0), th = attr_len(&P, "height", rh, 0);
+    if (units_obb) {
+        tx = bb[0] + tx * bw;
+        ty = bb[1] + ty * bh;
+        tw *= bw;
+        th *= bh;
+    }
+    if (!(tw > 0 && th > 0 && tw < 1e30f && th < 1e30f)) return 0;
+    float C[6], PT[6], Tm[6] = {1, 0, 0, 1, tx, ty};
+    mat_id(C);
+    if (hv > 0) {
+        int al, sl;
+        par_of(&P, &al, &sl);
+        fit_box(vb, al, sl, 0, 0, tw, th, C);
+    } else if (content_obb) {
+        C[0] = bw;
+        C[3] = bh;
+    }
+    mat_id(PT);
+    const xattr *pa = attr(&P, "patternTransform");
+    if (pa && !parse_transform(pa->v, pa->v + pa->vl, PT)) mat_id(PT);
+    memset(out, 0, sizeof *out);
+    b1u_mat_mul(Tm, PT, out->gm);
+    b1u_mat_mul(out->gm, st->ctm, out->gm); /* tile space -> root */
+    float inv[6];
+    if (!b1u_mat_inv(out->gm, inv)) return 1; /* a singular transform: nothing painted */
+    int pi = -1;
+    for (int i = 0; i < s->npat && pi < 0; i++) {
+        const patr *r = &s->pat[i];
+        if (r->off == coff && r->tw == tw && r->th == th && !memcmp(r->C, C, sizeof C)) pi = i;
+    }
+    if (pi < 0) {
+        if (X->patterns >= PAT_MAX_WALKS || !ref_push(X, coff)) return 0; /* too many, or inside its own content: the fallback */
+        X->patterns++;
+        /* the shape being painted keeps its path: its content draws with scratch of its own */
+        pcmd *sloc = X->loc;
+        unsigned char *sfl = X->lflag;
+        int snl = X->nloc, scl = X->caploc, scf = X->caplflag, sai = X->arc_inner, sdep = X->pdepth;
+        const float *sbo = X->bbox_over;
+        float semb = X->emb;
+        X->loc = NULL;
+        X->lflag = NULL;
+        X->nloc = X->caploc = X->caplflag = X->arc_inner = 0;
+        X->bbox_over = NULL;
+        X->emb = 0;
+        int k = push_item(X, IT_SKIP, 0), i0 = s->nit;
+        if (k >= 0) {
+            style root, cs;
+            inherited_style(X, coff, &root);
+            element_style(X, &ct, &root, &cs); /* the pattern's own properties pass to its content */
+            memcpy(cs.ctm, C, sizeof C);
+            cs.op_own = 1;
+            cs.display_none = 0;
+            walk_children(X, cp, &cs, sdep + 1);
+        }
+        free(X->loc);
+        free(X->lflag);
+        X->loc = sloc;
+        X->lflag = sfl;
+        X->nloc = snl;
+        X->caploc = scl;
+        X->caplflag = scf;
+        X->arc_inner = sai;
+        X->pdepth = sdep;
+        X->bbox_over = sbo;
+        X->emb = semb;
+        X->nrefs--;
+        if (X->failed || k < 0) return 1;
+        s->it[k].idx = s->nit;
+        if (s->nit == i0) { /* nothing drawn: a transparent tile */
+            s->nit = k;
+            return 1;
+        }
+        if (grow((void **)&s->pat, &s->cappat, s->npat + 1, sizeof(patr))) {
+            X->failed = 1;
+            return 1;
+        }
+        pi = s->npat++;
+        patr *r = &s->pat[pi];
+        r->off = coff;
+        memcpy(r->C, C, sizeof C);
+        r->tw = tw;
+        r->th = th;
+        r->i0 = i0;
+        r->i1 = s->nit;
+    }
+    out->kind = PAINT_PAT;
+    out->grad = pi;
+    out->c[3] = 1;
+    return 1;
+}
+
 /* one element whose start tag was just read (t), its content starting at p; returns the
  * position after the element */
 static const char *walk_element(pctx *X, const xtag *t, const char *p, const style *parent, int depth, const float *extra) {
@@ -2924,13 +3565,15 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
     local_name(&ln, &lnl);
 #define SKIP() (t->selfclose ? p : skip_subtree(p, X->end))
     if (depth > MAX_DEPTH || X->failed) return SKIP();
+    X->pdepth = depth;
     /* never drawn in place */
     if (name_is(ln, lnl, "defs") || name_is(ln, lnl, "symbol") || name_is(ln, lnl, "linearGradient") || name_is(ln, lnl, "radialGradient") ||
         name_is(ln, lnl, "style") || name_is(ln, lnl, "title") || name_is(ln, lnl, "desc") || name_is(ln, lnl, "metadata") ||
         name_is(ln, lnl, "script") || name_is(ln, lnl, "marker") || name_is(ln, lnl, "clipPath") || name_is(ln, lnl, "mask") ||
         name_is(ln, lnl, "filter"))
         return SKIP();
-    if (name_is(ln, lnl, "image") || name_is(ln, lnl, "pattern") || name_is(ln, lnl, "foreignObject")) {
+    if (name_is(ln, lnl, "pattern")) return SKIP(); /* a paint, never drawn in place */
+    if (name_is(ln, lnl, "image") || name_is(ln, lnl, "foreignObject")) {
         note_skip(X->s, ln, lnl);
         return SKIP();
     }
@@ -2962,13 +3605,23 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
 #define SKIP() (t->selfclose ? p : skip_subtree(p, X->end))
     style st = *stp;
     if (name_is(ln, lnl, "g") || name_is(ln, lnl, "a") || name_is(ln, lnl, "switch") || name_is(ln, lnl, "svg")) {
-        if (name_is(ln, lnl, "svg") && depth > 0) { /* a nested viewport */
+        float vr[4], vm[6];
+        int vc = -1;
+        if (name_is(ln, lnl, "svg") && depth > 0) { /* a nested viewport, clipped unless overflow is visible */
             float rw = X->s->vb[2], rh = X->s->vb[3], M[6];
-            viewport_tf(t, attr_len(t, "x", rw, 0), attr_len(t, "y", rh, 0), attr_len(t, "width", rw, rw), attr_len(t, "height", rh, rh), M);
+            vr[0] = attr_len(t, "x", rw, 0);
+            vr[1] = attr_len(t, "y", rh, 0);
+            vr[2] = attr_len(t, "width", rw, rw);
+            vr[3] = attr_len(t, "height", rh, rh);
+            if (vr[2] <= 0 || vr[3] <= 0 || !viewport_tf(t, vr[0], vr[1], vr[2], vr[3], M)) return SKIP();
+            memcpy(vm, st.ctm, sizeof vm);
             b1u_mat_mul(M, st.ctm, st.ctm);
+            if (!st.overflow_vis && !t->selfclose) vc = vclip_begin(X);
         }
         if (t->selfclose) return p;
-        return walk_children(X, p, &st, depth + 1);
+        const char *r = walk_children(X, p, &st, depth + 1);
+        if (vc >= 0) vclip_end(X, vc, vr, vm);
+        return r;
     }
     if (is_use) {
         const char *h = href_of(t);
@@ -2987,13 +3640,17 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
                     const char *rn = rt.name;
                     int rnl = rt.nl;
                     local_name(&rn, &rnl);
-                    if (name_is(rn, rnl, "symbol")) {
-                        float M[6];
-                        viewport_tf(&rt, 0, 0, attr_len(t, "width", rw, rw), attr_len(t, "height", rh, rh), M);
+                    if (name_is(rn, rnl, "symbol")) { /* a viewport, clipped unless overflow is visible */
+                        float M[6], vm[6], vr[4] = {0, 0, attr_len(t, "width", rw, rw), attr_len(t, "height", rh, rh)};
                         style ss;
                         element_style(X, &rt, &st, &ss);
-                        b1u_mat_mul(M, ss.ctm, ss.ctm);
-                        if (!rt.selfclose) walk_children(X, rp, &ss, depth + 1);
+                        if (!rt.selfclose && vr[2] > 0 && vr[3] > 0 && viewport_tf(&rt, 0, 0, vr[2], vr[3], M)) {
+                            memcpy(vm, ss.ctm, sizeof vm);
+                            b1u_mat_mul(M, ss.ctm, ss.ctm);
+                            int vc = ss.overflow_vis ? -1 : vclip_begin(X);
+                            walk_children(X, rp, &ss, depth + 1);
+                            if (vc >= 0) vclip_end(X, vc, vr, vm);
+                        }
                     } else {
                         style us = st; /* the referenced element inherits from <use> */
                         us.op_parent *= us.op_own;
@@ -3011,7 +3668,20 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
     }
     if (name_is(ln, lnl, "text")) return walk_text(X, t, p, &st, depth);
     if (element_geometry(X, t, ln, lnl)) {
+        const xattr *pl = attr(t, "pathLength");
+        if (pl && st.ndash) { /* the dashes measure the path as if it were pathLength long */
+            float L;
+            const char *q = skip_wsc(pl->v, pl->v + pl->vl);
+            if (parse_float(q, pl->v + pl->vl, &L) != q && L > 0) {
+                float k = path_len(X->loc, X->nloc) / L;
+                for (int i = 0; i < st.ndash; i++) st.dash[i] *= k;
+                st.dash_off *= k;
+            }
+        }
         add_shape(X, &st);
+        if (!X->in_clip && (st.mk[0][0] || st.mk[1][0] || st.mk[2][0]) &&
+            (name_is(ln, lnl, "path") || name_is(ln, lnl, "line") || name_is(ln, lnl, "polyline") || name_is(ln, lnl, "polygon")))
+            draw_markers(X, &st, depth);
         return SKIP();
     }
     /* unknown elements: draw their children as a group would */
@@ -3333,6 +4003,9 @@ b1u_svg *b1u_svg_parse(const char *text, size_t n, char *err, size_t errn) {
     }
     s->width = okw && w > 0 ? w : s->vb[2];
     s->height = okh && h > 0 ? h : s->vb[3];
+    s->par_al = 5;
+    s->par_sl = 0;
+    if (okv) par_of(&t, &s->par_al, &s->par_sl);
     first_pass(&X);
     style root;
     style_root(&root);
@@ -3341,6 +4014,8 @@ b1u_svg *b1u_svg_parse(const char *text, size_t n, char *err, size_t errn) {
     free(X.css);
     free(X.ids);
     free(X.loc);
+    free(X.lflag);
+    free(X.isc);
     if (X.failed) {
         if (err) snprintf(err, errn, "svg: out of memory");
         b1u_svg_free(s);
@@ -3385,6 +4060,7 @@ void b1u_svg_free(b1u_svg *s) {
     free(s->gr);
     for (int i = 0; i < s->nfx; i++) free(s->fx[i].p);
     free(s->fx);
+    free(s->pat);
     free(s);
 }
 
@@ -3404,11 +4080,9 @@ void b1u_svg_stats(const b1u_svg *s, b1u_svg_info *info) {
 void b1u_svg_fit(const b1u_svg *s, int w, int h, int slice, float m[6]) {
     mat_id(m);
     if (!s || w <= 0 || h <= 0) return;
-    float sx = (float)w / s->vb[2], sy = (float)h / s->vb[3];
-    float sc = slice ? fmaxf(sx, sy) : fminf(sx, sy);
-    m[0] = m[3] = sc;
-    m[4] = ((float)w - s->vb[2] * sc) * 0.5f - s->vb[0] * sc;
-    m[5] = ((float)h - s->vb[3] * sc) * 0.5f - s->vb[1] * sc;
+    int al = s->par_al, sl = s->par_sl || slice;
+    if (slice && !al) al = 5; /* filling was asked for: keep the proportions */
+    fit_box(s->vb, al, sl, 0, 0, (float)w, (float)h, m);
 }
 
 /* ------------------------------------------------------------------ geometry for drawing */
@@ -3541,7 +4215,26 @@ typedef struct {
     int xa, xb, ya, yb; /* the rectangle drawn: columns [xa, xb), rows [ya, yb) */
     int capw;           /* the row arrays hold capw + 2 */
     int cw, chh;        /* the canvas size */
+    struct tcache *tc;  /* pattern tiles, shared by the bands of one render */
 } rctx;
+
+/* a pattern's tile rasterized at one scale: premultiplied 8-bit RGBA, as Skia keeps it */
+typedef struct ptile {
+    int pi, bw, bh;
+    float ex, ey; /* pixels per tile unit */
+    uint8_t *px;  /* NULL when it could not be drawn */
+    int ready;
+    struct ptile *next;
+} ptile;
+
+#define TILE_CACHE_BYTES ((size_t)256 << 20)
+
+typedef struct tcache {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    ptile *head;
+    size_t bytes;
+} tcache;
 
 /* how far beyond the canvas a filter reads (a bound on its buffers) */
 #define FX_OUTSIDE 256
@@ -3621,8 +4314,9 @@ typedef struct {
     const b1u_svg *s;
     const paint *pt;
     float amul;
-    float inv[6]; /* canvas -> gradient space */
+    float inv[6]; /* canvas -> gradient space, or (a pattern) tile pixels */
     const target *T;
+    const ptile *tile;
 } painter;
 
 static float spread_t(float t, int sp) {
@@ -3654,10 +4348,42 @@ static void grad_color(const grad *g, float t, float c[4]) {
     memcpy(c, g->stops[g->nstop - 1].c, 4 * sizeof(float));
 }
 
+/* a repeated tile, sampled bilinearly between pixel centres (as Skia's bitmap shader does) */
+static void tile_at(const ptile *t, float u, float v, float c[4]) {
+    u -= 0.5f;
+    v -= 0.5f;
+    u -= floorf(u / (float)t->bw) * (float)t->bw;
+    v -= floorf(v / (float)t->bh) * (float)t->bh;
+    if (!(u >= 0 && u < (float)t->bw)) u = 0; /* rounding at the wrap, or no number */
+    if (!(v >= 0 && v < (float)t->bh)) v = 0;
+    float fu = floorf(u), fv = floorf(v), ax = u - fu, ay = v - fv;
+    int x0 = (int)fu, y0 = (int)fv;
+    if (x0 >= t->bw) x0 = t->bw - 1;
+    if (y0 >= t->bh) y0 = t->bh - 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    int x1 = x0 + 1 < t->bw ? x0 + 1 : 0, y1 = y0 + 1 < t->bh ? y0 + 1 : 0;
+    const uint8_t *a = t->px + ((size_t)y0 * (size_t)t->bw + (size_t)x0) * 4, *b = t->px + ((size_t)y0 * (size_t)t->bw + (size_t)x1) * 4;
+    const uint8_t *d = t->px + ((size_t)y1 * (size_t)t->bw + (size_t)x0) * 4, *e = t->px + ((size_t)y1 * (size_t)t->bw + (size_t)x1) * 4;
+    float pm[4];
+    for (int k = 0; k < 4; k++) {
+        float top = (float)a[k] + ((float)b[k] - (float)a[k]) * ax, bot = (float)d[k] + ((float)e[k] - (float)d[k]) * ax;
+        pm[k] = (top + (bot - top) * ay) * (1.0f / 255.0f);
+    }
+    c[3] = pm[3];
+    for (int k = 0; k < 3; k++) c[k] = pm[3] > 0 ? fminf(pm[k] / pm[3], 1.0f) : 0;
+}
+
 static void paint_at(const painter *Pn, float x, float y, float c[4]) {
     const paint *p = Pn->pt;
     if (p->kind == PAINT_COLOR) {
         memcpy(c, p->c, 4 * sizeof(float));
+        return;
+    }
+    if (p->kind == PAINT_PAT) {
+        float u, v;
+        mat_apply(Pn->inv, x, y, &u, &v);
+        tile_at(Pn->tile, u, v, c);
         return;
     }
     const grad *g = &Pn->s->g[p->grad];
@@ -4040,6 +4766,103 @@ static void embolden_edges(rctx *R, float hw) {
     }
 }
 
+static float *render_offscreen(rctx *R, const b1u_svg *s, int i0, int i1, const int r[4], const float m[6]);
+
+/* the tile size in pixels for a pattern paint under m (tile space -> canvas): the tile
+ * scaled by the length of each of its axes on the canvas, at most 2048 x 2048 pixels in
+ * area, rounded up to whole pixels (Skia's picture shader) */
+static int tile_dims(const b1u_svg *s, const paint *pt, const float m[6], int *bw, int *bh, float *ex, float *ey) {
+    const patr *r = &s->pat[pt->grad];
+    float G[6];
+    b1u_mat_mul(pt->gm, m, G);
+    double w = (double)r->tw * hypot(G[0], G[1]), h = (double)r->th * hypot(G[2], G[3]), area = w * h;
+    if (!(w > 0 && h > 0 && area < 1e300)) return 0;
+    if (area > 2048.0 * 2048.0) {
+        double k = sqrt(2048.0 * 2048.0 / area);
+        w *= k;
+        h *= k;
+    }
+    w = ceil(w * (1 - 1e-5)); /* a size a rounding error above a whole number is that number */
+    h = ceil(h * (1 - 1e-5));
+    if (w > 4194304.0 || h > 4194304.0) return 0;
+    *bw = (int)w;
+    *bh = (int)h;
+    *ex = (float)(w / (double)r->tw);
+    *ey = (float)(h / (double)r->th);
+    return 1;
+}
+
+/* draw a tile: its content offscreen at scale (ex, ey), kept as premultiplied bytes */
+static void tile_draw(rctx *R, const b1u_svg *s, ptile *t) {
+    const patr *r = &s->pat[t->pi];
+    int rect[4] = {0, 0, t->bw, t->bh};
+    float M[6] = {t->ex, 0, 0, t->ey, 0, 0};
+    size_t n = (size_t)t->bw * (size_t)t->bh;
+    int cw = R->cw, chh = R->chh; /* the tile is the canvas its filters see */
+    R->cw = t->bw;
+    R->chh = t->bh;
+    float *buf = render_offscreen(R, s, r->i0, r->i1, rect, M);
+    R->cw = cw;
+    R->chh = chh;
+    t->px = buf ? malloc(n * 4) : NULL;
+    if (t->px)
+        for (size_t i = 0; i < n * 4; i++) {
+            float v = buf[i] * 255.0f + 0.5f;
+            t->px[i] = (uint8_t)(v <= 0 ? 0 : v >= 255 ? 255 : (int)v);
+        }
+    free(buf);
+}
+
+/* the tile a pattern paint needs under m: from the cache, drawn by whichever band asks
+ * first (the others wait for it), or, when the cache is full, drawn for the caller alone
+ * (*own). The tile is the same whichever band draws it. */
+static const ptile *tile_get(rctx *R, const b1u_svg *s, const paint *pt, const float m[6], ptile **own) {
+    int bw, bh;
+    float ex, ey;
+    tcache *C = R->tc;
+    if (!C || !tile_dims(s, pt, m, &bw, &bh, &ex, &ey)) return NULL;
+    size_t bytes = (size_t)bw * (size_t)bh * 4;
+    pthread_mutex_lock(&C->mu);
+    ptile *t;
+    for (;;) {
+        for (t = C->head; t; t = t->next)
+            if (t->pi == pt->grad && t->bw == bw && t->bh == bh && t->ex == ex && t->ey == ey) break;
+        if (!t || t->ready) break;
+        pthread_cond_wait(&C->cv, &C->mu);
+    }
+    if (t) {
+        pthread_mutex_unlock(&C->mu);
+        return t;
+    }
+    int shared = C->bytes + bytes <= TILE_CACHE_BYTES;
+    t = calloc(1, sizeof *t);
+    if (!t) {
+        pthread_mutex_unlock(&C->mu);
+        return NULL;
+    }
+    t->pi = pt->grad;
+    t->bw = bw;
+    t->bh = bh;
+    t->ex = ex;
+    t->ey = ey;
+    if (shared) {
+        C->bytes += bytes;
+        t->next = C->head;
+        C->head = t;
+    }
+    pthread_mutex_unlock(&C->mu);
+    tile_draw(R, s, t);
+    if (!shared) {
+        *own = t;
+        return t;
+    }
+    pthread_mutex_lock(&C->mu);
+    t->ready = 1;
+    pthread_cond_broadcast(&C->cv);
+    pthread_mutex_unlock(&C->mu);
+    return t;
+}
+
 static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
     float msc = mat_scale(m);
     { /* skip shapes outside the target */
@@ -4054,16 +4877,33 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
         }
         if (x1 < (float)T->x0 || x0 > (float)T->x1 || y1 < (float)T->y0 || y0 > (float)T->y1) return;
     }
+    const ptile *tiles[2] = {NULL, NULL};
+    ptile *own[2] = {NULL, NULL}; /* drawn for this shape alone (the cache is full) */
+    for (int pass = 0; pass < 2; pass++) {
+        const paint *pt = pass ? &sh->stroke : &sh->fill;
+        if (pt->kind == PAINT_PAT && (pass ? sh->stroke_a : sh->fill_a) * opacity > 0 && (pass ? sh->sw > 0 : 1))
+            tiles[pass] = tile_get(R, s, pt, m, &own[pass]);
+    }
     flatten_shape(s, sh, m, &R->fillp);
     for (int pass = 0; pass < 2; pass++) {
         const paint *pt = pass ? &sh->stroke : &sh->fill;
         float amul = (pass ? sh->stroke_a : sh->fill_a) * opacity;
         if (pt->kind == PAINT_NONE || amul <= 0) continue;
-        painter Pn = {s, pt, amul, {1, 0, 0, 1, 0, 0}, T};
+        painter Pn = {s, pt, amul, {1, 0, 0, 1, 0, 0}, T, tiles[pass]};
         if (pt->kind == PAINT_GRAD) {
             float G[6];
             b1u_mat_mul(pt->gm, m, G);
             if (!b1u_mat_inv(G, Pn.inv)) continue;
+        }
+        if (pt->kind == PAINT_PAT) {
+            const ptile *tl = tiles[pass];
+            float G[6], I[6], S[6] = {0, 0, 0, 0, 0, 0};
+            if (!tl || !tl->px) continue;
+            b1u_mat_mul(pt->gm, m, G);
+            if (!b1u_mat_inv(G, I)) continue;
+            S[0] = tl->ex;
+            S[3] = tl->ey;
+            b1u_mat_mul(I, S, Pn.inv); /* canvas -> tile space -> tile pixels */
         }
         R->ne = 0;
         if (!pass) {
@@ -4092,6 +4932,11 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
         edges_from_poly(R, &R->strokep);
         fill_edges(R, 0, &Pn);
     }
+    for (int k = 0; k < 2; k++)
+        if (own[k]) {
+            free(own[k]->px);
+            free(own[k]);
+        }
 }
 
 static int render_items(rctx *R, const b1u_svg *s, int i0, int i1, const target *T, const float m[6], float opacity);
@@ -4288,11 +5133,12 @@ static int render_items(rctx *R, const b1u_svg *s, int i0, int i1, const target 
 }
 
 /* every item, in order, over rows [ya, yb) */
-static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, const float m[6], float opacity, int ya, int yb) {
+static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, const float m[6], float opacity, int ya, int yb, tcache *tc) {
     rctx R;
     memset(&R, 0, sizeof R);
     R.cw = W;
     R.chh = H;
+    R.tc = tc;
     R.ya = ya;
     R.yb = yb;
     int rc = rctx_cols(&R, 0, W);
@@ -4322,12 +5168,23 @@ typedef struct {
     int W, H, ch, ya, yb, rc;
     const float *m;
     float opacity;
+    tcache *tc;
 } band_job;
 
 static void *band_main(void *arg) {
     band_job *j = arg;
-    j->rc = render_band(j->s, j->px, j->W, j->H, j->ch, j->m, j->opacity, j->ya, j->yb);
+    j->rc = render_band(j->s, j->px, j->W, j->H, j->ch, j->m, j->opacity, j->ya, j->yb, j->tc);
     return NULL;
+}
+
+static void tcache_free(tcache *C) {
+    for (ptile *t = C->head, *n; t; t = n) {
+        n = t->next;
+        free(t->px);
+        free(t);
+    }
+    pthread_mutex_destroy(&C->mu);
+    pthread_cond_destroy(&C->cv);
 }
 
 /* bands of rows on threads; each pixel is computed the same way whatever the split, so
@@ -4353,21 +5210,33 @@ static int render_any(const b1u_svg *s, uint8_t *px, int W, int H, int ch, const
         if (reach > 16 && nt > H / (2 * reach)) nt = H / (2 * reach);
         if (nt < 1) nt = 1;
     }
-    if (nt <= 1) return render_band(s, px, W, H, ch, m, opacity, 0, H);
-    band_job J[16];
-    pthread_t th[16];
-    int started[16] = {0}, rc = 0;
-    for (int i = 0; i < nt; i++) {
-        J[i] = (band_job){s, px, W, H, ch, H * i / nt, H * (i + 1) / nt, 0, m, opacity};
-        started[i] = i > 0 && !pthread_create(&th[i], NULL, band_main, &J[i]);
+    tcache TC, *tc = NULL;
+    if (s->npat) {
+        memset(&TC, 0, sizeof TC);
+        pthread_mutex_init(&TC.mu, NULL);
+        pthread_cond_init(&TC.cv, NULL);
+        tc = &TC;
     }
-    band_main(&J[0]);
-    for (int i = 1; i < nt; i++) {
-        if (started[i]) pthread_join(th[i], NULL);
-        else band_main(&J[i]);
-        rc |= J[i].rc;
+    int rc = 0;
+    if (nt <= 1) rc = render_band(s, px, W, H, ch, m, opacity, 0, H, tc);
+    else {
+        band_job J[16];
+        pthread_t th[16];
+        int started[16] = {0};
+        for (int i = 0; i < nt; i++) {
+            J[i] = (band_job){s, px, W, H, ch, H * i / nt, H * (i + 1) / nt, 0, m, opacity, tc};
+            started[i] = i > 0 && !pthread_create(&th[i], NULL, band_main, &J[i]);
+        }
+        band_main(&J[0]);
+        for (int i = 1; i < nt; i++) {
+            if (started[i]) pthread_join(th[i], NULL);
+            else band_main(&J[i]);
+            rc |= J[i].rc;
+        }
+        rc |= J[0].rc;
     }
-    return rc | J[0].rc;
+    if (tc) tcache_free(tc);
+    return rc;
 }
 
 int b1u_svg_render(const b1u_svg *s, uint8_t *rgb, int w, int h, const float m[6], float opacity) {

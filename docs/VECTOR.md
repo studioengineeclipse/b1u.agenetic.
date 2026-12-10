@@ -137,13 +137,34 @@ From scratch in C, like B1U's codecs. It supports the following:
   simple selectors (`tag`, `.class`, `#id`, combinations; rules apply in document order),
   presentation attributes and `style=""`, and transforms. Nested `<svg>`, `<use>` and
   `<symbol>`.
+- **Viewports.** A nested `<svg>` and a `<symbol>` drawn through `<use>` clip to their
+  viewport unless `overflow` is `visible` or `auto`. `preserveAspectRatio` (the nine
+  alignments, `meet`, `slice` and `none`) applies on the root, nested `<svg>`, `<symbol>`,
+  `<marker>` and `<pattern>`. A zero-size viewBox, width or height draws nothing.
 - **Shapes.** Every path command, arcs included. `rect` (rounded), `circle`, `ellipse`,
   `line`, `polyline`, `polygon`.
 - **Paint.** Linear and radial gradients: focal points, `href` chains, both unit systems,
   `pad`/`reflect`/`repeat` and `gradientTransform`. Also `currentColor`, the CSS named
   colours, `rgb()`/`rgba()`, `#rgb`/`#rrggbb`/`#rrggbbaa`, and the opacity properties.
 - **Strokes.** Miter, round and bevel joins with the miter limit, butt/round/square caps,
-  and dash arrays with offsets. A closed path's last dash joins its first.
+  and dash arrays with offsets. A closed path's last dash joins its first. `pathLength`
+  scales the dashes and their offset.
+- **Markers.** `marker-start`, `marker-mid`, `marker-end` and the `marker` shorthand on
+  paths, lines, polylines and polygons. There is one vertex per path command (an arc is
+  one), as in Blink. Closing a subpath bisects its closing segment with its first, and an
+  exact reversal turns left, as Chromium does. Also supported: `orient` (`auto`,
+  `auto-start-reverse`, or an angle in deg, rad, grad or turn), `markerUnits`,
+  `refX`/`refY` (with the SVG 2 keywords), the viewBox, and clipping to the marker
+  viewport.
+- **Patterns.** `<pattern>` as a fill or a stroke. Supported: both unit systems for the
+  tile and for its content, `viewBox` with `preserveAspectRatio`, `patternTransform`, and
+  `href` chains. Attributes come from the first pattern in the chain that has them, and
+  content from the first with child elements, as in Blink. Patterns can nest. A pattern
+  that cannot paint (no content, a zero tile, or used inside its own content) gives way to
+  the paint's fallback colour, as in Chromium. The tile is rasterized at the device scale
+  (rounded up to whole pixels, at most 2048² in area), as Skia's picture shader does.
+  Each tile is drawn once per render, shared by the bands, and repeated with bilinear
+  sampling.
 - **Compositing groups.** `opacity` on a group, or on a shape with both a fill and a
   stroke, draws the content offscreen first, so overlaps do not darken. A group with one
   single-paint shape folds its opacity into that shape instead, with the same result.
@@ -174,7 +195,7 @@ browsers use for every deviation). Every other filter is computed per pixel. Ban
 kept at least twice a filter's reach tall, so a large blur does not repeat most of its
 work in every band.
 
-**Not drawn**, but counted and named in the reader's stats: `image`, `pattern`,
+**Not drawn**, but counted and named in the reader's stats: `image`,
 `foreignObject`, `textPath`, `tref`, and the filter primitives `feImage`,
 `feConvolveMatrix` and the two lighting filters. Those primitives pass their input
 through unchanged. None of them are in Unlimited-SVG's filter vocabulary, which is blur,
@@ -185,7 +206,7 @@ is reported as not drawn only on a machine with no readable font.
 Morphology radii are capped at 128 pixels and turbulence at 24 octaves. Under a rotation,
 filter regions, mask regions and primitive subregions use their axis-aligned bounds.
 
-**Accuracy.** Measured against Chromium (headless, via Playwright) on eleven feature
+**Accuracy.** Measured against Chromium (headless, via Playwright) on fifteen feature
 sheets:
 
 | Sheet | Mean diff (of 255) | Pixels off by more than 64 |
@@ -201,6 +222,10 @@ sheets:
 | blurs and a drop shadow | 0.18 | 0.000% |
 | colour filters, morphology, turbulence | 0.61 | 0.078% |
 | all of it nested, rotated, tiled, displaced | 0.71 | 0.455% |
+| viewports, preserveAspectRatio, symbols | 0.09 | 0.000% |
+| markers | 0.19 | 0.003% |
+| patterns | 0.29 | 0.032% |
+| patterns: chains, fallbacks, masks, filters, text | 0.19 | 0.000% |
 
 - Most differences are at anti-aliased edges, or at the ends of dashes on curves, where
   dash lengths are measured along the flattened curve.
@@ -208,9 +233,22 @@ sheets:
 - The largest component-transfer differences are in the darkest linear-light values.
   B1U keeps filter results in floats. Chromium most likely keeps them in 8 bits; that is
   an inference from the numbers, not checked in its source.
-- The last sheet's outliers are in `feDisplacementMap`, where a displacement of one
-  pixel more or less moves a sharp line. Rounding to the nearest pixel matched Chromium
-  best of the rules tried; the rest is probably its 8-bit map (again an inference).
+- The outliers on the nested, rotated and displaced sheet are in `feDisplacementMap`,
+  where a displacement of one pixel more or less moves a sharp line. Rounding to the
+  nearest pixel matched Chromium best of the rules tried; the rest is probably its 8-bit
+  map (again an inference).
+- A pattern tile draws the same pixels as its content drawn directly, to within 1 of 255,
+  in B1U as in Chromium. The pattern sheets' differences are the edges of the shapes
+  inside the tiles.
+- The pattern sheet drawn at 1.5× measures 0.15, and at 0.65× it measures 1.02. Two
+  things make up most of the 0.65× figure:
+  - Chromium draws strokes thinner than a device pixel as 1-pixel hairlines with reduced
+    alpha (Skia's hairline rule). B1U draws their true width.
+  - A rotated tile 13 pixels wide: Chromium's float arithmetic comes to a hair over 13
+    and rounds up to 14. B1U takes a size within 1e-5 of a whole number as that number.
+    Forcing 14 pixels matched Chromium to a mean of 0.09, so that cause is confirmed.
+    Which way the rounding falls depends on the last bit of each matrix entry, so B1U
+    does not try to copy it.
 
 **Speed.** 6,000 curved filled shapes, best of three runs:
 
@@ -327,7 +365,15 @@ setting.
   - text, with two fonts the test writes itself (so every machine sees the same ones): glyph
     edges, kerning, anchors, tspans, spacing, `textLength`, baselines, underline, synthetic
     bold and italic, text as a clip path, missing glyphs, fallback by coverage, and the same
-    bytes on 1 and 7 threads.
+    bytes on 1 and 7 threads;
+  - viewports: clipping, `overflow`, the `preserveAspectRatio` alignments, `symbol`, and a
+    zero viewBox;
+  - markers: placement on the vertices, `orient` with `auto-start-reverse`, and stroke-width
+    units;
+  - patterns: both unit systems, a viewBox, `patternTransform`, `href` chains, a pattern on
+    a stroke, fallbacks, a cyclic pattern, tile coverage at 10×, and the same bytes on 1 and
+    5 threads;
+  - `pathLength` dashes.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.
@@ -336,5 +382,6 @@ setting.
   - the viewBox crop;
   - the repair of outputs cut off by the token limit.
 - `tests/integration.sh` covers the CLI: `svg`, `render`/`video`/`animate` of scenes,
-  `ffprobe` on the AVI, and text with the machine's fonts (1 thread = 4 threads, and text
-  reported as not drawn when there are no fonts).
+  `ffprobe` on the AVI, text with the machine's fonts (1 thread = 4 threads, and text
+  reported as not drawn when there are no fonts), and patterns, markers and a symbol
+  (1 thread = 4 threads, nothing reported as not drawn).

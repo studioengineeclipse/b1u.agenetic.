@@ -2516,6 +2516,169 @@ static void test_svg_text(void) {
     }
 }
 
+/* ------------------------------------------------------------------ svg structure */
+#define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
+static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
+static int svg_w(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] > 247; }
+
+static void test_svg_structure(void) {
+    section("svg structure: viewports, markers, patterns, pathLength");
+    /* a nested <svg> clips to its viewport unless overflow is visible */
+    uint8_t *px = svg_draw(SV(60, 60, "<svg x='10' y='10' width='20' height='20'><rect width='40' height='40'/></svg>"), 60, 60);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 60, 60, 0) - 400) < 0.1, "nested svg clipped to 20x20: ink %.2f", svg_ink(px, 60, 60, 0));
+        free(px);
+    }
+    px = svg_draw(SV(60, 60, "<svg x='10' y='10' width='20' height='20' overflow='visible'><rect width='40' height='40'/></svg>"), 60, 60);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 60, 60, 0) - 1600) < 0.1, "overflow visible draws all 40x40: ink %.2f", svg_ink(px, 60, 60, 0));
+        free(px);
+    }
+    /* preserveAspectRatio: a 10x10 viewBox in a 40x20 viewport */
+    const char *par[4] = {"xMinYMin", "xMaxYMax meet", "none", "xMidYMid slice"};
+    for (int k = 0; k < 4; k++) {
+        char buf[512];
+        snprintf(buf, sizeof buf, SV(40, 20, "<svg width='40' height='20' viewBox='0 0 10 10' preserveAspectRatio='%s'><rect width='10' height='10'/></svg>"),
+                 par[k]);
+        px = svg_draw(buf, 40, 20);
+        if (!px) continue;
+        double ink = svg_ink(px, 40, 20, 0);
+        if (k == 0) CHECK(fabs(ink - 400) < 0.1 && svg_k(px, 40, 10, 10) && svg_w(px, 40, 30, 10), "xMinYMin meet: 20x20 on the left (ink %.1f)", ink);
+        if (k == 1) CHECK(fabs(ink - 400) < 0.1 && svg_w(px, 40, 10, 10) && svg_k(px, 40, 30, 10), "xMaxYMax meet: 20x20 on the right (ink %.1f)", ink);
+        if (k >= 2) CHECK(fabs(ink - 800) < 0.1, "%s fills the viewport (ink %.1f)", par[k], ink);
+        free(px);
+    }
+    /* the root's preserveAspectRatio places the drawing in the canvas */
+    b1u_svg *s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='xMaxYMid'/>");
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 40, 20, 0, m);
+        CHECK(fabsf(m[0] - 2) < 1e-6f && fabsf(m[4] - 20) < 1e-4f && fabsf(m[5]) < 1e-4f, "root xMaxYMid: scale %g at %g,%g", (double)m[0], (double)m[4],
+              (double)m[5]);
+        b1u_svg_free(s);
+    }
+    /* <symbol> through <use>: its viewBox scales, its viewport clips; a zero viewBox draws nothing */
+    px = svg_draw(SV(60, 60, "<symbol id='y' viewBox='0 0 10 10'><rect width='20' height='20'/></symbol><use href='#y' x='5' y='5' width='20' height='20'/>"
+                             "<svg x='40' y='40' width='10' height='10' viewBox='0 0 0 10'><rect width='10' height='10'/></svg>"),
+                  60, 60);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 60, 60, 0) - 400) < 0.1 && svg_k(px, 60, 6, 6) && svg_w(px, 60, 26, 6), "symbol scaled x2 and clipped to 20x20 (ink %.1f)",
+              svg_ink(px, 60, 60, 0));
+        free(px);
+    }
+    /* markers: one per vertex, at the vertex, in user units */
+    px = svg_draw(SV(60, 60, "<marker id='m' markerUnits='userSpaceOnUse' markerWidth='4' markerHeight='4' refX='2' refY='2'><rect width='4' height='4'/></marker>"
+                             "<path d='M10,10 L50,10 L50,50' fill='none' marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/>"),
+                  60, 60);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 60, 60, 0) - 48) < 0.1, "three 4x4 markers: ink %.2f", svg_ink(px, 60, 60, 0));
+        CHECK(svg_k(px, 60, 8, 8) && svg_k(px, 60, 51, 11) && svg_k(px, 60, 48, 48) && svg_w(px, 60, 12, 12), "markers sit on the vertices");
+        free(px);
+    }
+    /* orient auto turns the marker along the path; auto-start-reverse turns the start one back */
+    px = svg_draw(SV(40, 50, "<marker id='a' markerUnits='userSpaceOnUse' markerWidth='6' markerHeight='2' refY='1' orient='auto-start-reverse' overflow='visible'>"
+                             "<rect width='6' height='2'/></marker>"
+                             "<path d='M20,10 L20,40' fill='none' marker-start='url(#a)' marker-end='url(#a)'/>"),
+                  40, 50);
+    if (px) {
+        CHECK(svg_k(px, 40, 20, 44) && svg_w(px, 40, 23, 40) && svg_k(px, 40, 20, 6) && svg_w(px, 40, 20, 12), "end marker points down, start marker up");
+        free(px);
+    }
+    /* stroke-width markers scale with the stroke; markers on a shape without a stroke still draw */
+    px = svg_draw(SV(40, 40, "<marker id='w' markerWidth='2' markerHeight='2'><rect width='2' height='2'/></marker>"
+                             "<line x1='10' y1='10' x2='30' y2='10' stroke-width='3' marker-end='url(#w)'/>"),
+                  40, 40);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 40, 40, 0) - 36) < 0.1, "a 2x2 marker at stroke width 3 is 6x6: ink %.2f", svg_ink(px, 40, 40, 0));
+        free(px);
+    }
+    /* patterns: user-space tiles */
+    px = svg_draw(SV(40, 40, "<pattern id='c' width='10' height='10' patternUnits='userSpaceOnUse'><rect width='5' height='5'/></pattern>"
+                             "<rect width='40' height='40' fill='url(#c)'/>"),
+                  40, 40);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 40, 40, 0) - 400) < 0.1 && svg_k(px, 40, 2, 2) && svg_w(px, 40, 7, 7) && svg_k(px, 40, 12, 32), "checker tiles: ink %.2f",
+              svg_ink(px, 40, 40, 0));
+        free(px);
+    }
+    /* bounding-box tiles start at the box; bounding-box content scales with it */
+    px = svg_draw(SV(80, 60, "<pattern id='o' width='0.5' height='0.5'><rect width='10' height='10'/></pattern>"
+                             "<pattern id='u' width='1' height='1' patternContentUnits='objectBoundingBox'><rect width='0.5' height='0.5'/></pattern>"
+                             "<rect x='20' y='20' width='40' height='40' fill='url(#o)'/><rect width='40' height='20' fill='url(#u)'/>"),
+                  80, 60);
+    if (px) {
+        CHECK(svg_k(px, 80, 25, 25) && svg_w(px, 80, 35, 25) && svg_k(px, 80, 45, 45) && svg_w(px, 80, 55, 55), "bounding-box tiles 20x20 from 20,20");
+        CHECK(svg_k(px, 80, 5, 5) && svg_w(px, 80, 25, 5) && svg_w(px, 80, 5, 15), "bounding-box content: 20x10 of 40x20");
+        CHECK(fabs(svg_ink(px, 80, 60, 0) - 600) < 0.1, "ink 400 + 200: %.2f", svg_ink(px, 80, 60, 0));
+        free(px);
+    }
+    /* a viewBox, patternTransform, href inheritance, and a pattern on a stroke */
+    px = svg_draw(SV(100, 40, "<pattern id='v' width='20' height='20' patternUnits='userSpaceOnUse' viewBox='0 0 2 2'><rect width='1' height='1'/></pattern>"
+                              "<pattern id='base'><rect width='5' height='5'/></pattern>"
+                              "<pattern id='t' href='#base' width='10' height='10' patternUnits='userSpaceOnUse' patternTransform='translate(5 0)'/>"
+                              "<rect width='40' height='40' fill='url(#v)'/><rect x='40' width='20' height='10' fill='url(#t)'/>"
+                              "<line x1='60' y1='20' x2='100' y2='20' stroke='url(#c2)' stroke-width='10'/>"
+                              "<pattern id='c2' width='20' height='40' patternUnits='userSpaceOnUse'><rect width='10' height='40'/></pattern>"),
+                  100, 40);
+    if (px) {
+        CHECK(svg_k(px, 100, 5, 5) && svg_w(px, 100, 15, 5) && svg_k(px, 100, 25, 25), "viewBox 0 0 2 2 in a 20x20 tile: 10x10 squares");
+        CHECK(svg_w(px, 100, 42, 2) && svg_k(px, 100, 47, 2) && svg_w(px, 100, 52, 2) && svg_k(px, 100, 57, 2), "href content, own size, moved by 5");
+        CHECK(svg_k(px, 100, 65, 20) && svg_w(px, 100, 75, 20) && svg_k(px, 100, 85, 20) && svg_w(px, 100, 65, 10), "stroke painted with a pattern");
+        CHECK(fabs(svg_ink(px, 100, 40, 0) - (400 + 50 + 200)) < 0.1, "pattern ink %.2f", svg_ink(px, 100, 40, 0));
+        free(px);
+    }
+    /* no content or a zero tile: the fallback colour, or nothing; a pattern in its own content
+     * takes its fallback there */
+    px = svg_draw(SV(60, 20, "<pattern id='e' width='10' height='10' patternUnits='userSpaceOnUse'/>"
+                             "<pattern id='z' width='0' height='10' patternUnits='userSpaceOnUse'><rect width='10' height='10'/></pattern>"
+                             "<pattern id='r' width='20' height='20' patternUnits='userSpaceOnUse'><rect width='20' height='20' fill='url(#r) #ff0000'/></pattern>"
+                             "<rect width='20' height='20' fill='url(#e) #000'/><rect x='20' width='20' height='20' fill='url(#z)'/>"
+                             "<rect x='40' width='20' height='20' fill='url(#r)'/>"),
+                  60, 20);
+    if (px) {
+        const uint8_t *r = svg_px(px, 60, 50, 10);
+        CHECK(svg_k(px, 60, 10, 10) && svg_w(px, 60, 30, 10), "empty pattern: fallback colour; zero width: nothing");
+        CHECK(r[0] == 255 && r[1] == 0 && r[2] == 0, "a pattern inside its own content uses the fallback: %d,%d,%d", r[0], r[1], r[2]);
+        free(px);
+    }
+    /* tiles drawn at the device scale; the same bytes on any number of threads */
+    const char *big = SV(64, 64, "<pattern id='d' width='8' height='8' patternUnits='userSpaceOnUse' patternTransform='rotate(20)'>"
+                                 "<circle cx='4' cy='4' r='3' fill='#36c'/></pattern><rect width='64' height='64' fill='url(#d)'/>");
+    s = svg_of(big);
+    if (s) {
+        int W = 640, H = 640;
+        uint8_t *a = malloc((size_t)W * H * 3), *b = malloc((size_t)W * H * 3);
+        float m[6];
+        b1u_svg_fit(s, W, H, 0, m);
+        const char *old = getenv("B1U_SVG_THREADS");
+        char keep[16] = "";
+        if (old) snprintf(keep, sizeof keep, "%s", old);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        memset(a, 255, (size_t)W * H * 3);
+        b1u_svg_render(s, a, W, H, m, 1);
+        setenv("B1U_SVG_THREADS", "5", 1);
+        memset(b, 255, (size_t)W * H * 3);
+        b1u_svg_render(s, b, W, H, m, 1);
+        if (old) setenv("B1U_SVG_THREADS", keep, 1);
+        else unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, (size_t)W * H * 3), "pattern render: 1 thread and 5 threads give the same bytes");
+        double want = 3.14159265 * 9 / 64 * W * H, got = 0; /* ink of blue's red channel: 0x33 */
+        for (int i = 0; i < W * H; i++) got += (255 - a[3 * i]) / (255.0 - 0x33);
+        CHECK(fabs(got - want) / want < 0.01, "a circle per tile at x10: coverage %.0f vs %.0f", got, want);
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+    /* pathLength: dashes measured as if the path were that long */
+    px = svg_draw(SV(100, 40, "<line x1='10' y1='20' x2='90' y2='20' stroke='#000' stroke-width='4' pathLength='8' stroke-dasharray='1 1'/>"), 100, 40);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 100, 40, 0) - 160) < 1, "pathLength 8 of 80: dashes of 10, ink %.2f", svg_ink(px, 100, 40, 0));
+        CHECK(svg_k(px, 100, 15, 20) && svg_w(px, 100, 25, 20) && svg_k(px, 100, 35, 20), "dash, gap, dash");
+        free(px);
+    }
+}
+#undef SV
+
 static void test_svg_groups(void) {
     section("svg groups: opacity, clip paths, masks, filters");
     /* group opacity: two overlapping opaque squares at 0.5 show no darker overlap */
@@ -2825,6 +2988,7 @@ int main(void) {
     test_backview();
     test_svg();
     test_svg_groups();
+    test_svg_structure();
     test_svg_text();
     test_vscene();
     test_game();

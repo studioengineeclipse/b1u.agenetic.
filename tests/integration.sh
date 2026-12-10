@@ -255,6 +255,19 @@ if B1U_FONT_SYSTEM=0 B1U_FONT_PATH="$OUT/no-fonts" "$B" svg "$OUT/text.svg" --in
 else
     bad "text without fonts not reported"
 fi
+cat > "$OUT/struct.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><defs>
+<pattern id="p" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><circle cx="6" cy="6" r="4" fill="#36c"/></pattern>
+<marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#c33"/></marker>
+<symbol id="y" viewBox="0 0 10 10"><circle cx="5" cy="5" r="7" fill="#3a3"/></symbol></defs>
+<rect width="160" height="90" fill="#fff"/><rect x="5" y="5" width="70" height="80" fill="url(#p)" stroke="url(#p)" stroke-width="4"/>
+<path d="M90,80 L110,20 L130,80 L150,20" fill="none" stroke="#333" stroke-width="2" marker-mid="url(#a)" marker-end="url(#a)"/>
+<use href="#y" x="85" y="5" width="20" height="20"/></svg>
+SVG
+run "svg patterns, markers and a symbol on 1 thread" env B1U_SVG_THREADS=1 "$B" svg "$OUT/struct.svg" -w 640 -o "$OUT/struct1.png"
+run "the same on 4 threads" env B1U_SVG_THREADS=4 "$B" svg "$OUT/struct.svg" -w 640 -o "$OUT/struct4.png"
+if cmp -s "$OUT/struct1.png" "$OUT/struct4.png"; then ok "patterned svg: 4 threads = 1 thread, byte for byte"; else bad "patterned svg differs across threads"; fi
+if "$B" svg "$OUT/struct.svg" --info 2>&1 | grep -q "not drawn"; then bad "a pattern or marker reported as not drawn"; else ok "patterns, markers and symbols all drawn"; fi
 if command -v python3 >/dev/null 2>&1; then
     run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" -o "$OUT/traced.svg"
 fi
