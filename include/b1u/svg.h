@@ -3,15 +3,19 @@
  *
  * It draws the vector images that Unlimited-SVG traces from pictures (see `b1u vectorize`
  * and docs/VECTOR.md), and any other plain SVG, into B1U's RGB8 frames: at any size, the
- * same pixels on every run and machine (no FMA contraction, no threads, document order).
+ * same pixels on every run and machine (no FMA contraction; rows are drawn in bands on
+ * threads, with the same bytes at any thread count). Text depends on the fonts installed:
+ * the same fonts give the same pixels (B1U_FONT_PATH and B1U_FONT_SYSTEM=0 pin them).
  *
  * Supported: <svg> (viewBox, nested), <g>, <a>, <switch>, <path> (every command, arcs
  * included), <rect> (rounded), <circle>, <ellipse>, <line>, <polyline>, <polygon>, <use>,
  * <symbol>, <linearGradient> and <radialGradient> (stops, href chains, units, transform,
  * pad/reflect/repeat), <style> (type, class, id and * selectors), presentation attributes
  * and style="", every transform, fill/stroke/opacity, fill-rule, stroke joins and caps,
- * stroke-dasharray, currentColor, the CSS named colours. Not drawn (counted in
- * b1u_svg_info.skipped): text, raster images, filters, clip paths and masks.
+ * stroke-dasharray, currentColor, the CSS named colours, group opacity, <clipPath>,
+ * <mask>, <filter> (the primitives docs/VECTOR.md lists), and <text>/<tspan> drawn from the
+ * machine's fonts. Not drawn (counted in b1u_svg_info.skipped): raster images, patterns,
+ * foreignObject, textPath, tref, a few filter primitives, and text when no font is found.
  */
 #ifndef B1U_SVG_H
 #define B1U_SVG_H
@@ -29,7 +33,7 @@ typedef struct {
     int shapes;        /* drawn shapes (one per element with a visible fill or stroke) */
     int commands;      /* path commands after normalisation (moves, lines, cubics, closes) */
     int gradients;     /* gradient definitions */
-    int skipped;       /* elements not drawn: text, image, filter, clipPath, mask, ... */
+    int skipped;       /* elements not drawn: image, pattern, textPath, ... */
     char skipped_names[96]; /* the kinds skipped, comma separated */
     float viewbox[4];  /* x, y, width, height of the root viewBox */
     float width, height; /* the root's intrinsic size in px (viewBox size when not given) */

@@ -160,6 +160,8 @@ From scratch in C, like B1U's codecs. It supports the following:
   units, filter regions and primitive subregions, and `color-interpolation-filters`
   (linearRGB by default). The order is the specification's: filter, then clip, then
   mask, then opacity.
+- **Text.** `text` and `tspan` (and `a` inside text), drawn from the machine's own fonts as
+  outlines. See [Text](#text) below.
 - **Rasterization.** 16 sub-scanlines per row with exact horizontal coverage, and the
   nonzero and evenodd fill rules. Curves are flattened to within a tenth of a pixel.
   Output is sRGB over RGB or RGBA. Rows render in bands on threads, with per-shape
@@ -172,12 +174,12 @@ browsers use for every deviation). Every other filter is computed per pixel. Ban
 kept at least twice a filter's reach tall, so a large blur does not repeat most of its
 work in every band.
 
-**Not drawn**, but counted and named in the reader's stats: `text`, `image`, `pattern`,
-`foreignObject`, and the filter primitives `feImage`, `feConvolveMatrix` and the two
-lighting filters. Those primitives pass their input through unchanged. None of them are
-in Unlimited-SVG's filter vocabulary, which is blur, offset, flood, composite, merge,
-blend, colour matrix, turbulence and displacement. Text is in its vocabulary, so traced
-lettering is missing for now.
+**Not drawn**, but counted and named in the reader's stats: `image`, `pattern`,
+`foreignObject`, `textPath`, `tref`, and the filter primitives `feImage`,
+`feConvolveMatrix` and the two lighting filters. Those primitives pass their input
+through unchanged. None of them are in Unlimited-SVG's filter vocabulary, which is blur,
+offset, flood, composite, merge, blend, colour matrix, turbulence and displacement. Text
+is reported as not drawn only on a machine with no readable font.
 
 **Limits.** A filter reads at most 256 pixels beyond the canvas, which bounds its buffers.
 Morphology radii are capped at 128 pixels and turbulence at 24 octaves. Under a rotation,
@@ -217,6 +219,87 @@ sheets:
 | 960² | 0.26 s | 0.09 s |
 | 1920² | 0.81 s | 0.33 s |
 
+## Text
+
+Unlimited-SVG writes lettering as `<text>`: its vocabulary has `text`, `tspan`, the font
+properties, `text-anchor`, `textLength`, `baseline-shift`, `dominant-baseline` and
+`letter-spacing`, and tokens for the family names Arial, Times, Georgia, Impact and
+Courier, and the Chinese "Sim…" and "Song…" families.
+B1U draws it with its own font reader (`src/svg/font.c`) and lays it out the way Chromium
+does. The glyphs become ordinary filled outlines, so fills, strokes, gradients, clip paths,
+masks, filters and transforms all apply to text.
+
+**Fonts.** The reader takes TrueType (`glyf`) and OpenType CFF outlines, collections
+(`.ttc`), CID-keyed CFF (as in CJK fonts), and `cmap` formats 0, 4, 6 and 12. Every read is
+bounds-checked. It scans `$B1U_FONT_PATH` (directories, colon-separated) first, then, unless
+`B1U_FONT_SYSTEM=0`, the usual system and user font directories on Linux and macOS. The
+scan reads only each file's directory, names, style and character coverage; a face is read
+in full the first time it draws.
+
+**Choosing a face.** CSS rules: the family list in order, then the CSS weight and style
+match. Missing families take a metric-compatible substitute when there is one (Arial →
+Liberation Sans or Arimo, Times New Roman → Liberation Serif or Tinos, Courier New →
+Liberation Mono or Cousine, Calibri → Carlito, Cambria → Caladea), then a similar face
+(sans, serif, mono and CJK lists; SimHei, for example, becomes Noto Sans CJK SC, Source Han
+Sans or WenQuanYi Zen Hei, whichever is installed first in that order). The generic
+families and the default (serif) resolve as they did in Chromium on the test machine. After
+the family list comes a fixed fallback list (a sans face, a CJK face, DejaVu Sans,
+FreeSerif, the Noto symbol fonts, Symbola). A character none of those has comes from the
+face on the machine whose map covers it and whose style is closest, with Unifont last.
+
+**Layout.** Per character, as in Chromium:
+
+- `x`, `y`, `dx`, `dy` and `rotate` lists, which start new text chunks; `text-anchor` per
+  chunk.
+- White space: collapsed across tspans, newlines to spaces, and `xml:space="preserve"`.
+- Advances with kerning (GPOS `kern`, else the old `kern` table, across tspans too), and
+  standard ligatures (`liga`, `clig`, `rlig`). `letter-spacing` and `word-spacing`.
+- `textLength` with `lengthAdjust` `spacing` and `spacingAndGlyphs`, inner elements first.
+- `dominant-baseline`, `alignment-baseline` and `baseline-shift` (`sub`, `super`, lengths,
+  percentages), using Chromium's whole-pixel ascent and descent.
+- `text-decoration`: underline, overline and line-through, with Chromium's thickness and
+  placement.
+- The `font` shorthand and `font-size` keywords and units. Synthetic bold and italic
+  where the face lacks them, by Chromium's rules: bold when the face is at least 200 lighter
+  than asked (or a substitute at 500 or less for a bold request), grown by Skia's amount;
+  italic as a 0.25 slant.
+- Text inside `clipPath`, and `objectBoundingBox` paints sized to the text's box.
+
+**Accuracy.** Against Chromium on the same machine, with the same fonts:
+
+| Sheet | Mean diff (of 255) | Pixels off by more than 64 | Notes |
+| --- | --- | --- | --- |
+| fonts: Arial, Times New Roman, Georgia, Inter, WenQuanYi Zen Hei, monospace, sans-serif | 0.85 | 0.033% | Inter's contextual colon |
+| layout: anchors, lists, rotate, textLength, baselines | 0.59 | 0.049% | Chromium's baseline snapping |
+| mixed: bold, italic, CJK, synthetic styles | 0.39 | 0.002% | |
+| decorations | 0.26 and 0.05 | 0.000% | |
+| a page of 60 lines at 14 px | 3.04 | 0.000% | hinting |
+| halfwidth katakana from a fallback face | 0.18 | 0.001% | |
+
+Glyph advances and kerning match Chromium's to within 0.02 px. The page of small text
+differs most because Chromium hints glyph outlines at small sizes and B1U does not; no
+pixel there is off by more than 65.
+
+**Limits.**
+
+- No `textPath` or `tref` (counted as not drawn), no vertical writing, no bidirectional
+  (right-to-left) reordering, and no complex shaping (Arabic joining, Indic reordering).
+  Contextual alternates (`calt`) are not applied.
+- No colour glyphs: emoji come from a monochrome outline font, if the machine has one.
+- No hinting. Chromium also moves each glyph's baseline to a whole device pixel (at most
+  half a pixel); B1U keeps exact positions so text scales without jumping.
+- B1U maps Verdana to DejaVu Sans, as the author probably meant. Chromium on Linux draws it
+  in the default serif face.
+- Text depends on the fonts installed. Two machines with the same fonts draw the same
+  bytes. To pin the fonts, set `B1U_FONT_PATH` to a directory and `B1U_FONT_SYSTEM=0`.
+- Limits on hostile input: 2^20 characters and 4,096 elements per `text`, composite
+  glyphs 8 deep, and a cap on CFF charstring work. Fonts larger than 256 MB are not read.
+
+**Speed.** A page of 60 lines of 14 px text (5,100 characters, 800 × 1000) rasterizes in
+about 85 ms on one thread and 27 ms on four. The whole command, with the font scan, the
+layout and the PNG, takes 0.10 s on four threads (on this repository's 4-core test
+machine).
+
 ## How fast the model is here
 
 Measured on this machine (4 CPU cores with AMX/AVX-512 bf16, no GPU), using the model's
@@ -240,7 +323,11 @@ setting.
   - relative commands and arcs; stroke, cap and dash areas;
   - gradient midpoints; transforms, CSS class and `use`;
   - opacity; fit; matrices; hostile input;
-  - parallax zoom by depth; eased camera; fades and cross-fades; scene errors; GIF export.
+  - parallax zoom by depth; eased camera; fades and cross-fades; scene errors; GIF export;
+  - text, with two fonts the test writes itself (so every machine sees the same ones): glyph
+    edges, kerning, anchors, tspans, spacing, `textLength`, baselines, underline, synthetic
+    bold and italic, text as a clip path, missing glyphs, fallback by coverage, and the same
+    bytes on 1 and 7 threads.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.
@@ -248,5 +335,6 @@ setting.
   - the pad geometry, against PIL itself, on 47 sizes;
   - the viewBox crop;
   - the repair of outputs cut off by the token limit.
-- `tests/integration.sh` covers the CLI: `svg`, `render`/`video`/`animate` of scenes, and
-  `ffprobe` on the AVI.
+- `tests/integration.sh` covers the CLI: `svg`, `render`/`video`/`animate` of scenes,
+  `ffprobe` on the AVI, and text with the machine's fonts (1 thread = 4 threads, and text
+  reported as not drawn when there are no fonts).

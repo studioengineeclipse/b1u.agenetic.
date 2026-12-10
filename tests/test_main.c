@@ -3,6 +3,7 @@
  */
 #include <complex.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -2207,12 +2208,12 @@ static void test_svg(void) {
     /* opacity multiplies; display:none hides; text is counted as not drawn */
     b1u_svg *s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>"
                         "<g opacity='0.5'><rect width='10' height='10' fill='#000' fill-opacity='0.5'/></g>"
-                        "<rect width='10' height='10' style='display:none'/><text x='1' y='5'>hi</text></svg>");
+                        "<rect width='10' height='10' style='display:none'/><image width='1' height='1'/></svg>");
     CHECK(s, "opacity svg parses");
     if (s) {
         b1u_svg_info inf;
         b1u_svg_stats(s, &inf);
-        CHECK(inf.shapes == 1 && inf.skipped == 1 && !strcmp(inf.skipped_names, "text"), "shapes %d skipped %d (%s)", inf.shapes, inf.skipped,
+        CHECK(inf.shapes == 1 && inf.skipped == 1 && !strcmp(inf.skipped_names, "image"), "shapes %d skipped %d (%s)", inf.shapes, inf.skipped,
               inf.skipped_names);
         uint8_t p3[300];
         memset(p3, 255, sizeof p3);
@@ -2272,6 +2273,248 @@ static void put_text(const char *path, const char *txt) {
 
 /* one pixel of an RGB canvas */
 static const uint8_t *svg_px(const uint8_t *px, int w, int x, int y) { return px + ((size_t)y * (size_t)w + (size_t)x) * 3; }
+
+
+/* ------------------------------------------------------------------ svg text */
+
+/* a TrueType font built here, so the text tests see the same font on every machine:
+ * "B1U Test", 1000 units per em, ascent 800, descent 200; A is a 600 x 700 box advancing
+ * 700, B a 400 x 700 box advancing 500, x a 500 x 500 box advancing 600, space advances 250,
+ * the empty .notdef 500; the pair A B kerns by -100. "B1U Extra" is the same font with the
+ * x box at U+0416 (Zhe) instead of x, for the fallback to a face that has a character. */
+typedef struct {
+    uint8_t *d;
+    size_t n, cap;
+} tf_buf;
+static void tf_put(tf_buf *b, const void *p, size_t n) {
+    if (b->n + n > b->cap) {
+        b->cap = (b->n + n) * 2 + 64;
+        b->d = realloc(b->d, b->cap);
+    }
+    memcpy(b->d + b->n, p, n);
+    b->n += n;
+}
+static void tf_16(tf_buf *b, int v) {
+    uint8_t t[2] = {(uint8_t)(v >> 8), (uint8_t)v};
+    tf_put(b, t, 2);
+}
+static void tf_32(tf_buf *b, uint32_t v) {
+    tf_16(b, (int)(v >> 16));
+    tf_16(b, (int)(v & 0xFFFF));
+}
+static void tf_zero(tf_buf *b, size_t n) {
+    while (n--) tf_put(b, "", 1);
+}
+static void tf_box(tf_buf *g, int w, int h) { /* one clockwise contour */
+    tf_16(g, 1);
+    tf_16(g, 0), tf_16(g, 0), tf_16(g, w), tf_16(g, h);
+    tf_16(g, 3);
+    tf_16(g, 0);
+    for (int i = 0; i < 4; i++) tf_put(g, "\x01", 1);
+    tf_16(g, 0), tf_16(g, 0), tf_16(g, w), tf_16(g, 0);  /* x: 0, 0, w, w */
+    tf_16(g, 0), tf_16(g, h), tf_16(g, 0), tf_16(g, -h); /* y: 0, h, h, 0 */
+}
+static int write_test_font(const char *path, const char *fam, int third) {
+    enum { NG = 5 };
+    static const int adv[NG] = {500, 700, 500, 250, 600}, bw[NG] = {0, 600, 400, 0, 500}, bh[NG] = {0, 700, 700, 0, 500};
+    tf_buf t[11];
+    memset(t, 0, sizeof t);
+    static const char *tags[11] = {"OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "kern", "loca", "maxp", "name", "post"};
+    tf_buf *os2 = &t[0], *cmap = &t[1], *glyf = &t[2], *head = &t[3], *hhea = &t[4], *hmtx = &t[5], *kern = &t[6], *loca = &t[7], *maxp = &t[8],
+           *name = &t[9], *post = &t[10];
+    for (int g = 0; g < NG; g++) {
+        tf_16(loca, (int)(glyf->n / 2));
+        if (bw[g]) tf_box(glyf, bw[g], bh[g]);
+        tf_16(hmtx, adv[g]);
+        tf_16(hmtx, 0);
+    }
+    tf_16(loca, (int)(glyf->n / 2));
+    tf_32(head, 0x10000), tf_32(head, 0x10000), tf_32(head, 0), tf_32(head, 0x5F0F3CF5), tf_16(head, 0), tf_16(head, 1000);
+    tf_zero(head, 16), tf_16(head, 0), tf_16(head, -200), tf_16(head, 700), tf_16(head, 800);
+    tf_16(head, 0), tf_16(head, 8), tf_16(head, 2), tf_16(head, 0), tf_16(head, 0);
+    tf_32(hhea, 0x10000), tf_16(hhea, 800), tf_16(hhea, -200), tf_16(hhea, 0), tf_16(hhea, 700);
+    tf_zero(hhea, 22), tf_16(hhea, NG);
+    tf_32(maxp, 0x10000), tf_16(maxp, NG), tf_zero(maxp, 26);
+    /* cmap format 4: space -> 3, A B -> 1 2, x (or third) -> 4 */
+    const int st[4] = {0x20, 0x41, third, 0xFFFF}, en[4] = {0x20, 0x42, third, 0xFFFF}, gl[4] = {3, 1, 4, 0};
+    tf_16(cmap, 0), tf_16(cmap, 1), tf_16(cmap, 3), tf_16(cmap, 1), tf_32(cmap, 12);
+    tf_16(cmap, 4), tf_16(cmap, 16 + 4 * 8), tf_16(cmap, 0), tf_16(cmap, 8), tf_16(cmap, 8), tf_16(cmap, 2), tf_16(cmap, 0);
+    for (int i = 0; i < 4; i++) tf_16(cmap, en[i]);
+    tf_16(cmap, 0);
+    for (int i = 0; i < 4; i++) tf_16(cmap, st[i]);
+    for (int i = 0; i < 4; i++) tf_16(cmap, i == 3 ? 1 : (gl[i] - st[i]) & 0xFFFF);
+    for (int i = 0; i < 4; i++) tf_16(cmap, 0);
+    tf_16(kern, 0), tf_16(kern, 1), tf_16(kern, 0), tf_16(kern, 14 + 6), tf_16(kern, 1), tf_16(kern, 1), tf_16(kern, 6), tf_16(kern, 0), tf_16(kern, 0);
+    tf_16(kern, 1), tf_16(kern, 2), tf_16(kern, -100);
+    tf_16(os2, 2), tf_16(os2, 500), tf_16(os2, 400), tf_16(os2, 5), tf_zero(os2, 18), tf_16(os2, 50), tf_16(os2, 250);
+    tf_zero(os2, 32), tf_16(os2, 0x40), tf_16(os2, 0x20), tf_16(os2, third), tf_16(os2, 800), tf_16(os2, -200), tf_16(os2, 0);
+    tf_16(os2, 800), tf_16(os2, 200), tf_zero(os2, 8), tf_16(os2, 500), tf_16(os2, 700), tf_zero(os2, 6);
+    tf_16(name, 0), tf_16(name, 1), tf_16(name, 18), tf_16(name, 3), tf_16(name, 1), tf_16(name, 0x409), tf_16(name, 1);
+    tf_16(name, (int)strlen(fam) * 2), tf_16(name, 0);
+    for (const char *c = fam; *c; c++) tf_16(name, *c);
+    tf_32(post, 0x30000), tf_32(post, 0), tf_16(post, -100), tf_16(post, 50), tf_zero(post, 20);
+    tf_buf f = {0};
+    tf_32(&f, 0x10000), tf_16(&f, 11), tf_16(&f, 128), tf_16(&f, 3), tf_16(&f, 11 * 16 - 128);
+    uint32_t off = 12 + 11 * 16;
+    for (int i = 0; i < 11; i++) {
+        tf_put(&f, tags[i], 4), tf_32(&f, 0), tf_32(&f, off), tf_32(&f, (uint32_t)t[i].n);
+        off += (uint32_t)((t[i].n + 3) & ~(size_t)3);
+    }
+    for (int i = 0; i < 11; i++) {
+        tf_put(&f, t[i].d, t[i].n);
+        tf_zero(&f, ((t[i].n + 3) & ~(size_t)3) - t[i].n);
+        free(t[i].d);
+    }
+    FILE *fp = fopen(path, "wb");
+    int ok = fp && fwrite(f.d, 1, f.n, fp) == f.n;
+    if (fp) fclose(fp);
+    free(f.d);
+    return ok ? 0 : -1;
+}
+
+static char g_font_dir[512];
+/* before anything reads fonts: only the test font, so the text tests are the same everywhere */
+static void use_test_font(void) {
+    snprintf(g_font_dir, sizeof g_font_dir, "%s/b1u-fonts-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    mkdir(g_font_dir, 0755);
+    char p[600], q[600];
+    snprintf(p, sizeof p, "%s/b1u-test.ttf", g_font_dir);
+    snprintf(q, sizeof q, "%s/b1u-zextra.ttf", g_font_dir); /* sorts after: not the default face */
+    if (write_test_font(p, "B1U Test", 'x') == 0 && write_test_font(q, "B1U Extra", 0x416) == 0) {
+        setenv("B1U_FONT_PATH", g_font_dir, 1);
+        setenv("B1U_FONT_SYSTEM", "0", 1);
+    }
+}
+static void drop_test_font(void) {
+    char p[600];
+    snprintf(p, sizeof p, "%s/b1u-test.ttf", g_font_dir);
+    unlink(p);
+    snprintf(p, sizeof p, "%s/b1u-zextra.ttf", g_font_dir);
+    unlink(p);
+    rmdir(g_font_dir);
+}
+
+#define TXT(body) "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><g font-family='B1U Test' font-size='100'>" body "</g></svg>"
+static int svg_black(const uint8_t *px, int x, int y) { return svg_px(px, 200, x, y)[0] < 8; }
+static int svg_white(const uint8_t *px, int x, int y) { return svg_px(px, 200, x, y)[0] > 247; }
+
+static void test_svg_text(void) {
+    section("svg text: font reader, layout, decoration");
+    /* the font's boxes land on whole pixels: A from 10 to 70, kerned B from 70 to 110 */
+    uint8_t *px = svg_draw(TXT("<text x='10' y='80'>AB</text>"), 200, 100);
+    if (px) {
+        CHECK(fabs(svg_ink(px, 200, 100, 0) - 7000) < 1, "A and B are 60x70 and 40x70: ink %.2f", svg_ink(px, 200, 100, 0));
+        CHECK(svg_white(px, 9, 50) && svg_black(px, 10, 50) && svg_black(px, 69, 11) && svg_black(px, 70, 79) && svg_black(px, 109, 50) &&
+                  svg_white(px, 110, 50) && svg_white(px, 50, 9),
+              "box edges on the pixel grid, B kerned against A");
+        free(px);
+    }
+    /* anchors: end and middle; a family that is not there falls back to the font we have */
+    px = svg_draw(TXT("<text x='190' y='80' text-anchor='end'>A</text><text x='80' y='80' text-anchor='middle' font-family='Nope, serif'>B</text>"),
+                  200, 100);
+    if (px) {
+        CHECK(svg_white(px, 119, 50) && svg_black(px, 120, 50) && svg_black(px, 179, 50) && svg_white(px, 180, 50), "text-anchor end: A from 120 to 180");
+        CHECK(svg_white(px, 54, 50) && svg_black(px, 55, 50) && svg_black(px, 94, 50) && svg_white(px, 95, 50), "text-anchor middle, fallback family");
+        free(px);
+    }
+    /* a tspan's own fill; letter-spacing after each character; kerning across the span */
+    px = svg_draw(TXT("<text x='10' y='80' letter-spacing='10'>A<tspan fill='#ff0000'>B</tspan></text>"), 200, 100);
+    if (px) {
+        const uint8_t *r = svg_px(px, 200, 100, 50);
+        CHECK(r[0] == 255 && r[1] == 0 && r[2] == 0 && svg_white(px, 79, 50) && svg_white(px, 120, 50), "red B from 80 to 120: %d,%d,%d", r[0], r[1],
+              r[2]);
+        free(px);
+    }
+    /* textLength spreads the gaps: A, space, A over 190 units; white space collapses; an entity */
+    px = svg_draw(TXT("<text x='10' y='80' textLength='190'>  &#65;  \n A </text>"), 200, 100);
+    if (px) {
+        CHECK(svg_black(px, 69, 50) && svg_white(px, 129, 50) && svg_black(px, 130, 50) && svg_black(px, 189, 50) && svg_white(px, 190, 50),
+              "textLength: the second A from 130 to 190");
+        CHECK(fabs(svg_ink(px, 200, 100, 0) - 8400) < 1, "two As: ink %.2f", svg_ink(px, 200, 100, 0));
+        free(px);
+    }
+    /* baselines: central puts the baseline (ascent - descent) / 2 below y; super raises by half the height */
+    px = svg_draw(TXT("<text x='10' y='50' dominant-baseline='central'>A</text><text x='100' y='80'>x<tspan baseline-shift='super'>x</tspan></text>"),
+                  200, 100);
+    if (px) {
+        CHECK(svg_white(px, 40, 9) && svg_black(px, 40, 10) && svg_black(px, 40, 79) && svg_white(px, 40, 80), "dominant-baseline central");
+        CHECK(svg_white(px, 130, 29) && svg_black(px, 130, 30) && svg_black(px, 130, 79) && svg_white(px, 130, 80) && svg_black(px, 165, 29) &&
+                  svg_white(px, 165, 30),
+              "baseline-shift super: the second x 50 higher");
+        free(px);
+    }
+    /* underline: a tenth of the size thick, half that below the baseline, the advance long */
+    px = svg_draw(TXT("<text x='10' y='60' text-decoration='underline'>A</text>"), 200, 100);
+    if (px) {
+        CHECK(svg_white(px, 75, 64) && svg_black(px, 75, 65) && svg_black(px, 79, 74) && svg_white(px, 75, 75) && svg_white(px, 80, 70),
+              "underline from y 65 to 75, x 10 to 80");
+        free(px);
+    }
+    /* synthetic italic slants 1/4; synthetic bold grows by size/64 each side */
+    px = svg_draw(TXT("<text x='10' y='80' font-style='italic'>A</text><text x='110' y='80' font-weight='900'>A</text>"), 200, 100);
+    if (px) {
+        CHECK(svg_white(px, 22, 15) && svg_black(px, 30, 15) && svg_black(px, 12, 78), "synthetic italic: the top leans right");
+        double ink = 0;
+        for (int y = 0; y < 100; y++)
+            for (int x = 100; x < 200; x++) ink += (255 - svg_px(px, 200, x, y)[0]) / 255.0;
+        double want = (60 + 100 / 32.0) * (70 + 100 / 32.0);
+        CHECK(fabs(ink - want) / want < 0.005, "synthetic bold: ink %.1f vs %.1f", ink, want);
+        free(px);
+    }
+    /* a clip path made of text; a missing glyph takes the .notdef advance; dx and dy */
+    px = svg_draw(TXT("<defs><clipPath id='c'><text x='10' y='80'>A</text></clipPath></defs>"
+                      "<rect width='100' height='100' fill='#0000ff' clip-path='url(#c)'/><text x='100' y='75' dx='5' dy='-5'>ZA</text>"),
+                  200, 100);
+    if (px) {
+        const uint8_t *b = svg_px(px, 200, 40, 50);
+        CHECK(b[0] == 0 && b[1] == 0 && b[2] == 255 && svg_white(px, 80, 50), "text as a clip path");
+        CHECK(svg_white(px, 154, 50) && svg_black(px, 155, 50) && svg_black(px, 214 - 100, 69) == 0 && svg_black(px, 160, 69) &&
+                  svg_white(px, 160, 70),
+              "missing Z advances 50; dx 5, dy -5");
+        free(px);
+    }
+    /* a character none of the chosen faces has comes from a face of the machine's that has it:
+     * Zhe is only in "B1U Extra", where it is the 500 x 500 box */
+    px = svg_draw(TXT("<text x='10' y='80'>A\xd0\x96</text>"), 200, 100);
+    if (px) {
+        CHECK(svg_white(px, 79, 50) && svg_black(px, 80, 50) && svg_black(px, 129, 50) && svg_white(px, 130, 50) && svg_white(px, 100, 29) &&
+                  svg_black(px, 100, 30),
+              "fallback by coverage: Zhe from 80 to 130, 50 high");
+        free(px);
+    }
+    /* objectBoundingBox gradients span the text's box; the font shorthand */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><defs><linearGradient id='g'>"
+                  "<stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></linearGradient></defs>"
+                  "<text x='10' y='80' style='font: 100px \"B1U Test\"' fill='url(#g)'>AA</text></svg>",
+                  200, 100);
+    if (px) {
+        const uint8_t *l = svg_px(px, 200, 12, 50), *r = svg_px(px, 200, 135, 50);
+        CHECK(l[0] > 240 && l[2] < 15 && r[2] > 200 && r[0] < 60, "gradient across the text box: %d,%d,%d .. %d,%d,%d", l[0], l[1], l[2], r[0], r[1],
+              r[2]);
+        free(px);
+    }
+    /* text counts as drawn, and draws the same in any number of bands */
+    b1u_svg *s = svg_of(TXT("<text x='10' y='80' transform='rotate(10 100 50)' stroke='#0a0' stroke-width='3'>AxB</text>"));
+    if (s) {
+        b1u_svg_info inf;
+        b1u_svg_stats(s, &inf);
+        CHECK(inf.skipped == 0 && inf.shapes == 1, "text drawn: shapes %d skipped %d", inf.shapes, inf.skipped);
+        float m[6];
+        b1u_svg_fit(s, 200, 100, 0, m);
+        uint8_t *a = malloc(200 * 100 * 3), *b = malloc(200 * 100 * 3);
+        memset(a, 255, 200 * 100 * 3);
+        memset(b, 255, 200 * 100 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 200, 100, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 200, 100, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 200 * 100 * 3), "text: 7 bands draw what 1 band draws");
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+}
 
 static void test_svg_groups(void) {
     section("svg groups: opacity, clip paths, masks, filters");
@@ -2556,6 +2799,7 @@ static void test_vscene(void) {
 
 int main(void) {
     double t0 = b1u_now_ms();
+    use_test_font();
     test_core();
     test_codecs();
     test_asm();
@@ -2581,11 +2825,13 @@ int main(void) {
     test_backview();
     test_svg();
     test_svg_groups();
+    test_svg_text();
     test_vscene();
     test_game();
     test_synth();
     test_ffi();
     test_concurrency();
+    drop_test_font();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;
 }

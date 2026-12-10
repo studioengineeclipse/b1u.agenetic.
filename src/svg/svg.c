@@ -20,6 +20,7 @@
  * the nonzero union of a quad per segment, a wedge or disc per join, and its caps.
  */
 #include "b1u/svg.h"
+#include "font.h"
 #include "svgfx.h"
 
 #include <ctype.h>
@@ -128,7 +129,8 @@ typedef struct {
     float miter;
     int ndash;
     float dash[8], dash_off;
-    float bb[4]; /* bounds in root user space, the stroke included */
+    float embolden; /* synthetic bold: the fill grows by half this on each side (root units) */
+    float bb[4];    /* bounds in root user space, the stroke included */
 } shape;
 
 typedef struct {
@@ -197,6 +199,8 @@ typedef struct {
     int in_clip;    /* walking a clipPath's content: shapes only, painted as coverage */
     long refs[32];  /* clipPath, mask and filter elements being expanded (cycles) */
     int nrefs;
+    const float *bbox_over; /* text: the object bounding box for the next shape's paint */
+    float emb;              /* text: synthetic bold for the next shape (local units) */
 } pctx;
 
 /* ------------------------------------------------------------------ numbers and colours */
@@ -611,6 +615,14 @@ typedef struct {
     int display_none, hidden;
     int clip_rule; /* evenodd (inherited) */
     char clip_url[64], mask_url[64], filter_url[64]; /* not inherited */
+    /* text, inherited */
+    char font_family[128];
+    float font_size, fs_parent; /* user units; the parent's (for em, %, larger) */
+    int font_weight, font_italic, text_anchor, dom_base, space_pre;
+    float letter_sp, word_sp;
+    /* text, not inherited */
+    int bshift_kind, align_base, decor; /* baseline-shift: 0 none, 1 length, 2 sub, 3 super */
+    float bshift;
 } style;
 
 static void style_root(style *st) {
@@ -623,6 +635,8 @@ static void style_root(style *st) {
     st->fill_op = st->stroke_op = st->op_parent = st->op_own = 1;
     st->sw = 1;
     st->miter = 4;
+    st->font_size = st->fs_parent = 16;
+    st->font_weight = 400;
 }
 
 /* a child's inherited start (opacity and display do not inherit; opacity composes) */
@@ -632,6 +646,9 @@ static void style_child(const style *p, style *c) {
     c->op_own = 1;
     c->display_none = 0;
     c->clip_url[0] = c->mask_url[0] = c->filter_url[0] = 0;
+    c->fs_parent = p->font_size;
+    c->bshift_kind = c->align_base = c->decor = 0;
+    c->bshift = 0;
 }
 
 /* "url(#id)" (or "none") into out */
@@ -694,6 +711,107 @@ static float parse_opacity(const char *p, const char *e) {
     if (q == p) return 1;
     if (q < e && *q == '%') v /= 100.0f;
     return clamp01(v);
+}
+
+static int word_is(const char *v, const char *e, const char *w) { return (size_t)(e - v) == strlen(w) && !strncasecmp(v, w, strlen(w)); }
+
+/* font-size: keywords, and lengths with em, ex and % from the parent's size */
+static int parse_font_size(const char *v, const char *e, float parent, float *out) {
+    static const struct {
+        const char *k;
+        float v;
+    } kw[] = {{"xx-small", 9}, {"x-small", 10}, {"small", 13}, {"medium", 16}, {"large", 18}, {"x-large", 24}, {"xx-large", 32}, {"xxx-large", 48}};
+    for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++)
+        if (word_is(v, e, kw[i].k)) {
+            *out = kw[i].v;
+            return 1;
+        }
+    if (word_is(v, e, "larger")) {
+        *out = parent * 1.2f;
+        return 1;
+    }
+    if (word_is(v, e, "smaller")) {
+        *out = parent / 1.2f;
+        return 1;
+    }
+    float x;
+    const char *q = parse_float(v, e, &x);
+    if (q == v || x < 0) return 0;
+    if (q < e && *q == '%') x = x * parent / 100.0f;
+    else if (e - q >= 3 && !strncmp(q, "rem", 3)) x *= 16.0f;
+    else if (e - q >= 2 && !strncmp(q, "em", 2)) x *= parent;
+    else if (e - q >= 2 && !strncmp(q, "ex", 2)) x *= parent * 0.5f;
+    else x = parse_length_s(v, e, parent, NULL);
+    *out = x;
+    return 1;
+}
+
+static int parse_font_weight(const char *v, const char *e, int parent, int *out) {
+    if (word_is(v, e, "normal")) *out = 400;
+    else if (word_is(v, e, "bold")) *out = 700;
+    else if (word_is(v, e, "bolder")) *out = parent < 350 ? 400 : parent < 550 ? 700 : 900;
+    else if (word_is(v, e, "lighter")) *out = parent < 550 ? 100 : parent < 750 ? 400 : 700;
+    else {
+        float w;
+        const char *q = parse_float(v, e, &w);
+        if (q == v || q != e || w < 1 || w > 1000) return 0;
+        *out = (int)w;
+    }
+    return 1;
+}
+
+static int parse_baseline(const char *v, const char *e) {
+    if (word_is(v, e, "middle")) return 1;
+    if (word_is(v, e, "central")) return 2;
+    if (word_is(v, e, "hanging")) return 3;
+    if (word_is(v, e, "mathematical")) return 4;
+    if (word_is(v, e, "text-before-edge") || word_is(v, e, "text-top") || word_is(v, e, "before-edge")) return 5;
+    if (word_is(v, e, "text-after-edge") || word_is(v, e, "text-bottom") || word_is(v, e, "after-edge") || word_is(v, e, "ideographic"))
+        return 6;
+    return 0; /* auto, alphabetic, baseline */
+}
+
+/* a length in a text property: em and ex from the font size */
+static int text_length_prop(const char *v, const char *e, float fs, float *out) {
+    float x;
+    const char *q = parse_float(v, e, &x);
+    if (q == v) return 0;
+    if (e - q >= 2 && !strncmp(q, "em", 2)) x *= fs;
+    else if (e - q >= 2 && !strncmp(q, "ex", 2)) x *= fs * 0.5f;
+    else if (q < e && *q == '%') x = x * fs / 100.0f;
+    else x = parse_length_s(v, e, fs, NULL);
+    *out = x;
+    return 1;
+}
+
+static void set_family(style *st, const char *v, const char *e) {
+    size_t n = (size_t)(e - v);
+    if (n >= sizeof st->font_family) n = sizeof st->font_family - 1;
+    memcpy(st->font_family, v, n);
+    st->font_family[n] = 0;
+}
+
+/* the font shorthand: [style] [variant] [weight] size[/line-height] family */
+static void parse_font_shorthand(style *st, const char *v, const char *e) {
+    while (v < e) {
+        while (v < e && is_ws(*v)) v++;
+        const char *t = v;
+        while (v < e && !is_ws(*v)) v++;
+        if (t == v) break;
+        if (word_is(t, v, "italic") || word_is(t, v, "oblique")) st->font_italic = 1;
+        else if (word_is(t, v, "normal") || word_is(t, v, "small-caps")) {
+        } else if (parse_font_weight(t, v, st->font_weight, &st->font_weight)) {
+        } else {
+            const char *se = t;
+            while (se < v && *se != '/') se++;
+            float fs;
+            if (!parse_font_size(t, se, st->fs_parent, &fs)) return; /* not a font shorthand we can read */
+            st->font_size = fs;
+            while (v < e && is_ws(*v)) v++;
+            if (v < e) set_family(st, v, e);
+            return;
+        }
+    }
 }
 
 /* one property (from an attribute, a CSS rule or style="") */
@@ -777,6 +895,51 @@ static void apply_prop(style *st, const char *n, int nl, const char *v, int vl) 
         parse_url(v, e, st->mask_url);
     } else if (IS("filter")) {
         parse_url(v, e, st->filter_url);
+    } else if (IS("font-family")) {
+        set_family(st, v, e);
+    } else if (IS("font-size")) {
+        float fs;
+        if (parse_font_size(v, e, st->fs_parent, &fs)) st->font_size = fs;
+    } else if (IS("font-weight")) {
+        parse_font_weight(v, e, st->font_weight, &st->font_weight);
+    } else if (IS("font-style")) {
+        st->font_italic = word_is(v, e, "italic") || (e - v >= 7 && !strncasecmp(v, "oblique", 7));
+    } else if (IS("font")) {
+        parse_font_shorthand(st, v, e);
+    } else if (IS("text-anchor")) {
+        st->text_anchor = word_is(v, e, "middle") ? 1 : word_is(v, e, "end") ? 2 : 0;
+    } else if (IS("dominant-baseline")) {
+        st->dom_base = parse_baseline(v, e);
+    } else if (IS("alignment-baseline")) {
+        st->align_base = parse_baseline(v, e);
+    } else if (IS("baseline-shift")) {
+        float x;
+        if (word_is(v, e, "sub")) st->bshift_kind = 2;
+        else if (word_is(v, e, "super")) st->bshift_kind = 3;
+        else if (word_is(v, e, "baseline")) st->bshift_kind = 0;
+        else if (text_length_prop(v, e, st->font_size, &x)) {
+            st->bshift_kind = 1;
+            st->bshift = x;
+        }
+    } else if (IS("letter-spacing")) {
+        float x;
+        if (word_is(v, e, "normal")) st->letter_sp = 0;
+        else if (text_length_prop(v, e, st->font_size, &x)) st->letter_sp = x;
+    } else if (IS("word-spacing")) {
+        float x;
+        if (word_is(v, e, "normal")) st->word_sp = 0;
+        else if (text_length_prop(v, e, st->font_size, &x)) st->word_sp = x;
+    } else if (IS("text-decoration") || IS("text-decoration-line")) {
+        int d = 0;
+        for (const char *q = v; q < e;) {
+            while (q < e && is_ws(*q)) q++;
+            const char *t = q;
+            while (q < e && !is_ws(*q)) q++;
+            if (word_is(t, q, "underline")) d |= 1;
+            else if (word_is(t, q, "overline")) d |= 2;
+            else if (word_is(t, q, "line-through")) d |= 4;
+        }
+        st->decor = d;
     }
 #undef IS
 }
@@ -807,7 +970,10 @@ static void apply_decls(style *st, const char *p, const char *e) {
 
 static const char *presentation[] = {"fill", "stroke", "color", "fill-opacity", "stroke-opacity", "opacity", "stroke-width",
                                      "fill-rule", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "stroke-dasharray",
-                                     "stroke-dashoffset", "display", "visibility", "clip-rule", "clip-path", "mask", "filter"};
+                                     "stroke-dashoffset", "display", "visibility", "clip-rule", "clip-path", "mask", "filter",
+                                     "font-family", "font-size", "font-weight", "font-style", "font", "text-anchor",
+                                     "dominant-baseline", "alignment-baseline", "baseline-shift", "letter-spacing",
+                                     "word-spacing", "text-decoration"};
 
 /* does a simple selector (tag, .class, #id, tag.class, .a.b, *) match this element */
 static int sel_match(const char *sel, const xtag *t, const char *ln, int lnl) {
@@ -865,6 +1031,9 @@ static void element_style(pctx *X, const xtag *t, const style *parent, style *st
         if (sel_match(X->css[r].sel, t, ln, lnl)) apply_decls(st, X->css[r].decl, X->css[r].decl + strlen(X->css[r].decl));
     const xattr *sa = attr(t, "style");
     if (sa) apply_decls(st, sa->v, sa->v + sa->vl);
+    const xattr *xs = attr(t, "xml:space"); /* as browsers read it: on text content elements only */
+    if (xs && (name_is(ln, lnl, "text") || name_is(ln, lnl, "tspan") || name_is(ln, lnl, "textPath")))
+        st->space_pre = xs->vl == 8 && !memcmp(xs->v, "preserve", 8);
     const xattr *ta = attr(t, "transform");
     if (ta) {
         float m[6];
@@ -1322,7 +1491,8 @@ static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
     if (X->nloc == 0 || st->hidden || st->display_none) return;
     float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
-    cmds_bbox(X->loc, X->nloc, NULL, bb);
+    if (X->bbox_over) memcpy(bb, X->bbox_over, sizeof bb);
+    else cmds_bbox(X->loc, X->nloc, NULL, bb);
     shape sh;
     memset(&sh, 0, sizeof sh);
     if (X->in_clip) { /* clip path content: its coverage, with the clip rule */
@@ -1340,6 +1510,7 @@ static void add_shape(pctx *X, const style *st) {
     }
     float sc = mat_scale(st->ctm);
     sh.sw = st->sw * sc;
+    sh.embolden = X->emb * sc;
     if (sh.sw <= 0) sh.stroke.kind = PAINT_NONE;
     if ((sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0)) return;
     sh.join = st->join;
@@ -1368,8 +1539,9 @@ static void add_shape(pctx *X, const style *st) {
         }
         s->cmd[s->ncmd++] = c;
     }
-    if (sh.stroke.kind != PAINT_NONE) { /* a miter reaches at most miter x half width; square caps sqrt 2 */
-        float pad = sh.sw * 0.5f * (sh.join == JOIN_MITER ? fmaxf(sh.miter, 1.42f) : 1.42f);
+    if (sh.stroke.kind != PAINT_NONE || sh.embolden > 0) { /* a miter reaches at most miter x half width; square caps sqrt 2 */
+        float pad = sh.stroke.kind != PAINT_NONE ? sh.sw * 0.5f * (sh.join == JOIN_MITER ? fmaxf(sh.miter, 1.42f) : 1.42f) : 0;
+        pad = fmaxf(pad, sh.embolden * 0.5f * 4.0f); /* synthetic bold: miter joins, limit 4 */
         sh.bb[0] -= pad;
         sh.bb[1] -= pad;
         sh.bb[2] += pad;
@@ -1493,6 +1665,591 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
         return 1;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ text */
+
+/*
+ * <text> is laid out the way SVG 2 and browsers do it: its characters (those of its
+ * <tspan> and <a> children included) are gathered with the element that holds each, white
+ * space collapsed (xml:space="preserve" keeps it, as spaces), the x, y, dx, dy and rotate
+ * lists given to the characters they address, each character mapped to the first face of
+ * its element's font list that has it, advanced and kerned, ligated where the font asks,
+ * spread by textLength, anchored per text chunk (a chunk starts at each absolute x or y),
+ * and set on its baseline. Each run of characters of one element becomes a shape filled
+ * and stroked like any other, its glyphs' outlines in the text element's user space.
+ */
+
+#define TEXT_MAX_CHARS (1 << 20)
+#define TEXT_MAX_NODES 4096
+
+enum { TL_X = 0, TL_Y, TL_DX, TL_DY, TL_ROT, TL_N };
+
+typedef struct {
+    style st;
+    b1u_font_chain fc;
+    b1u_face_info fi;   /* the first face's metrics: baselines, decorations, the box */
+    int parent, c0, c1; /* its characters [c0, c1), descendants included */
+    const char *lv[TL_N];
+    int ll[TL_N]; /* the x, y, dx, dy and rotate lists, in the source */
+    float tlen;
+    int has_tlen, adj_glyphs;
+    float bsh; /* baseline shift from the text element's baseline, up positive */
+} tnode;
+
+typedef struct {
+    uint32_t cp;
+    int node, face, gid, chunk;
+    unsigned char keep, hasx, hasy, cont; /* cont: drawn by an earlier glyph (a ligature) */
+    float x, y, dx, dy, rot, xs;
+    float adv, px, py; /* advance; pen position (before baseline offsets) */
+} tch;
+
+typedef struct {
+    pctx *X;
+    tnode *nd;
+    int nn, capn;
+    tch *c;
+    int nc, capc;
+} tctx;
+
+static void text_push(tctx *T, int node, uint32_t cp) {
+    if (T->nc >= TEXT_MAX_CHARS || grow((void **)&T->c, &T->capc, T->nc + 1, sizeof(tch))) return;
+    tch *c = &T->c[T->nc++];
+    memset(c, 0, sizeof *c);
+    c->cp = cp;
+    c->node = node;
+    c->xs = 1;
+}
+
+/* character data, entities (unless raw: CDATA) and UTF-8 decoded */
+static void text_chars(tctx *T, int node, const char *p, const char *e, int raw) {
+    while (p < e) {
+        unsigned b = (unsigned char)*p;
+        if (b == '&' && !raw) {
+            size_t lim = (size_t)(e - p) < 12 ? (size_t)(e - p) : 12;
+            const char *semi = memchr(p, ';', lim);
+            if (semi) {
+                const char *n = p + 1;
+                int L = (int)(semi - n);
+                unsigned long cp = 0;
+                if (L > 1 && n[0] == '#') cp = n[1] == 'x' || n[1] == 'X' ? strtoul(n + 2, NULL, 16) : strtoul(n + 1, NULL, 10);
+                else if (L == 3 && !memcmp(n, "amp", 3)) cp = '&';
+                else if (L == 2 && !memcmp(n, "lt", 2)) cp = '<';
+                else if (L == 2 && !memcmp(n, "gt", 2)) cp = '>';
+                else if (L == 4 && !memcmp(n, "quot", 4)) cp = '"';
+                else if (L == 4 && !memcmp(n, "apos", 4)) cp = '\'';
+                else if (L == 4 && !memcmp(n, "nbsp", 4)) cp = 0xA0;
+                if (cp > 0 && cp < 0x110000 && !(cp >= 0xD800 && cp < 0xE000)) {
+                    text_push(T, node, (uint32_t)cp);
+                    p = semi + 1;
+                    continue;
+                }
+            }
+            text_push(T, node, '&');
+            p++;
+            continue;
+        }
+        uint32_t cp;
+        int n;
+        if (b < 0x80) cp = b, n = 1;
+        else if (b >= 0xC2 && b < 0xE0) cp = b & 0x1F, n = 2;
+        else if (b >= 0xE0 && b < 0xF0) cp = b & 0x0F, n = 3;
+        else if (b >= 0xF0 && b < 0xF5) cp = b & 0x07, n = 4;
+        else {
+            text_push(T, node, 0xFFFD);
+            p++;
+            continue;
+        }
+        int ok = e - p >= n;
+        for (int k = 1; ok && k < n; k++) {
+            unsigned cb = (unsigned char)p[k];
+            if ((cb & 0xC0) != 0x80) ok = 0;
+            cp = cp << 6 | (cb & 0x3F);
+        }
+        if (!ok) {
+            text_push(T, node, 0xFFFD);
+            p++;
+            continue;
+        }
+        text_push(T, node, cp);
+        p += n;
+    }
+}
+
+static int text_node(tctx *T, const xtag *t, const style *st, int parent) {
+    if (T->nn >= TEXT_MAX_NODES || grow((void **)&T->nd, &T->capn, T->nn + 1, sizeof(tnode))) return -1;
+    tnode *n = &T->nd[T->nn];
+    memset(n, 0, sizeof *n);
+    n->st = *st;
+    n->parent = parent;
+    n->c0 = n->c1 = T->nc;
+    static const char *const names[TL_N] = {"x", "y", "dx", "dy", "rotate"};
+    for (int i = 0; i < TL_N; i++) {
+        const xattr *a = attr(t, names[i]);
+        if (a) {
+            n->lv[i] = a->v;
+            n->ll[i] = a->vl;
+        }
+    }
+    const xattr *a = attr(t, "textLength");
+    if (a) {
+        int ok;
+        float v = parse_length_s(a->v, a->v + a->vl, T->X->s->vb[2], &ok);
+        if (ok && v >= 0) {
+            n->tlen = v;
+            n->has_tlen = 1;
+        }
+    }
+    a = attr(t, "lengthAdjust");
+    n->adj_glyphs = a && a->vl == 16 && !memcmp(a->v, "spacingAndGlyphs", 16);
+    return T->nn++;
+}
+
+/* the content of a text element (or of one of its <tspan> or <a>), from p to its end tag */
+static const char *text_tree(tctx *T, const char *p, int node, int depth) {
+    pctx *X = T->X;
+    const char *e = X->end;
+    for (;;) {
+        const char *q = p;
+        while (q < e && *q != '<') q++;
+        if (q > p) text_chars(T, node, p, q, 0);
+        if (q >= e) return e;
+        if (e - q >= 4 && !memcmp(q, "<!--", 4)) {
+            const char *z = find_str(q + 4, e, "-->");
+            p = z ? z + 3 : e;
+            continue;
+        }
+        if (e - q >= 9 && !memcmp(q, "<![CDATA[", 9)) {
+            const char *z = find_str(q + 9, e, "]]>");
+            text_chars(T, node, q + 9, z ? z : e, 1);
+            p = z ? z + 3 : e;
+            continue;
+        }
+        if (q + 1 < e && (q[1] == '?' || q[1] == '!')) {
+            const char *z = memchr(q, '>', (size_t)(e - q));
+            p = z ? z + 1 : e;
+            continue;
+        }
+        xtag t;
+        int kind;
+        p = xml_next(q, e, &t, &kind);
+        if (kind == XT_EOF) return e;
+        if (kind == XT_END) return p;
+        const char *ln = t.name;
+        int lnl = t.nl;
+        local_name(&ln, &lnl);
+        if ((name_is(ln, lnl, "tspan") || name_is(ln, lnl, "a")) && depth < MAX_DEPTH) {
+            style cs;
+            element_style(X, &t, &T->nd[node].st, &cs);
+            memcpy(cs.ctm, T->nd[0].st.ctm, sizeof cs.ctm); /* a tspan has no transform of its own */
+            if (cs.display_none) {
+                p = t.selfclose ? p : skip_subtree(p, e);
+                continue;
+            }
+            int ni = text_node(T, &t, &cs, node);
+            if (ni < 0) return t.selfclose ? p : skip_subtree(p, e);
+            if (!t.selfclose) p = text_tree(T, p, ni, depth + 1);
+            T->nd[ni].c1 = T->nc;
+            continue;
+        }
+        if (name_is(ln, lnl, "textPath") || name_is(ln, lnl, "tref")) note_skip(X->s, ln, lnl);
+        p = t.selfclose ? p : skip_subtree(p, e);
+    }
+}
+
+/* a list of lengths (or, for rotate, numbers) */
+static int text_list(const char *p, int n, float ref, float fs, float *out, int max, int numbers) {
+    const char *e = p + n;
+    int k = 0;
+    while (k < max) {
+        p = skip_wsc(p, e);
+        if (p >= e) break;
+        float v;
+        const char *q = parse_float(p, e, &v);
+        if (q == p) break;
+        if (!numbers) {
+            if (q < e && *q == '%') v = v * ref / 100.0f, q++;
+            else if (e - q >= 2 && q[0] == 'e' && q[1] == 'm') v *= fs, q += 2;
+            else if (e - q >= 2 && q[0] == 'e' && q[1] == 'x') v *= fs * 0.5f, q += 2;
+            else if (e - q >= 2 && isalpha((unsigned char)q[0]) && isalpha((unsigned char)q[1])) {
+                v = parse_length_s(p, q + 2, ref, NULL);
+                q += 2;
+            }
+        }
+        out[k++] = v;
+        p = q;
+    }
+    return k;
+}
+
+static int text_space(uint32_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+/* drawn as nothing: controls and default-ignorable characters */
+static int text_invisible(uint32_t c) {
+    return c < 0x20 || c == 0x7F || c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
+           c == 0xFEFF || (c >= 0xFE00 && c <= 0xFE0F);
+}
+
+/* the first face's ascent and descent at the node's size, whole units as browsers round them */
+static float text_asc(const tnode *n) { return roundf(n->fi.asc * n->st.font_size / n->fi.upem); }
+static float text_desc(const tnode *n) { return roundf(n->fi.desc * n->st.font_size / n->fi.upem); }
+
+/* the node's baseline below the text position (its dominant or alignment baseline) */
+static float text_base(const tnode *n) {
+    switch (n->st.align_base ? n->st.align_base : n->st.dom_base) {
+    case 1: return n->fi.xh * 0.5f * n->st.font_size / n->fi.upem;
+    case 2: return (text_asc(n) - text_desc(n)) * 0.5f;
+    case 3: return 0.8f * text_asc(n);
+    case 4: return 0.5f * text_asc(n);
+    case 5: return text_asc(n);
+    case 6: return -text_desc(n);
+    }
+    return 0;
+}
+
+typedef struct {
+    pctx *X;
+    float m[6];
+} gsink;
+static void gs_move(void *c, float x, float y) {
+    gsink *g = c;
+    float p[2] = {g->m[0] * x + g->m[2] * y + g->m[4], g->m[1] * x + g->m[3] * y + g->m[5]};
+    loc_push(g->X, PC_MOVE, p);
+}
+static void gs_line(void *c, float x, float y) {
+    gsink *g = c;
+    float p[2] = {g->m[0] * x + g->m[2] * y + g->m[4], g->m[1] * x + g->m[3] * y + g->m[5]};
+    loc_push(g->X, PC_LINE, p);
+}
+static void gs_cubic(void *c, float a, float b, float d, float e, float x, float y) {
+    gsink *g = c;
+    float p[6] = {g->m[0] * a + g->m[2] * b + g->m[4], g->m[1] * a + g->m[3] * b + g->m[5], g->m[0] * d + g->m[2] * e + g->m[4],
+                  g->m[1] * d + g->m[3] * e + g->m[5], g->m[0] * x + g->m[2] * y + g->m[4], g->m[1] * x + g->m[3] * y + g->m[5]};
+    loc_push(g->X, PC_CUBIC, p);
+}
+static void gs_close(void *c) { loc_push(((gsink *)c)->X, PC_CLOSE, NULL); }
+
+/* the shape of what is in X->loc, painted with node n's style */
+static void text_shape(tctx *T, int n, const float bb[4], float emb) {
+    pctx *X = T->X;
+    style st = T->nd[n].st;
+    st.evenodd = st.clip_rule = 0; /* glyphs fill nonzero, whatever the fill rule */
+    X->bbox_over = bb;
+    X->emb = emb;
+    add_shape(X, &st);
+    X->bbox_over = NULL;
+    X->emb = 0;
+    X->nloc = 0;
+}
+
+/* decoration lines of node n (bit: 1 underline, 2 overline, 4 line-through), placed as
+ * Chromium places them: a tenth of the font size thick; the underline half that below the
+ * baseline, the overline on the ascent, the line-through centred a third of the way up it */
+static void text_decor(tctx *T, int n, int bit, const float bb[4]) {
+    const tnode *N = &T->nd[n];
+    if (!(N->st.decor & bit) || N->st.hidden || N->st.font_size <= 0) return;
+    float th = fmaxf(1.0f, N->st.font_size / 10.0f), asc = text_asc(N);
+    pctx *X = T->X;
+    X->nloc = 0;
+    for (int i = N->c0; i < N->c1;) {
+        if (!T->c[i].keep) {
+            i++;
+            continue;
+        }
+        int ch = T->c[i].chunk, j = i;
+        float x0 = 1e30f, x1 = -1e30f, y = T->c[i].py + text_base(N) - N->bsh;
+        for (; j < N->c1 && (!T->c[j].keep || T->c[j].chunk == ch); j++) {
+            if (!T->c[j].keep) continue;
+            x0 = fminf(x0, T->c[j].px);
+            x1 = fmaxf(x1, T->c[j].px + T->c[j].adv);
+        }
+        i = j;
+        if (x1 <= x0) continue;
+        float top = bit == 1 ? y + fmaxf(1.0f, ceilf(th * 0.5f)) : bit == 2 ? y - asc - th : y - asc / 3.0f - th * 0.5f;
+        float r0[2] = {x0, top}, r1[2] = {x1, top}, r2[2] = {x1, top + th}, r3[2] = {x0, top + th};
+        loc_push(X, PC_MOVE, r0);
+        loc_push(X, PC_LINE, r1);
+        loc_push(X, PC_LINE, r2);
+        loc_push(X, PC_LINE, r3);
+        loc_push(X, PC_CLOSE, NULL);
+    }
+    text_shape(T, n, bb, 0);
+}
+
+static void text_layout(tctx *T) {
+    pctx *X = T->X;
+    tch *C = T->c;
+    int nc = T->nc;
+    /* fonts, metrics and baseline shifts per element */
+    for (int n = 0; n < T->nn; n++) {
+        tnode *N = &T->nd[n];
+        b1u_font_select(N->st.font_family, N->st.font_weight, N->st.font_italic, &N->fc);
+        b1u_face_info_get(b1u_font_face(&N->fc, 0), &N->fi);
+        if (N->fi.upem <= 0) N->fi.upem = 1000;
+        float own = 0;
+        if (N->st.bshift_kind == 1) own = N->st.bshift;
+        else if (N->st.bshift_kind == 2) own = -(text_asc(N) + text_desc(N)) * 0.5f;
+        else if (N->st.bshift_kind == 3) own = (text_asc(N) + text_desc(N)) * 0.5f;
+        N->bsh = (N->parent >= 0 ? T->nd[N->parent].bsh : 0) + own;
+    }
+    /* white space: collapsed across elements, unless preserved; none at the ends */
+    int prev_sp = 1;
+    for (int i = 0; i < nc; i++) {
+        int pre = T->nd[C[i].node].st.space_pre;
+        if (text_space(C[i].cp)) {
+            C[i].cp = ' ';
+            C[i].keep = pre || !prev_sp;
+            prev_sp = !pre;
+        } else {
+            C[i].keep = 1;
+            prev_sp = 0;
+        }
+    }
+    for (int i = nc - 1; i >= 0; i--) {
+        if (!C[i].keep) continue;
+        if (C[i].cp != ' ' || T->nd[C[i].node].st.space_pre) break;
+        C[i].keep = 0;
+    }
+    /* the position lists, outer elements first so inner ones override */
+    for (int n = 0; n < T->nn; n++) {
+        tnode *N = &T->nd[n];
+        int cnt = 0;
+        for (int i = N->c0; i < N->c1; i++) cnt += C[i].keep;
+        for (int L = 0; L < TL_N; L++) {
+            if (!N->lv[L] || !cnt) continue;
+            float *v = malloc(sizeof(float) * (size_t)(cnt + 1));
+            if (!v) continue;
+            float ref = (L == TL_X || L == TL_DX) ? X->s->vb[2] : X->s->vb[3];
+            int k = text_list(N->lv[L], N->ll[L], ref, N->st.font_size, v, cnt + 1, L == TL_ROT);
+            for (int i = N->c0, j = 0; i < N->c1; i++) {
+                if (!C[i].keep) continue;
+                float val;
+                if (j < k) val = v[j];
+                else if (L == TL_ROT && k > 0) val = v[k - 1]; /* the last rotation holds */
+                else {
+                    j++;
+                    continue;
+                }
+                j++;
+                switch (L) {
+                case TL_X: C[i].x = val, C[i].hasx = 1; break;
+                case TL_Y: C[i].y = val, C[i].hasy = 1; break;
+                case TL_DX: C[i].dx = val; break;
+                case TL_DY: C[i].dy = val; break;
+                default: C[i].rot = val; break;
+                }
+            }
+            free(v);
+        }
+    }
+    /* faces and glyphs */
+    for (int i = 0; i < nc; i++) {
+        if (!C[i].keep) continue;
+        tnode *N = &T->nd[C[i].node];
+        int g, f = b1u_font_find(&N->fc, C[i].cp, &g, N->st.font_weight, N->st.font_italic);
+        C[i].face = f < 0 ? 0 : f;
+        C[i].gid = f < 0 ? 0 : g;
+    }
+#define SAMEFONT(a, b)                                                                                                                         \
+    (T->nd[C[a].node].fc.ent[C[a].face] == T->nd[C[b].node].fc.ent[C[b].face] &&                                                               \
+     T->nd[C[a].node].st.font_size == T->nd[C[b].node].st.font_size &&                                                                         \
+     T->nd[C[a].node].fc.fake_bold[C[a].face] == T->nd[C[b].node].fc.fake_bold[C[b].face] &&                                                   \
+     T->nd[C[a].node].fc.fake_italic[C[a].face] == T->nd[C[b].node].fc.fake_italic[C[b].face])
+    /* ligatures, within runs of one font with no spacing and no position of their own */
+    {
+        int *g = malloc(sizeof(int) * (size_t)(nc + 1)), *sp = malloc(sizeof(int) * (size_t)(nc + 1)), *ix = malloc(sizeof(int) * (size_t)(nc + 1));
+        for (int i = 0; g && sp && ix && i < nc;) {
+            if (!C[i].keep || !C[i].gid) {
+                i++;
+                continue;
+            }
+            int n = 0, j = i;
+            for (; j < nc; j++) {
+                if (!C[j].keep) continue;
+                if (n && (!C[j].gid || !SAMEFONT(i, j) || C[j].hasx || C[j].hasy || C[j].dx != 0 || C[j].dy != 0 || C[j].rot != 0)) break;
+                if (T->nd[C[j].node].st.letter_sp != 0) break;
+                g[n] = C[j].gid;
+                sp[n] = 1;
+                ix[n++] = j;
+            }
+            if (n > 1) {
+                const b1u_face *f = b1u_font_face(&T->nd[C[i].node].fc, C[i].face);
+                int m = b1u_face_ligate(f, g, sp, n);
+                for (int o = 0, r = 0; o < m; o++) {
+                    C[ix[r]].gid = g[o];
+                    for (int q = 1; q < sp[o]; q++) {
+                        C[ix[r + q]].cont = 1;
+                        C[ix[r + q]].gid = 0;
+                    }
+                    r += sp[o];
+                }
+            }
+            i = j > i ? j : i + 1;
+        }
+        free(g);
+        free(sp);
+        free(ix);
+    }
+    /* advances: the glyph's, kerned against the next, and the spacing */
+    int prev = -1;
+    for (int i = 0; i < nc; i++) {
+        if (!C[i].keep) continue;
+        const tnode *N = &T->nd[C[i].node];
+        const b1u_face *f = b1u_font_face(&N->fc, C[i].face);
+        b1u_face_info fi;
+        b1u_face_info_get(f, &fi);
+        float k = fi.upem > 0 ? N->st.font_size / fi.upem : 0;
+        if (!C[i].cont) {
+            C[i].adv = (C[i].gid || !text_invisible(C[i].cp) ? b1u_face_advance(f, C[i].gid) : 0) * k;
+            if (text_invisible(C[i].cp) && C[i].cp != '\t') C[i].adv = 0;
+            if (prev >= 0 && C[prev].gid && C[i].gid && SAMEFONT(prev, i)) C[prev].adv += b1u_face_kern(f, C[prev].gid, C[i].gid) * k;
+            prev = i;
+        }
+        C[i].adv += N->st.letter_sp;
+        if (C[i].cp == ' ' || C[i].cp == 0xA0) C[i].adv += N->st.word_sp;
+    }
+#undef SAMEFONT
+    /* positions and chunks */
+    float px = 0, py = 0;
+    int chunk = -1, first = 1;
+    for (int i = 0; i < nc; i++) {
+        if (!C[i].keep) continue;
+        if (first || C[i].hasx || C[i].hasy) chunk++;
+        if (C[i].hasx) px = C[i].x;
+        if (C[i].hasy) py = C[i].y;
+        first = 0;
+        px += C[i].dx;
+        py += C[i].dy;
+        C[i].px = px;
+        C[i].py = py;
+        C[i].chunk = chunk;
+        px += C[i].adv;
+    }
+    /* textLength: inner elements first */
+    for (int n = T->nn - 1; n >= 0; n--) {
+        tnode *N = &T->nd[n];
+        if (!N->has_tlen) continue;
+        float a = 1e30f, b = -1e30f;
+        int cnt = 0, last = -1;
+        for (int i = N->c0; i < N->c1; i++) {
+            if (!C[i].keep) continue;
+            a = fminf(a, C[i].px);
+            b = fmaxf(b, C[i].px + C[i].adv);
+            cnt++;
+            last = i;
+        }
+        if (!cnt || b <= a) continue;
+        float total = N->tlen - (b - a);
+        if (N->adj_glyphs) {
+            float sc = N->tlen / (b - a);
+            for (int i = N->c0; i < N->c1; i++) {
+                if (!C[i].keep) continue;
+                C[i].px = a + (C[i].px - a) * sc;
+                C[i].adv *= sc;
+                C[i].xs *= sc;
+            }
+        } else {
+            float d = cnt > 1 ? total / (float)(cnt - 1) : 0;
+            if (cnt < 2) total = 0;
+            for (int i = N->c0, j = 0; i < N->c1; i++)
+                if (C[i].keep) C[i].px += d * (float)j++;
+        }
+        for (int i = N->c1; i < nc; i++) { /* the rest of the chunk moves along */
+            if (!C[i].keep) continue;
+            if (C[i].chunk != C[last].chunk) break;
+            C[i].px += total;
+        }
+    }
+    /* anchors, per chunk */
+    for (int i = 0; i < nc;) {
+        if (!C[i].keep) {
+            i++;
+            continue;
+        }
+        int ch = C[i].chunk, j = i;
+        float a = 1e30f, b = -1e30f;
+        for (; j < nc && (!C[j].keep || C[j].chunk == ch); j++) {
+            if (!C[j].keep) continue;
+            a = fminf(a, C[j].px);
+            b = fmaxf(b, C[j].px + C[j].adv);
+        }
+        int anc = T->nd[C[i].node].st.text_anchor;
+        float shift = anc == 1 ? C[i].px - (a + b) * 0.5f : anc == 2 ? C[i].px - b : C[i].px - a;
+        if (shift != 0)
+            for (int q = i; q < j; q++) C[q].px += shift;
+        i = j;
+    }
+    /* the object bounding box: each character's advance by its element's ascent and descent */
+    float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < nc; i++) {
+        if (!C[i].keep) continue;
+        const tnode *N = &T->nd[C[i].node];
+        float y = C[i].py + text_base(N) - N->bsh;
+        bb[0] = fminf(bb[0], C[i].px);
+        bb[2] = fmaxf(bb[2], C[i].px + C[i].adv);
+        bb[1] = fminf(bb[1], y - text_asc(N));
+        bb[3] = fmaxf(bb[3], y + text_desc(N));
+    }
+    if (bb[2] < bb[0]) return;
+    for (int n = 0; n < T->nn; n++) text_decor(T, n, 1, bb);
+    for (int n = 0; n < T->nn; n++) text_decor(T, n, 2, bb);
+    /* the glyphs: a shape per run of one element (and one synthetic weight) */
+    X->nloc = 0;
+    int run_node = -1;
+    float run_emb = 0;
+    for (int i = 0; i < nc; i++) {
+        if (!C[i].keep || C[i].cont) continue;
+        const tnode *N = &T->nd[C[i].node];
+        if (N->st.hidden || N->st.font_size <= 0 || text_space(C[i].cp) || C[i].cp == 0xA0 || text_invisible(C[i].cp)) continue;
+        const b1u_face *f = b1u_font_face(&N->fc, C[i].face);
+        b1u_face_info fi;
+        b1u_face_info_get(f, &fi);
+        if (!f || fi.upem <= 0) continue;
+        float emb = 0;
+        if (N->fc.fake_bold[C[i].face]) { /* Skia's synthetic bold: 1/24 of the size at 9 px, 1/32 from 36 px */
+            float sz = N->st.font_size * mat_scale(N->st.ctm), t = fminf(fmaxf((sz - 9.0f) / 27.0f, 0.0f), 1.0f);
+            emb = N->st.font_size * (1.0f / 24.0f + t * (1.0f / 32.0f - 1.0f / 24.0f));
+        }
+        if (run_node >= 0 && (C[i].node != run_node || emb != run_emb)) text_shape(T, run_node, bb, run_emb);
+        run_node = C[i].node;
+        run_emb = emb;
+        float k = N->st.font_size / fi.upem, M[6] = {1, 0, 0, 1, 0, 0}, S[6] = {k * C[i].xs, 0, 0, -k, 0, 0};
+        if (N->fc.fake_italic[C[i].face]) M[2] = 0.25f; /* synthetic slant, as browsers draw it */
+        b1u_mat_mul(M, S, M);
+        if (C[i].rot != 0) {
+            float r = C[i].rot * SVG_PI / 180.0f, R[6] = {cosf(r), sinf(r), -sinf(r), cosf(r), 0, 0};
+            b1u_mat_mul(M, R, M);
+        }
+        M[4] += C[i].px;
+        M[5] += C[i].py + text_base(N) - N->bsh;
+        gsink gs = {X, {M[0], M[1], M[2], M[3], M[4], M[5]}};
+        b1u_pathsink sk = {&gs, gs_move, gs_line, gs_cubic, gs_close};
+        b1u_face_outline(f, C[i].gid, &sk);
+    }
+    if (run_node >= 0) text_shape(T, run_node, bb, run_emb);
+    for (int n = 0; n < T->nn; n++) text_decor(T, n, 4, bb);
+}
+
+/* a <text> element whose start tag was just read; returns the position after it */
+static const char *walk_text(pctx *X, const xtag *t, const char *p, const style *st, int depth) {
+    const char *end = t->selfclose ? p : skip_subtree(p, X->end);
+    if (!b1u_font_count()) { /* no font on this machine: the text cannot be drawn */
+        note_skip(X->s, "text", 4);
+        return end;
+    }
+    tctx T;
+    memset(&T, 0, sizeof T);
+    T.X = X;
+    if (text_node(&T, t, st, -1) == 0) {
+        if (!t->selfclose) text_tree(&T, p, 0, depth + 1);
+        T.nd[0].c1 = T.nc;
+        if (T.nc) text_layout(&T);
+    }
+    free(T.nd);
+    free(T.c);
+    X->nloc = 0;
+    return end;
 }
 
 /* ------------------------------------------------------------------ the tree */
@@ -1933,6 +2690,45 @@ static int get_filter(pctx *X, const char *id) {
     return s->nfx++;
 }
 
+/* what an element defined elsewhere (a clip path's or mask's content) inherits: the
+ * properties of its own ancestors, found by walking the document to its start tag at off.
+ * Not their transforms or opacity: those come from where it is used. */
+static void inherited_style(pctx *X, long off, style *out) {
+    style_root(out);
+    style *stk = malloc(sizeof(style) * (MAX_DEPTH + 2));
+    if (!stk) return;
+    style_root(&stk[0]);
+    int d = 0, over = 0; /* over: levels deeper than the stack, which repeat its top */
+    const char *p = X->text;
+    for (;;) {
+        xtag t;
+        int kind;
+        const char *q = xml_next(p, X->end, &t, &kind);
+        if (kind == XT_EOF) break;
+        if (kind == XT_START) {
+            if (t.start - X->text == off) {
+                *out = stk[d];
+                break;
+            }
+            if (!t.selfclose) {
+                if (d < MAX_DEPTH) {
+                    element_style(X, &t, &stk[d], &stk[d + 1]);
+                    d++;
+                } else
+                    over++;
+            }
+        } else if (over)
+            over--;
+        else if (d > 0)
+            d--;
+        p = q;
+    }
+    free(stk);
+    mat_id(out->ctm);
+    out->op_parent = out->op_own = 1;
+    out->display_none = 0;
+}
+
 static int group_begin(pctx *X, style *st) {
     if (X->in_clip || X->failed) return -1;
     if (!(st->clip_url[0] || st->mask_url[0] || st->filter_url[0] || st->op_own < 1)) return -1;
@@ -2038,7 +2834,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
                 return;
             }
             style root, cs;
-            style_root(&root);
+            inherited_style(X, coff, &root);
             element_style(X, &ct, &root, &cs); /* clip-rule, and the clipPath's transform */
             if (units_obb) b1u_mat_mul(cs.ctm, O, cs.ctm);
             b1u_mat_mul(cs.ctm, st->ctm, cs.ctm);
@@ -2080,7 +2876,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
                 return;
             }
             style root, ms;
-            style_root(&root);
+            inherited_style(X, moff, &root);
             element_style(X, &mt, &root, &ms);
             mat_id(ms.ctm);
             ms.op_own = 1;
@@ -2134,7 +2930,7 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
         name_is(ln, lnl, "script") || name_is(ln, lnl, "marker") || name_is(ln, lnl, "clipPath") || name_is(ln, lnl, "mask") ||
         name_is(ln, lnl, "filter"))
         return SKIP();
-    if (name_is(ln, lnl, "text") || name_is(ln, lnl, "image") || name_is(ln, lnl, "pattern") || name_is(ln, lnl, "foreignObject")) {
+    if (name_is(ln, lnl, "image") || name_is(ln, lnl, "pattern") || name_is(ln, lnl, "foreignObject")) {
         note_skip(X->s, ln, lnl);
         return SKIP();
     }
@@ -2145,7 +2941,8 @@ static const char *walk_element(pctx *X, const xtag *t, const char *p, const sty
     int is_use = name_is(ln, lnl, "use");
     int is_shape = name_is(ln, lnl, "path") || name_is(ln, lnl, "rect") || name_is(ln, lnl, "circle") || name_is(ln, lnl, "ellipse") ||
                    name_is(ln, lnl, "line") || name_is(ln, lnl, "polyline") || name_is(ln, lnl, "polygon");
-    if (X->in_clip && !is_use && !is_shape) return SKIP(); /* a clip path holds shapes and <use> only */
+    int is_text = name_is(ln, lnl, "text");
+    if (X->in_clip && !is_use && !is_shape && !is_text) return SKIP(); /* a clip path holds shapes, text and <use> only */
     if (is_use) { /* x and y translate the <use> itself, after its transform (as browsers do) */
         float T[6];
         mat_id(T);
@@ -2212,6 +3009,7 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
         }
         return SKIP();
     }
+    if (name_is(ln, lnl, "text")) return walk_text(X, t, p, &st, depth);
     if (element_geometry(X, t, ln, lnl)) {
         add_shape(X, &st);
         return SKIP();
@@ -3216,6 +4014,32 @@ static int rctx_cols(rctx *R, int xa, int xb) {
     return 0;
 }
 
+/* synthetic bold: the fill's outline stroked with miter joins, its pieces winding the way the
+ * fill does so that the nonzero union is the grown glyph */
+static void embolden_edges(rctx *R, float hw) {
+    const poly *P = &R->fillp;
+    float a = 0;
+    R->strokep.n = R->strokep.nc = 0;
+    for (int c = 0; c < P->nc; c++) {
+        int s0 = P->start[c], e0 = c + 1 < P->nc ? P->start[c + 1] : P->n;
+        for (int i = s0; i < e0; i++) {
+            int j = i + 1 < e0 ? i + 1 : s0;
+            a += P->xy[2 * i] * P->xy[2 * j + 1] - P->xy[2 * j] * P->xy[2 * i + 1];
+        }
+        stroke_polyline(&R->strokep, P->xy + 2 * s0, e0 - s0, 1, hw, JOIN_MITER, CAP_BUTT, 4);
+    }
+    const poly *Q = &R->strokep;
+    for (int c = 0; c < Q->nc; c++) {
+        int s0 = Q->start[c], e0 = c + 1 < Q->nc ? Q->start[c + 1] : Q->n;
+        if (e0 - s0 < 2) continue;
+        for (int i = s0; i < e0; i++) {
+            int j = i + 1 < e0 ? i + 1 : s0;
+            if (a < 0) edge_add(R, Q->xy[2 * j], Q->xy[2 * j + 1], Q->xy[2 * i], Q->xy[2 * i + 1]);
+            else edge_add(R, Q->xy[2 * i], Q->xy[2 * i + 1], Q->xy[2 * j], Q->xy[2 * j + 1]);
+        }
+    }
+}
+
 static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
     float msc = mat_scale(m);
     { /* skip shapes outside the target */
@@ -3244,6 +4068,7 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
         R->ne = 0;
         if (!pass) {
             edges_from_poly(R, &R->fillp);
+            if (sh->embolden > 0) embolden_edges(R, sh->embolden * msc * 0.5f);
             fill_edges(R, sh->evenodd, &Pn);
             continue;
         }

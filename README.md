@@ -27,7 +27,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 729 unit/property + 81 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 747 unit/property + 86 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -245,6 +245,14 @@ opacity, clip paths, masks, and the filter primitives traced SVGs use (blurs, of
 floods, composites, blends, colour matrices, turbulence, displacement). On eleven feature
 sheets they match Chromium with a mean error of 0.1–0.7 of 255.
 
+**Text.** Traced SVGs carry their lettering as `<text>`. B1U reads the machine's TrueType
+and OpenType fonts itself and lays text out the way Chromium does: font matching with
+metric-compatible substitutes, kerning, ligatures, anchors, `textLength`, baselines,
+decorations, and synthetic bold and italic. With the same fonts it matches Chromium to a
+mean error of 0.05–0.85 of 255 on its text sheets, and 3.0 on a page of small text, where
+Chromium hints the glyphs and B1U does not. Not yet: `textPath`, right-to-left text,
+complex scripts and colour emoji.
+
 **Scenes.** A `.b1v` scene animates SVG layers into video: eased keys, an idle sway, and a
 camera with per-layer depth for parallax. Sequence layers play traced frames, with
 cross-fades.
@@ -442,7 +450,7 @@ src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
-src/svg/         SVG reader + anti-aliased rasterizer, vector scenes (.b1v), tracing plumbing
+src/svg/         SVG reader + anti-aliased rasterizer, filters, font reader + text layout, vector scenes (.b1v), tracing plumbing
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio

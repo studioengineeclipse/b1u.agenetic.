@@ -237,6 +237,24 @@ SVG
 run "svg with clip path, mask, opacity and a blur filter" env B1U_SVG_THREADS=1 "$B" svg "$OUT/fx.svg" -w 640 -o "$OUT/fx1.png"
 run "the same on 4 threads" env B1U_SVG_THREADS=4 "$B" svg "$OUT/fx.svg" -w 640 -o "$OUT/fx4.png"
 if cmp -s "$OUT/fx1.png" "$OUT/fx4.png"; then ok "filtered svg: 4 threads = 1 thread, byte for byte"; else bad "filtered svg differs across threads"; fi
+cat > "$OUT/text.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 90"><rect width="320" height="90" fill="#fff"/>
+<text x="160" y="40" text-anchor="middle" font-family="Arial, sans-serif" font-size="28" font-weight="bold">B1U <tspan fill="#c33">text</tspan></text>
+<text x="10" y="78" font-size="16" text-decoration="underline" letter-spacing="1">Kerning AV To, 中文 テスト</text></svg>
+SVG
+run "svg text on 1 thread" env B1U_SVG_THREADS=1 "$B" svg "$OUT/text.svg" -w 640 -o "$OUT/text1.png"
+run "svg text on 4 threads" env B1U_SVG_THREADS=4 "$B" svg "$OUT/text.svg" -w 640 -o "$OUT/text4.png"
+if cmp -s "$OUT/text1.png" "$OUT/text4.png"; then ok "svg text: 4 threads = 1 thread, byte for byte"; else bad "svg text differs across threads"; fi
+if "$B" svg "$OUT/text.svg" --info 2>&1 | grep -q "not drawn"; then
+    echo "  (no readable fonts on this machine: text is reported as not drawn)"
+else
+    ok "svg text drawn with this machine's fonts"
+fi
+if B1U_FONT_SYSTEM=0 B1U_FONT_PATH="$OUT/no-fonts" "$B" svg "$OUT/text.svg" --info 2>&1 | grep -q "not drawn: 2 (text)"; then
+    ok "without fonts, text is reported as not drawn"
+else
+    bad "text without fonts not reported"
+fi
 if command -v python3 >/dev/null 2>&1; then
     run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" -o "$OUT/traced.svg"
 fi
