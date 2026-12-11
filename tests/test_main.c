@@ -2516,6 +2516,110 @@ static void test_svg_text(void) {
     }
 }
 
+/* ------------------------------------------------------------------ svg hairlines */
+
+/* strokes under a pixel wide, drawn as Chromium's Skia draws them on the CPU */
+static void test_svg_hairlines(void) {
+    section("svg hairlines: thin strokes as Skia draws them");
+#define HL(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' width='" #w "' height='" #h "'>" body "</svg>"
+    /* a horizontal hairline centred on a row covers that row alone, alpha scaled by the
+     * width: 0.5 is 128/256 of 255, so 127 */
+    uint8_t *px = svg_draw(HL(40, 20, "<line x1='10' y1='10.5' x2='30' y2='10.5' stroke='#000' stroke-width='0.5'/>"), 40, 20);
+    if (px) {
+        int row = 1, other = 1;
+        for (int x = 0; x < 40; x++) {
+            int want = x >= 10 && x < 30 ? 128 : 255;
+            if (svg_px(px, 40, x, 10)[0] != want) row = 0;
+            if (svg_px(px, 40, x, 9)[0] != 255 || svg_px(px, 40, x, 11)[0] != 255) other = 0;
+        }
+        CHECK(row && other, "0.5 wide line: row 10 at 128 across x 10..29, rows 9 and 11 untouched (%d %d)", svg_px(px, 40, 15, 10)[0],
+              svg_px(px, 40, 15, 9)[0]);
+        free(px);
+    }
+    /* a 45 degree hairline is one pixel per row (Skia's vertical walk), not a smear of three */
+    px = svg_draw(HL(40, 40, "<line x1='10.5' y1='10.5' x2='30.5' y2='30.5' stroke='#000' stroke-width='0.6'/>"), 40, 40);
+    if (px) {
+        int one = 1;
+        for (int y = 11; y < 30; y++)
+            if (svg_px(px, 40, y, y)[0] != 103 || svg_px(px, 40, y - 1, y)[0] != 255 || svg_px(px, 40, y + 1, y)[0] != 255) one = 0;
+        CHECK(one, "45 degree hairline: pixel (y, y) at 103 and its neighbours white (%d %d %d)", svg_px(px, 40, 19, 20)[0], svg_px(px, 40, 20, 20)[0],
+              svg_px(px, 40, 21, 20)[0]);
+        CHECK(svg_px(px, 40, 10, 10)[0] > 103 && svg_px(px, 40, 10, 10)[0] < 255, "the end pixel is half covered (%d)", svg_px(px, 40, 10, 10)[0]);
+        free(px);
+    }
+    /* caps move a hairline's ends out: square by 1/2 pixel, round by pi/8 */
+    double ink[3];
+    const char *caps[3] = {"butt", "round", "square"};
+    for (int k = 0; k < 3; k++) {
+        char buf[256];
+        snprintf(buf, sizeof buf, HL(40, 20, "<line x1='10' y1='10.5' x2='20' y2='10.5' stroke='#000' stroke-width='0.5' stroke-linecap='%s'/>"), caps[k]);
+        px = svg_draw(buf, 40, 20);
+        ink[k] = px ? svg_ink(px, 40, 20, 0) : 0;
+        free(px);
+    }
+    CHECK(ink[0] < ink[1] && ink[1] < ink[2] && fabs(ink[2] - ink[0] - 127.0 / 255) < 0.02, "caps: butt %.3f < round %.3f < square %.3f (one more pixel)",
+          ink[0], ink[1], ink[2]);
+    /* a small circle is Chromium's conics cut into Skia's quads and lines: an octagon of
+     * lines for r = 3, covering each pixel along it about once */
+    px = svg_draw(HL(40, 40, "<circle cx='20' cy='20' r='3' fill='none' stroke='#000' stroke-width='0.5'/>"), 40, 40);
+    if (px) {
+        double c = svg_ink(px, 40, 40, 0);
+        CHECK(c > 8.0 && c < 9.5, "r 3 hairline circle: ink %.2f (18 pixels of travel at alpha 127)", c);
+        CHECK(svg_px(px, 40, 20, 20)[0] == 255 && svg_px(px, 40, 16, 16)[0] == 255, "the circle's inside and the corner outside are untouched");
+        free(px);
+    }
+    /* a plain rect keeps its true width (Chromium frames it): the band 10.0..10.5 is in row 10
+     * alone, where a hairline at 10.25 would reach row 9 (ink 30 less the rounding of 127.5) */
+    px = svg_draw(HL(40, 30, "<rect x='10.25' y='10.25' width='20' height='10' fill='none' stroke='#000' stroke-width='0.5'/>"), 40, 30);
+    if (px) {
+        double c = svg_ink(px, 40, 30, 0);
+        CHECK(fabs(c - 30) < 0.2 && svg_px(px, 40, 20, 9)[0] == 255 && abs(svg_px(px, 40, 20, 10)[0] - 128) <= 1,
+              "plain rect frame: ink %.2f of 30, row 9 %d, row 10 %d", c, svg_px(px, 40, 20, 9)[0], svg_px(px, 40, 20, 10)[0]);
+        free(px);
+    }
+    /* the test is Skia's, on the element's own axes: a unit stroke turned 25 degrees is
+     * 1.12 by Skia's length estimate, so it is a true stroke (ink 30, not the 27.2 a hairline
+     * travels) */
+    px = svg_draw(HL(40, 40, "<g transform='rotate(25 20 20)'><line x1='5' y1='20' x2='35' y2='20' stroke='#000' stroke-width='1'/></g>"), 40, 40);
+    if (px) {
+        double c = svg_ink(px, 40, 40, 0);
+        CHECK(fabs(c - 30) < 0.3, "turned unit stroke drawn at its width: ink %.2f", c);
+        free(px);
+    }
+    /* a viewBox that fits exactly has no offset at all (computed in double, as Blink does) */
+    b1u_svg *s = svg_of("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 340'/>");
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 360, 204, 0, m);
+        CHECK(m[4] == 0 && m[5] == 0 && m[0] == 0.6f && m[3] == 0.6f, "600x340 into 360x204: scale %.9g offset %g,%g", (double)m[0], (double)m[4],
+              (double)m[5]);
+        b1u_svg_free(s);
+    }
+    /* hairlines of every kind draw the same in any number of bands */
+    s = svg_of(HL(120, 90, "<circle cx='30' cy='30' r='20' fill='none' stroke='#036' stroke-width='0.7'/>"
+                           "<ellipse cx='80' cy='30' rx='30' ry='12' fill='#fd8' stroke='#000' stroke-width='0.4' stroke-linecap='round'/>"
+                           "<rect x='10.3' y='55.6' width='40' height='25' rx='6' fill='none' stroke='#c00' stroke-width='0.9'/>"
+                           "<path d='M60,85 C70,40 90,100 115,50' fill='none' stroke='#000' stroke-width='0.5' stroke-linecap='square'/>"
+                           "<line x1='2' y1='88' x2='118' y2='60' stroke='#000' stroke-width='0.8' stroke-dasharray='5 3'/>"));
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 120, 90, 0, m);
+        uint8_t *a = malloc(120 * 90 * 3), *b = malloc(120 * 90 * 3);
+        memset(a, 255, 120 * 90 * 3);
+        memset(b, 255, 120 * 90 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 120, 90, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 120, 90, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 120 * 90 * 3) && svg_ink(a, 120, 90, 0) > 50, "hairlines: 7 bands draw what 1 band draws (ink %.1f)", svg_ink(a, 120, 90, 0));
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+#undef HL
+}
+
 /* ------------------------------------------------------------------ svg structure */
 #define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
 static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
@@ -2989,6 +3093,7 @@ int main(void) {
     test_svg();
     test_svg_groups();
     test_svg_structure();
+    test_svg_hairlines();
     test_svg_text();
     test_vscene();
     test_game();

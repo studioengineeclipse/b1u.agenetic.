@@ -206,15 +206,36 @@ is reported as not drawn only on a machine with no readable font.
 Morphology radii are capped at 128 pixels and turbulence at 24 octaves. Under a rotation,
 filter regions, mask regions and primitive subregions use their axis-aligned bounds.
 
+**Thin strokes.** A stroke no wider than a pixel on the canvas is drawn the way Chromium's
+Skia draws it on the CPU, as a hairline:
+
+- The test is Skia's. The stroke width is measured along each of the element's own axes on
+  the canvas, with Skia's quick length (the longer component plus half the shorter). If
+  both lengths are at most a pixel, the stroke is drawn one pixel wide, its alpha scaled by
+  the mean of the two lengths.
+- The path is cut into lines as Skia cuts it. Cubics go in 2^k equal steps. Circles,
+  ellipses and rounded corners are the conics Chromium draws there, cut into quads and then
+  lines; a circle of radius 3 pixels becomes an octagon.
+- Each line is walked a pixel at a time in Skia's 26.6 fixed point, covering the two pixels
+  that straddle it across its minor axis. The pixels at its ends are scaled by how much of
+  them it spans. Where lines meet, the pixel is blended once for each.
+- Caps move open ends out by 1/2 pixel (square) or π/8 (round); there are no joins.
+- A plain rectangle with miter joins is the exception, as in Chromium: it is framed at its
+  true width.
+
+The viewBox transform is worked out in double precision, as Blink does. In single
+precision an exact fit can leave an offset a rounding error off zero, and a hairline
+lying on a pixel boundary then moves by a row.
+
 **Accuracy.** Measured against Chromium (headless, via Playwright) on fifteen feature
-sheets:
+sheets and one sheet of thin strokes drawn at five scales:
 
 | Sheet | Mean diff (of 255) | Pixels off by more than 64 |
 | --- | --- | --- |
 | shapes | 0.30 | 0.000% |
 | paths and arcs | 0.21 | 0.000% |
 | gradients | 0.21 | 0.000% |
-| transforms, CSS, use, symbol | 0.21 | 0.000% |
+| transforms, CSS, use, symbol | 0.18 | 0.000% |
 | strokes and dashes | 0.42 | 0.027% |
 | group opacity | 0.46 | 0.000% |
 | clip paths | 0.11 | 0.000% |
@@ -223,9 +244,11 @@ sheets:
 | colour filters, morphology, turbulence | 0.61 | 0.078% |
 | all of it nested, rotated, tiled, displaced | 0.71 | 0.455% |
 | viewports, preserveAspectRatio, symbols | 0.09 | 0.000% |
-| markers | 0.19 | 0.003% |
-| patterns | 0.29 | 0.032% |
+| markers | 0.18 | 0.003% |
+| patterns | 0.19 | 0.015% |
 | patterns: chains, fallbacks, masks, filters, text | 0.19 | 0.000% |
+| thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.09, 0.08, 0.06, 0.05 | 0.015% or less |
+| thin strokes at 1.5× (most of them wider than a pixel there) | 0.19 | 0.005% |
 
 - Most differences are at anti-aliased edges, or at the ends of dashes on curves, where
   dash lengths are measured along the flattened curve.
@@ -240,15 +263,20 @@ sheets:
 - A pattern tile draws the same pixels as its content drawn directly, to within 1 of 255,
   in B1U as in Chromium. The pattern sheets' differences are the edges of the shapes
   inside the tiles.
-- The pattern sheet drawn at 1.5× measures 0.15, and at 0.65× it measures 1.02. Two
-  things make up most of the 0.65× figure:
-  - Chromium draws strokes thinner than a device pixel as 1-pixel hairlines with reduced
-    alpha (Skia's hairline rule). B1U draws their true width.
-  - A rotated tile 13 pixels wide: Chromium's float arithmetic comes to a hair over 13
-    and rounds up to 14. B1U takes a size within 1e-5 of a whole number as that number.
-    Forcing 14 pixels matched Chromium to a mean of 0.09, so that cause is confirmed.
-    Which way the rounding falls depends on the last bit of each matrix entry, so B1U
-    does not try to copy it.
+- On the thin-stroke sheet, hairlines at every angle, circles of radius 6 to 28, rounded
+  rects, curves, dashes and caps each match to a mean of 0.2 of 255 or better. What is
+  left is mostly Skia's 8-bit blending (1 of 255 here and there). Two things are drawn
+  differently: a dash on a curve is cut from B1U's flattened curve, and a glyph outline
+  is cut as cubics where Skia cuts a TrueType font's quads.
+- The rest of the 1.5× figure is strokes wider than a pixel, which both renderers fill
+  as outlines with slightly different anti-aliasing. B1U samples 16 sub-scanlines per
+  row; Chromium computes coverage analytically. The strokes sheet (0.42) shows the same.
+- The pattern sheet drawn at 1.5× measures 0.15, and at 0.65× it measures 0.83. Most of
+  the 0.65× figure is a rotated tile 13 pixels wide: Chromium's float arithmetic comes to
+  a hair over 13 and rounds up to 14. B1U takes a size within 1e-5 of a whole number as
+  that number. Forcing 14 pixels matched Chromium to a mean of 0.09, so that cause is
+  confirmed. Which way the rounding falls depends on the last bit of each matrix entry, so
+  B1U does not try to copy it.
 
 **Speed.** 6,000 curved filled shapes, best of three runs:
 
@@ -373,7 +401,11 @@ setting.
   - patterns: both unit systems, a viewBox, `patternTransform`, `href` chains, a pattern on
     a stroke, fallbacks, a cyclic pattern, tile coverage at 10×, and the same bytes on 1 and
     5 threads;
-  - `pathLength` dashes.
+  - `pathLength` dashes;
+  - hairlines: a horizontal one alone on its row at Skia's alpha, a 45° one a pixel per
+    row, the three caps, a small circle, a plain rect framed at its true width, a turned
+    stroke that Skia's test keeps a true stroke, an exact viewBox fit with no offset, and
+    the same bytes on 1 and 7 threads.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.

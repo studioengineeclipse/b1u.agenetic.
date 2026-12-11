@@ -244,8 +244,12 @@ typedef struct {
 } turbtab;
 
 typedef struct {
-    int w, h, wrapx, wrapy;
+    int64_t w, h, wrapx, wrapy; /* doubled each octave: past the lattice they no longer wrap anything */
 } stitchinfo;
+
+/* 2v, held once it is far past any lattice index (an octave doubles it; 24 octaves would
+ * overflow an int) */
+static int64_t stitch_twice(int64_t v) { return v > ((int64_t)1 << 40) || v < -((int64_t)1 << 40) ? v : 2 * v; }
 
 static long tseed_setup(long s) {
     if (s <= 0) s = -(s % (2147483647 - 1)) + 1;
@@ -295,10 +299,10 @@ static double noise2(const turbtab *T, int ch, const double vec[2], const stitch
     int by0 = ((int)t) & TBM, by1 = (by0 + 1) & TBM;
     double ry0 = t - (int)t, ry1 = ry0 - 1.0;
     if (st) {
-        if (bx0 >= st->wrapx) bx0 -= st->w;
-        if (bx1 >= st->wrapx) bx1 -= st->w;
-        if (by0 >= st->wrapy) by0 -= st->h;
-        if (by1 >= st->wrapy) by1 -= st->h;
+        if (bx0 >= st->wrapx) bx0 = (int)((bx0 - st->w) & TBM);
+        if (bx1 >= st->wrapx) bx1 = (int)((bx1 - st->w) & TBM);
+        if (by0 >= st->wrapy) by0 = (int)((by0 - st->h) & TBM);
+        if (by1 >= st->wrapy) by1 = (int)((by1 - st->h) & TBM);
     }
     bx0 &= TBM;
     bx1 &= TBM;
@@ -334,10 +338,10 @@ static double turbulence(const turbtab *T, int ch, const double pt[2], double fx
             fy = (lo > 0 && fy / lo < hi / fy) ? lo : hi;
         }
         sp = &si;
-        si.w = (int)(tw * fx + 0.5);
-        si.wrapx = (int)(tx * fx + TPN + si.w);
-        si.h = (int)(th * fy + 0.5);
-        si.wrapy = (int)(ty * fy + TPN + si.h);
+        si.w = (int64_t)(tw * fx + 0.5);
+        si.wrapx = (int64_t)(tx * fx + TPN + (double)si.w);
+        si.h = (int64_t)(th * fy + 0.5);
+        si.wrapy = (int64_t)(ty * fy + TPN + (double)si.h);
     }
     double sum = 0, vec[2] = {pt[0] * fx, pt[1] * fy}, ratio = 1;
     for (int o = 0; o < oct; o++) {
@@ -348,10 +352,10 @@ static double turbulence(const turbtab *T, int ch, const double pt[2], double fx
         vec[1] *= 2;
         ratio *= 2;
         if (sp) {
-            si.w *= 2;
-            si.wrapx = 2 * si.wrapx - TPN;
-            si.h *= 2;
-            si.wrapy = 2 * si.wrapy - TPN;
+            si.w = stitch_twice(si.w);
+            si.wrapx = stitch_twice(si.wrapx) - TPN;
+            si.h = stitch_twice(si.h);
+            si.wrapy = stitch_twice(si.wrapy) - TPN;
         }
     }
     return sum;

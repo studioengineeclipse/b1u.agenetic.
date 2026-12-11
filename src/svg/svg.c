@@ -133,12 +133,15 @@ typedef struct {
     float fill_a, stroke_a; /* opacity multipliers */
     int evenodd;
     float sw; /* stroke width in root user units */
+    float swv[4]; /* the stroke width along the element's x and y axes, in root space (Skia's hairline test) */
     int join, cap;
     float miter;
     int ndash;
     float dash[8], dash_off;
     float embolden; /* synthetic bold: the fill grows by half this on each side (root units) */
     float bb[4];    /* bounds in root user space, the stroke included */
+    int plain_rect; /* an axis-aligned <rect> without rounded corners (Chromium frames its stroke directly) */
+    int conics;     /* its cubics are quarter ellipses (a circle, an ellipse, a rounded rect) */
 } shape;
 
 typedef struct {
@@ -219,6 +222,8 @@ typedef struct {
     unsigned char *lflag;   /* per loc command: 1 for an arc's pieces before its last */
     int caplflag, arc_inner;
     long markers;  /* marker instances drawn (a bound) */
+    int plain_rect; /* the geometry in loc is a <rect> without rounded corners */
+    int conics;     /* the geometry in loc is an ellipse or a rounded rect */
     int pdepth;    /* the depth of the element being drawn */
     long patterns; /* pattern contents walked (a bound) */
 } pctx;
@@ -1527,6 +1532,8 @@ static int push_item(pctx *X, int kind, int idx) {
 
 static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
+    int plain_rect = X->plain_rect, conics = X->conics; /* read before a pattern's content is walked */
+    X->plain_rect = X->conics = 0;
     if (X->nloc == 0 || st->hidden || st->display_none) return;
     float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
     if (X->bbox_over) memcpy(bb, X->bbox_over, sizeof bb);
@@ -1551,12 +1558,15 @@ static void add_shape(pctx *X, const style *st) {
     }
     float sc = mat_scale(st->ctm);
     sh.sw = st->sw * sc;
+    for (int k = 0; k < 4; k++) sh.swv[k] = st->ctm[k] * st->sw;
     sh.embolden = X->emb * sc;
     if (sh.sw <= 0) sh.stroke.kind = PAINT_NONE;
     if ((sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0)) return;
     sh.join = st->join;
     sh.cap = st->cap;
     sh.miter = st->miter;
+    sh.plain_rect = plain_rect && ((st->ctm[1] == 0 && st->ctm[2] == 0) || (st->ctm[0] == 0 && st->ctm[3] == 0));
+    sh.conics = conics;
     sh.ndash = st->ndash;
     for (int i = 0; i < st->ndash; i++) sh.dash[i] = st->dash[i] * sc;
     sh.dash_off = st->dash_off * sc;
@@ -1637,6 +1647,7 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
     const b1u_svg *s = X->s;
     float rw = s->vb[2], rh = s->vb[3], rd = sqrtf((rw * rw + rh * rh) * 0.5f);
     X->nloc = 0;
+    X->plain_rect = X->conics = 0;
     if (name_is(ln, lnl, "path")) {
         const xattr *d = attr(t, "d");
         if (d) parse_path(X, d->v, d->v + d->vl);
@@ -1654,6 +1665,7 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
         ry = fminf(ry, h * 0.5f);
         if (rx <= 0 || ry <= 0) {
             float p0[2] = {x, y}, p1[2] = {x + w, y}, p2[2] = {x + w, y + h}, p3[2] = {x, y + h};
+            X->plain_rect = 1;
             loc_push(X, PC_MOVE, p0);
             loc_push(X, PC_LINE, p1);
             loc_push(X, PC_LINE, p2);
@@ -1662,6 +1674,7 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
         } else {
             const float k = 0.5522847498f;
             float m[2] = {x + rx, y};
+            X->conics = 1;
             loc_push(X, PC_MOVE, m);
             float l1[2] = {x + w - rx, y};
             loc_push(X, PC_LINE, l1);
@@ -1681,14 +1694,20 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
     }
     if (name_is(ln, lnl, "circle")) {
         float r = attr_len(t, "r", rd, 0);
-        if (r > 0) ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), r, r);
+        if (r > 0) {
+            ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), r, r);
+            X->conics = 1;
+        }
         return 1;
     }
     if (name_is(ln, lnl, "ellipse")) {
         float rx = attr_len(t, "rx", rw, -1), ry = attr_len(t, "ry", rh, -1);
         if (rx < 0) rx = ry;
         if (ry < 0) ry = rx;
-        if (rx > 0 && ry > 0) ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), rx, ry);
+        if (rx > 0 && ry > 0) {
+            ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), rx, ry);
+            X->conics = 1;
+        }
         return 1;
     }
     if (name_is(ln, lnl, "line")) {
@@ -2368,17 +2387,22 @@ static int viewbox_of(const xtag *t, float v[4]) {
 
 /* a viewBox v into the viewport (x, y, w, h) by preserveAspectRatio (al, sl) */
 static void fit_box(const float v[4], int al, int sl, float x, float y, float w, float h, float M[6]) {
-    float sx = w / v[2], sy = h / v[3];
-    if (al) sx = sy = sl ? fmaxf(sx, sy) : fminf(sx, sy);
-    M[0] = sx;
-    M[1] = M[2] = 0;
-    M[3] = sy;
-    M[4] = x - v[0] * sx;
-    M[5] = y - v[1] * sy;
+    /* in double, as Blink computes it (SVGPreserveAspectRatio::ComputeTransform): the scale
+     * of the axis the aspect ratios pick, the slack of the other axis aligned. In float, the
+     * slack of an exact fit can come out a rounding error off zero, which moves hairlines. */
+    double vw = v[2], vh = v[3], sx = (double)w / vw, sy = (double)h / vh, ox = 0, oy = 0;
     if (al) {
-        M[4] += (w - v[2] * sx) * 0.5f * (float)((al - 1) % 3);
-        M[5] += (h - v[3] * sy) * 0.5f * (float)((al - 1) / 3);
+        double lr = vw / vh, pr = (double)w / (double)h;
+        int by_h = sl ? lr >= pr : lr < pr, ax = (al - 1) % 3, ay = (al - 1) / 3;
+        sx = sy = by_h ? sy : sx;
+        if (by_h) ox = ax == 1 ? w * 0.5 - vw * sx * 0.5 : ax == 2 ? w - vw * sx : 0;
+        else oy = ay == 1 ? h * 0.5 - vh * sy * 0.5 : ay == 2 ? h - vh * sy : 0;
     }
+    M[0] = (float)sx;
+    M[1] = M[2] = 0;
+    M[3] = (float)sy;
+    M[4] = (float)(x + ox - v[0] * sx);
+    M[5] = (float)(y + oy - v[1] * sy);
 }
 
 /* a viewport (nested <svg>, a <symbol> through <use>, a <marker>): x, y, width, height
@@ -4768,6 +4792,487 @@ static void embolden_edges(rctx *R, float hw) {
 
 static float *render_offscreen(rctx *R, const b1u_svg *s, int i0, int i1, const int r[4], const float m[6]);
 
+/* Skia's quick vector length (up to 12% over) */
+static float fast_len(float x, float y) {
+    x = fabsf(x);
+    y = fabsf(y);
+    return x > y ? x + 0.5f * y : y + 0.5f * x;
+}
+
+/* ---- hairlines as Chromium's Skia draws them on the CPU (SkScan_Antihair, SkScan_Hairline):
+ * the path in device space cut into lines, curves by Skia's own subdivision; each line
+ * walked along its major axis a pixel at a time in 26.6 and 16.16 fixed point, covering the
+ * two pixels across the minor axis that straddle it in proportion to its distance from their
+ * centres, the pixels at its ends scaled by how much of them it spans; each line blended on
+ * its own (where lines meet, a pixel is blended twice). Open ends are moved out by the cap
+ * (square 1/2, round pi/8 of a pixel); there are no joins. */
+
+typedef struct {
+    rctx *R;
+    const painter *Pn;
+} hctx;
+
+enum { HV_DONE = 0, HV_MOVE, HV_LINE, HV_CURVE, HV_CLOSE };
+
+#define HAIR_KAPPA 0.5522847498f /* the cubics of a quarter ellipse (ellipse_path) */
+
+static int64_t sar64(int64_t v, int s) { return v >= 0 ? v >> s : ~(~v >> s); }
+
+static void hair_px(const hctx *H, int64_t x, int64_t y, int a) {
+    const rctx *R = H->R;
+    if (a <= 0 || x < R->xa || x >= R->xb || y < R->ya || y >= R->yb) return;
+    float c = (float)a / 255.0f;
+    composite_row(H->Pn, (int)y, (int)x, (int)x + 1, &c);
+}
+
+/* do_anti_hairline: a line between points in 26.6 fixed point */
+static void hair_fixed(const hctx *H, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    if (llabs(x1 - x0) > 511 * 64 || llabs(y1 - y0) > 511 * 64) {
+        int64_t hx = sar64(x0, 1) + sar64(x1, 1), hy = sar64(y0, 1) + sar64(y1, 1);
+        hair_fixed(H, x0, y0, hx, hy);
+        hair_fixed(H, hx, hy, x1, y1);
+        return;
+    }
+    int horiz = llabs(x1 - x0) > llabs(y1 - y0);
+    int64_t a0 = horiz ? x0 : y0, b0 = horiz ? y0 : x0, a1 = horiz ? x1 : y1, b1 = horiz ? y1 : x1;
+    if (a0 > a1) {
+        int64_t t = a0;
+        a0 = a1;
+        a1 = t;
+        t = b0;
+        b0 = b1;
+        b1 = t;
+    }
+    if (a0 == a1) return; /* a point */
+    int64_t istart = sar64(a0, 6), istop = sar64(a1 + 63, 6), f = b0 * 1024, slope = 0;
+    if (b1 != b0) {
+        slope = (b1 - b0) * 65536 / (a1 - a0);
+        f += sar64(slope * (32 - (a0 & 63)) + 32, 6); /* to the centre of the first pixel */
+    }
+    int s0, s1; /* the end pixels' share, in 64ths */
+    if (istop - istart == 1) {
+        s0 = (int)(a1 - a0);
+        s1 = 0;
+    } else {
+        s0 = (int)(64 - (a0 & 63));
+        s1 = (int)(a1 & 63);
+    }
+    /* only the pixels of this band (the walk is in exact integer steps, so skipping is exact) */
+    const rctx *R = H->R;
+    int64_t lo = (int64_t)(horiz ? R->xa : R->ya) - 1, hi = (int64_t)(horiz ? R->xb : R->yb) + 1;
+    for (int64_t i = istart > lo ? istart : lo; i < istop && i < hi; i++) {
+        int64_t fp = f + (i - istart) * slope + 32768, c = sar64(fp, 16);
+        int a = (int)(sar64(fp, 8) & 0xFF), mod = i == istart ? s0 : i == istop - 1 && s1 > 0 ? s1 : 64;
+        int alo = ((255 - a) * mod) >> 6, ahi = (a * mod) >> 6;
+        if (horiz) {
+            hair_px(H, i, c - 1, alo);
+            hair_px(H, i, c, ahi);
+        } else {
+            hair_px(H, c - 1, i, alo);
+            hair_px(H, c, i, ahi);
+        }
+    }
+}
+
+/* one line in device space: chopped to +-32767 as Skia does first, then to 26.6 by truncation */
+static void hair_line(const hctx *H, float x0, float y0, float x1, float y1) {
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return;
+    const rctx *R = H->R; /* nothing is drawn two pixels beyond the line's bounds */
+    if (fmaxf(x0, x1) < (float)R->xa - 2 || fminf(x0, x1) > (float)R->xb + 2 || fmaxf(y0, y1) < (float)R->ya - 2 || fminf(y0, y1) > (float)R->yb + 2) return;
+    const double L = 32767;
+    if (fabsf(x0) > L || fabsf(y0) > L || fabsf(x1) > L || fabsf(y1) > L) {
+        double t0 = 0, t1 = 1, d[2] = {(double)x1 - x0, (double)y1 - y0}, p[2] = {x0, y0};
+        for (int k = 0; k < 2; k++)
+            for (int side = -1; side <= 1; side += 2) { /* keep side * (p + t d) <= L */
+                double num = L - side * p[k], den = side * d[k];
+                if (den == 0) {
+                    if (num < 0) return;
+                } else if (den > 0) {
+                    if (num / den < t1) t1 = num / den;
+                } else if (num / den > t0) {
+                    t0 = num / den;
+                }
+            }
+        if (t0 >= t1) return;
+        float nx0 = (float)(p[0] + t0 * d[0]), ny0 = (float)(p[1] + t0 * d[1]);
+        x1 = (float)(p[0] + t1 * d[0]);
+        y1 = (float)(p[1] + t1 * d[1]);
+        x0 = nx0;
+        y0 = ny0;
+    }
+    hair_fixed(H, (int64_t)(x0 * 64), (int64_t)(y0 * 64), (int64_t)(x1 * 64), (int64_t)(y1 * 64));
+}
+
+static void hair_pts(const hctx *H, const float *p, int n) {
+    for (int i = 0; i + 1 < n; i++) hair_line(H, p[2 * i], p[2 * i + 1], p[2 * i + 2], p[2 * i + 3]);
+}
+
+/* a quad in 2^level lines, level from how far its control point is off the chord's middle,
+ * so that the subdivisions (each four times closer) bring that under a pixel */
+static void hair_quad(const hctx *H, const float *p) {
+    float dx = fabsf(0.5f * (p[0] + p[4]) - p[2]), dy = fabsf(0.5f * (p[1] + p[5]) - p[3]);
+    if (!(dx < 1e9f && dy < 1e9f)) return;
+    uint32_t ix = (uint32_t)ceilf(dx), iy = (uint32_t)ceilf(dy), d = ix > iy ? ix + (iy >> 1) : iy + (ix >> 1);
+    int bits = 0; /* 32 less the leading zeros */
+    while (bits < 32 && d >> bits) bits++;
+    int level = (1 + bits) >> 1;
+    if (level > 5) level = 5;
+    int lines = 1 << level;
+    float tmp[2 * 33];
+    float cx = p[0], cy = p[1], bx = (p[2] - cx) + (p[2] - cx), by = (p[3] - cy) + (p[3] - cy);
+    float ax = p[4] - (p[2] + p[2]) + cx, ay = p[5] - (p[3] + p[3]) + cy, dt = 1.0f / (float)lines, t = 0;
+    tmp[0] = p[0];
+    tmp[1] = p[1];
+    for (int i = 1; i < lines; i++) {
+        t = t + dt;
+        tmp[2 * i] = (ax * t + bx) * t + cx;
+        tmp[2 * i + 1] = (ay * t + by) * t + cy;
+    }
+    tmp[2 * lines] = p[4];
+    tmp[2 * lines + 1] = p[5];
+    hair_pts(H, tmp, lines + 1);
+}
+
+/* a cubic Skia takes as well behaved: in 2^k equal steps of t, k from how far its control
+ * points are from the thirds of its chord (an eighth of a pixel, then four times more each) */
+static void hair_cubic1(const hctx *H, const float *p) {
+    const float third = 1.0f / 3.0f, two3 = 2.0f / 3.0f;
+    float d = fmaxf(fmaxf(fabsf(p[2] - (third * p[6] + two3 * p[0])), fabsf(p[4] - (third * p[0] + two3 * p[6]))),
+                    fmaxf(fabsf(p[3] - (third * p[7] + two3 * p[1])), fabsf(p[5] - (third * p[1] + two3 * p[7]))));
+    float tol = 1.0f / 8;
+    int lines = 1 << 9;
+    for (int i = 0; i < 9; i++) {
+        if (d < tol) {
+            lines = 1 << i;
+            break;
+        }
+        tol *= 4;
+    }
+    if (lines == 1) {
+        hair_line(H, p[0], p[1], p[6], p[7]);
+        return;
+    }
+    float tmp[2 * 513], A[2], B[2], C[2], D[2];
+    for (int k = 0; k < 2; k++) {
+        float p0 = p[k], p1 = p[2 + k], p2 = p[4 + k], p3 = p[6 + k];
+        A[k] = p3 + 3 * (p1 - p2) - p0;
+        B[k] = 3 * (p2 - (p1 + p1) + p0);
+        C[k] = 3 * (p1 - p0);
+        D[k] = p0;
+    }
+    float dt = 1.0f / (float)lines, t = 0;
+    tmp[0] = p[0];
+    tmp[1] = p[1];
+    for (int i = 1; i < lines; i++) {
+        t = t + dt;
+        for (int k = 0; k < 2; k++) tmp[2 * i + k] = ((A[k] * t + B[k]) * t + C[k]) * t + D[k];
+    }
+    tmp[2 * lines] = p[6];
+    tmp[2 * lines + 1] = p[7];
+    hair_pts(H, tmp, lines + 1);
+}
+
+/* n / d when it is in (0, 1) */
+static int unit_div(float n, float d, float *r) {
+    if (n < 0) {
+        n = -n;
+        d = -d;
+    }
+    if (d == 0 || n == 0 || n >= d) return 0;
+    float q = n / d;
+    if (!(q > 0)) return 0;
+    *r = q;
+    return 1;
+}
+
+/* the roots in (0, 1) of a t^2 + b t + c, ascending (SkFindUnitQuadRoots) */
+static int unit_quad_roots(float a, float b, float c, float *roots) {
+    if (a == 0) return unit_div(-c, b, roots);
+    double dr = (double)b * b - 4 * (double)a * c;
+    if (dr < 0) return 0;
+    float R = (float)sqrt(dr);
+    if (!isfinite(R)) return 0;
+    float Q = b < 0 ? -(b - R) / 2 : -(b + R) / 2;
+    int n = unit_div(Q, a, roots);
+    n += unit_div(c, Q, roots + n);
+    if (n == 2) {
+        if (roots[0] > roots[1]) {
+            float t = roots[0];
+            roots[0] = roots[1];
+            roots[1] = t;
+        } else if (roots[0] == roots[1]) {
+            n = 1;
+        }
+    }
+    return n;
+}
+
+/* where a cubic's curvature peaks, F' . F'' = 0 (SkFindCubicMaxCurvature): the roots pinned
+ * to [0, 1], ascending, without repeats */
+static int cubic_max_curvature(const float *p, float *t) {
+    float co[4] = {0, 0, 0, 0};
+    for (int k = 0; k < 2; k++) {
+        float a = p[2 + k] - p[k], b = p[4 + k] - 2 * p[2 + k] + p[k], c = p[6 + k] + 3 * (p[2 + k] - p[4 + k]) - p[k];
+        co[0] += c * c;
+        co[1] += 3 * b * c;
+        co[2] += 2 * b * b + c * a;
+        co[3] += a * b;
+    }
+    if (fabsf(co[0]) <= 1.0f / 4096) return unit_quad_roots(co[1], co[2], co[3], t);
+    float inva = 1.0f / co[0], a = co[1] * inva, b = co[2] * inva, c = co[3] * inva;
+    float Q = (a * a - b * 3) / 9, R = (2 * a * a * a - 9 * a * b + 27 * c) / 54;
+    float Q3 = Q * Q * Q, R2MinusQ3 = R * R - Q3, adiv3 = a / 3;
+    if (R2MinusQ3 < 0) { /* three real roots */
+        float x = R / sqrtf(Q3), theta = acosf(x < -1 ? -1 : x > 1 ? 1 : x), neg2RootQ = -2 * sqrtf(Q);
+        float r[3] = {neg2RootQ * cosf(theta / 3) - adiv3, neg2RootQ * cosf((theta + 2 * SVG_PI) / 3) - adiv3,
+                      neg2RootQ * cosf((theta - 2 * SVG_PI) / 3) - adiv3};
+        for (int i = 0; i < 3; i++) r[i] = r[i] < 0 ? 0 : r[i] > 1 ? 1 : r[i];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j + 1 < 3 - i; j++)
+                if (r[j] > r[j + 1]) {
+                    float u = r[j];
+                    r[j] = r[j + 1];
+                    r[j + 1] = u;
+                }
+        int n = 0;
+        for (int i = 0; i < 3; i++)
+            if (!n || r[i] != t[n - 1]) t[n++] = r[i];
+        return n;
+    }
+    float A = powf(fabsf(R) + sqrtf(R2MinusQ3), 0.3333333f);
+    if (R > 0) A = -A;
+    if (A != 0) A += Q / A;
+    A -= adiv3;
+    t[0] = A < 0 ? 0 : A > 1 ? 1 : A;
+    return 1;
+}
+
+/* a cubic: drawn whole when well behaved (its control points within the right angles its
+ * ends make with each other), else first cut where its curvature peaks */
+static void hair_cubic(const hctx *H, const float *p) {
+    int nice = 1;
+    for (int e = 0; e < 2; e++) { /* about each end, towards the other */
+        const float *pv = p + 6 * e, *o = p + 6 * (1 - e);
+        for (int c = 1; c <= 2; c++)
+            if ((p[2 * c] - pv[0]) * (o[0] - pv[0]) + (p[2 * c + 1] - pv[1]) * (o[1] - pv[1]) < 0) nice = 0;
+    }
+    if (nice) {
+        hair_cubic1(H, p);
+        return;
+    }
+    float r[3], t[3], cur[8], last = 0;
+    int nr = cubic_max_curvature(p, r), n = 0;
+    for (int i = 0; i < nr; i++)
+        if (r[i] > 0 && r[i] < 1) t[n++] = r[i];
+    memcpy(cur, p, sizeof cur);
+    for (int i = 0; i < n; i++) {
+        float u = (t[i] - last) / (1 - last), q[8];
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        last = t[i];
+        for (int k = 0; k < 2; k++) {
+            float ab = (cur[2 + k] - cur[k]) * u + cur[k], bc = (cur[4 + k] - cur[2 + k]) * u + cur[2 + k];
+            float cd = (cur[6 + k] - cur[4 + k]) * u + cur[4 + k], abc = (bc - ab) * u + ab, bcd = (cd - bc) * u + bc;
+            float abcd = (bcd - abc) * u + abc;
+            q[k] = cur[k];
+            q[2 + k] = ab;
+            q[4 + k] = abc;
+            q[6 + k] = abcd;
+            cur[k] = abcd;
+            cur[2 + k] = bcd;
+            cur[4 + k] = cd;
+        }
+        hair_cubic1(H, q);
+    }
+    hair_cubic1(H, cur);
+}
+
+static int hair_between(float a, float b, float c) { return (a - b) * (c - b) <= 0; }
+
+/* a conic of weight w as quads (SkConic::chopIntoQuadsPOW2): halved level times, the halves
+ * kept monotonic in y where the whole was; writes the quads' points after the first */
+static float *conic_quads(const float *p, float w, float *out, int level) {
+    if (!level) {
+        memcpy(out, p + 2, 4 * sizeof(float));
+        return out + 4;
+    }
+    float d0[6], d1[6], scale = 1.0f / (1.0f + w), nw = sqrtf(0.5f + w * 0.5f);
+    for (int k = 0; k < 2; k++) {
+        float p0 = p[k], wp1 = w * p[2 + k], p2 = p[4 + k], m = (p0 + (wp1 + wp1) + p2) * scale * 0.5f;
+        d0[k] = p0;
+        d0[2 + k] = (p0 + wp1) * scale;
+        d0[4 + k] = d1[k] = m;
+        d1[2 + k] = (wp1 + p2) * scale;
+        d1[4 + k] = p2;
+    }
+    float sy = p[1], ey = p[5];
+    if (hair_between(sy, p[3], ey)) {
+        float my = d0[5];
+        if (!hair_between(sy, my, ey)) d0[5] = d1[1] = fabsf(my - sy) < fabsf(my - ey) ? sy : ey;
+        if (!hair_between(sy, d0[3], d0[5])) d0[3] = sy;
+        if (!hair_between(d1[1], d1[3], ey)) d1[3] = ey;
+    }
+    out = conic_quads(d0, nw, out, level - 1);
+    return conic_quads(d1, nw, out, level - 1);
+}
+
+/* a conic: as quads within a quarter pixel of it (SkAutoConicToQuads), each drawn as a quad */
+static void hair_conic(const hctx *H, const float *p, float w) {
+    float a = w - 1, k = a / (4 * (2 + a)), x = k * (p[0] - 2 * p[2] + p[4]), y = k * (p[1] - 2 * p[3] + p[5]);
+    float err = sqrtf(x * x + y * y), q[2 * 65];
+    int pow2 = 0;
+    while (pow2 < 5 && !(err <= 0.25f)) {
+        err *= 0.25f;
+        pow2++;
+    }
+    q[0] = p[0];
+    q[1] = p[1];
+    conic_quads(p, w, q + 2, pow2);
+    for (int i = 0; i < 1 << pow2; i++) hair_quad(H, q + 4 * i);
+}
+
+/* SkScan_Hairline's extend_pts: after a move, the start moved back along the tangent there;
+ * before a move, a close or the path's end, the end moved on along it (control points that
+ * coincide with the end move with it) */
+static void hair_extend(int prev, int next, float *pts, int n, float out) {
+    if (prev == HV_MOVE) {
+        int ctrl = 0, controls = n - 1;
+        float tx, ty;
+        do {
+            ctrl++;
+            tx = pts[0] - pts[2 * ctrl];
+            ty = pts[1] - pts[2 * ctrl + 1];
+        } while (tx == 0 && ty == 0 && --controls > 0);
+        if (tx == 0 && ty == 0) {
+            tx = 1;
+            ty = 0;
+            controls = n - 1;
+        } else {
+            float l = sqrtf(tx * tx + ty * ty);
+            tx /= l;
+            ty /= l;
+        }
+        int k = 0;
+        do {
+            pts[2 * k] += tx * out;
+            pts[2 * k + 1] += ty * out;
+            k++;
+        } while (++controls < n);
+    }
+    if (next == HV_MOVE || next == HV_DONE || next == HV_CLOSE) {
+        int ctrl = n - 1, controls = n - 1;
+        float tx, ty;
+        do {
+            ctrl--;
+            tx = pts[2 * (n - 1)] - pts[2 * ctrl];
+            ty = pts[2 * (n - 1) + 1] - pts[2 * ctrl + 1];
+        } while (tx == 0 && ty == 0 && --controls > 0);
+        if (tx == 0 && ty == 0) {
+            tx = -1;
+            ty = 0;
+            controls = n - 1;
+        } else {
+            float l = sqrtf(tx * tx + ty * ty);
+            tx /= l;
+            ty /= l;
+        }
+        int k = n - 1;
+        do {
+            pts[2 * k] += tx * out;
+            pts[2 * k + 1] += ty * out;
+            k--;
+        } while (++controls < n);
+    }
+}
+
+static float hair_outset(int cap) { return cap == CAP_SQUARE ? 0.5f : cap == CAP_ROUND ? SVG_PI / 8 : 0; }
+
+/* the verb after command i as Skia's path iterator gives it (a move is implied after a close) */
+static int hair_next(const b1u_svg *s, const shape *sh, int i) {
+    if (i + 1 >= sh->nc) return HV_DONE;
+    int op = s->cmd[sh->c0 + i + 1].op;
+    if (op == PC_MOVE) return HV_MOVE;
+    if (op == PC_CLOSE) return HV_CLOSE;
+    if (s->cmd[sh->c0 + i].op == PC_CLOSE) return HV_MOVE;
+    return op == PC_LINE ? HV_LINE : HV_CURVE;
+}
+
+/* a shape's path as a hairline (hair_path), segment by segment in device space; the cubics
+ * of an ellipse or a rounded corner are the conics Chromium has there (weight sqrt(2)/2, the
+ * control point where the cubic's end tangents meet) */
+static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const float m[6]) {
+    float out = hair_outset(sh->cap), fx = 0, fy = 0, lx = 0, ly = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+    int prev = HV_DONE;
+    for (int i = 0; i < sh->nc; i++) {
+        const pcmd *c = &s->cmd[sh->c0 + i];
+        if (c->op == PC_MOVE) {
+            mat_apply(m, c->p[0], c->p[1], &cx, &cy);
+            fx = lx = sx = cx;
+            fy = ly = sy = cy;
+            prev = HV_MOVE;
+            continue;
+        }
+        if (c->op == PC_CLOSE) {
+            float q[4] = {lx, ly, fx, fy};
+            if (out > 0 && prev == HV_MOVE) hair_extend(prev, hair_next(s, sh, i), q, 2, out);
+            hair_line(H, q[0], q[1], q[2], q[3]);
+            cx = sx;
+            cy = sy;
+            prev = HV_CLOSE;
+            continue;
+        }
+        if (prev == HV_CLOSE || prev == HV_DONE) { /* the move Skia puts after a close */
+            fx = lx = cx;
+            fy = ly = cy;
+            prev = HV_MOVE;
+        }
+        float pts[8];
+        int n = 2;
+        pts[0] = cx;
+        pts[1] = cy;
+        mat_apply(m, c->p[0], c->p[1], &pts[2], &pts[3]);
+        if (c->op == PC_CUBIC) {
+            mat_apply(m, c->p[2], c->p[3], &pts[4], &pts[5]);
+            mat_apply(m, c->p[4], c->p[5], &pts[6], &pts[7]);
+            n = 4;
+            if (sh->conics) {
+                pts[2] = cx + (pts[2] - cx) / HAIR_KAPPA;
+                pts[3] = cy + (pts[3] - cy) / HAIR_KAPPA;
+                pts[4] = pts[6];
+                pts[5] = pts[7];
+                n = 3;
+            }
+        }
+        cx = pts[2 * n - 2];
+        cy = pts[2 * n - 1];
+        if (out > 0) hair_extend(prev, hair_next(s, sh, i), pts, n, out);
+        if (n == 2) hair_line(H, pts[0], pts[1], pts[2], pts[3]);
+        else if (n == 3) hair_conic(H, pts, 0.707106781f);
+        else hair_cubic(H, pts);
+        lx = pts[2 * n - 2];
+        ly = pts[2 * n - 1];
+        if (prev == HV_MOVE) {
+            fx = pts[0];
+            fy = pts[1];
+        }
+        prev = c->op == PC_LINE ? HV_LINE : HV_CURVE;
+    }
+}
+
+/* dashes as hairlines: each dash a path of its own (a move, then its lines) */
+static void hair_dashes(const hctx *H, const poly *D, int cap) {
+    float out = hair_outset(cap);
+    for (int c = 0; c < D->nc; c++) {
+        if (D->closed[c] == 2) continue;
+        int a = D->start[c], n = (c + 1 < D->nc ? D->start[c + 1] : D->n) - a;
+        const float *p = D->xy + 2 * a;
+        for (int i = 0; i + 1 < n; i++) {
+            float q[4] = {p[2 * i], p[2 * i + 1], p[2 * i + 2], p[2 * i + 3]};
+            if (out > 0) hair_extend(i == 0 ? HV_MOVE : HV_LINE, i + 2 == n ? HV_DONE : HV_LINE, q, 2, out);
+            hair_line(H, q[0], q[1], q[2], q[3]);
+        }
+    }
+}
+
 /* the tile size in pixels for a pattern paint under m (tile space -> canvas): the tile
  * scaled by the length of each of its axes on the canvas, at most 2048 x 2048 pixels in
  * area, rounded up to whole pixels (Skia's picture shader) */
@@ -4922,6 +5427,21 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
             dash_poly(&R->fillp, dl, sh->ndash, sh->dash_off * msc, &R->dashp);
             src = &R->dashp;
             dashed = 1;
+        }
+        /* a stroke under a pixel wide is drawn as Skia draws it (SkDrawTreatAsHairline): a
+         * hairline whose alpha is scaled by the width. A plain rect with miter joins keeps
+         * its true width: Chromium frames it directly. */
+        int axis = (m[1] == 0 && m[2] == 0) || (m[0] == 0 && m[3] == 0);
+        int frame = sh->plain_rect && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash;
+        const float *u = sh->swv; /* the width along the element's axes, on the canvas */
+        float l0 = fast_len(m[0] * u[0] + m[2] * u[1], m[1] * u[0] + m[3] * u[1]), l1 = fast_len(m[0] * u[2] + m[2] * u[3], m[1] * u[2] + m[3] * u[3]);
+        if (!frame && l0 <= 1 && l1 <= 1) {
+            int a8 = (int)(amul * 255.0f + 0.5f), k = (int)((l0 + l1) * 0.5f * 256.0f);
+            Pn.amul = (float)((a8 * k) >> 8) / 255.0f; /* Skia's 8-bit alpha times the coverage */
+            hctx H = {R, &Pn};
+            if (dashed) hair_dashes(&H, src, sh->cap);
+            else hair_shape(&H, s, sh, m);
+            continue;
         }
         R->strokep.n = R->strokep.nc = 0;
         for (int c = 0; c < src->nc; c++) {

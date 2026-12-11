@@ -27,7 +27,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 773 unit/property + 90 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 783 unit/property + 90 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -243,8 +243,10 @@ by content, so each picture is traced once.
 **Rendering.** The SVG reader, rasterizer and filters are B1U's own code. They draw group
 opacity, clip paths, masks, patterns, markers, clipped viewports with
 `preserveAspectRatio`, and the filter primitives traced SVGs use (blurs, offsets, floods,
-composites, blends, colour matrices, turbulence, displacement). On fifteen feature sheets
-they match Chromium with a mean error of 0.1–0.7 of 255.
+composites, blends, colour matrices, turbulence, displacement). Strokes thinner than a
+pixel are drawn as Chromium's Skia draws them, as fixed-point hairlines. On fifteen feature
+sheets they match Chromium with a mean error of 0.1–0.7 of 255, and thin strokes drawn
+at 0.45× to 1× match to 0.05–0.09.
 
 **Text.** Traced SVGs carry their lettering as `<text>`. B1U reads the machine's TrueType
 and OpenType fonts itself and lays text out the way Chromium does: font matching with
