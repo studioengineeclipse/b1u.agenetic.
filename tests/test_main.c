@@ -2578,12 +2578,13 @@ static void test_svg_hairlines(void) {
         free(px);
     }
     /* the test is Skia's, on the element's own axes: a unit stroke turned 25 degrees is
-     * 1.12 by Skia's length estimate, so it is a true stroke (ink 30, not the 27.2 a hairline
-     * travels) */
+     * 1.12 by Skia's length estimate, so it is a true stroke, its outline filled with Skia's
+     * analytic coverage: Chromium draws ink 25.83 there (measured; the band is thin and
+     * slanted, so it comes out under its area of 30), where a hairline would travel 27.2 */
     px = svg_draw(HL(40, 40, "<g transform='rotate(25 20 20)'><line x1='5' y1='20' x2='35' y2='20' stroke='#000' stroke-width='1'/></g>"), 40, 40);
     if (px) {
         double c = svg_ink(px, 40, 40, 0);
-        CHECK(fabs(c - 30) < 0.3, "turned unit stroke drawn at its width: ink %.2f", c);
+        CHECK(fabs(c - 25.83) < 0.3, "turned unit stroke drawn at its width: ink %.2f of Chromium's 25.83", c);
         free(px);
     }
     /* a viewBox that fits exactly has no offset at all (computed in double, as Blink does) */
@@ -2618,6 +2619,84 @@ static void test_svg_hairlines(void) {
         b1u_svg_free(s);
     }
 #undef HL
+}
+
+/* ------------------------------------------------------------------ svg fill coverage */
+
+/* the summed darkness (255 less channel 0) over columns x0..x1-1, rows y0..y1-1 */
+static long svg_dark(const uint8_t *px, int w, int x0, int y0, int x1, int y1) {
+    long t = 0;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) t += 255 - svg_px(px, w, x, y)[0];
+    return t;
+}
+
+static void test_svg_coverage(void) {
+    section("svg fill: Skia's analytic coverage");
+    /* Black shapes on white, each with Chromium's own pixels: the darkness of each shape's box
+     * and some edge pixels, measured from Chromium's rendering of this SVG. A path edge at
+     * x = 10.3 (SkScan_AAAPath) and a <rect> edge at 40.3 (AntiFillRect) differ by one level;
+     * the circle is SkPath::Oval's four conics on its box; Q and T stay quads; the rounded
+     * rect's corners are conics; the ellipse sits under a transform list Blink composes in
+     * double. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='120'>"
+                      "<path d='M10.3 2 L30 2 L30 20 L10.3 20 Z'/><rect x='40.3' y='2' width='20' height='18'/>"
+                      "<circle cx='20.5' cy='40' r='7.3'/><path d='M45 34 L75 36 L50 48 Z'/>"
+                      "<path d='M85 50 Q 100 2 115 50 Z'/><rect x='120.3' y='4.6' width='30.4' height='20.2' rx='6.7'/>"
+                      "<g transform='translate(40 90) rotate(30) scale(1.3 0.8)'><ellipse rx='20' ry='10'/></g>"
+                      "<path d='M90 70 q 20 30 40 0 t 20 20 z'/></svg>";
+    uint8_t *px = svg_draw(svg, 160, 120);
+    if (!px) return;
+    static const struct {
+        const char *what;
+        int x0, y0, x1, y1;
+        long dark;
+    } box[] = {{"path edge", 0, 0, 35, 25, 90414},  {"rect edge", 36, 0, 65, 25, 91818},     {"circle", 10, 30, 32, 50, 41986},
+               {"triangle", 42, 30, 80, 50, 52275}, {"quad", 82, 0, 118, 52, 121732},        {"rounded rect", 118, 0, 155, 28, 146504},
+               {"turned ellipse", 5, 65, 80, 118, 166829}, {"smooth quads", 85, 55, 155, 95, 179403}};
+    for (int i = 0; i < (int)(sizeof box / sizeof box[0]); i++) {
+        long d = svg_dark(px, 160, box[i].x0, box[i].y0, box[i].x1, box[i].y1);
+        CHECK(d == box[i].dark, "%s: darkness %ld, Chromium %ld", box[i].what, d, box[i].dark);
+    }
+    static const struct {
+        int x, y, v;
+    } pt[] = {{10, 10, 77}, {40, 10, 76}, {27, 38, 135}, {13, 38, 127}, {98, 26, 104}, {99, 26, 31},  {96, 27, 97}, {123, 5, 167},
+              {122, 6, 88}, {124, 4, 248}, {120, 9, 127}, {53, 89, 121}, {19, 75, 138}, {149, 74, 180}, {149, 76, 130}};
+    int bad = 0;
+    for (int i = 0; i < (int)(sizeof pt / sizeof pt[0]); i++)
+        if (svg_px(px, 160, pt[i].x, pt[i].y)[0] != pt[i].v) {
+            if (!bad) fprintf(stderr, "  pixel %d,%d is %d, Chromium %d\n", pt[i].x, pt[i].y, svg_px(px, 160, pt[i].x, pt[i].y)[0], pt[i].v);
+            bad++;
+        }
+    CHECK(!bad, "edge pixels as Chromium draws them (%d of %d differ)", bad, (int)(sizeof pt / sizeof pt[0]));
+    free(px);
+    /* the same in any number of bands, at a size where bands cut through every shape */
+    b1u_svg *s = svg_of(svg);
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 480, 360, 0, m);
+        uint8_t *a = malloc(480 * 360 * 3), *b = malloc(480 * 360 * 3);
+        memset(a, 255, 480 * 360 * 3);
+        memset(b, 255, 480 * 360 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 480, 360, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 480, 360, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 480 * 360 * 3) && svg_ink(a, 480, 360, 0) > 8000, "fills: 7 bands draw what 1 band draws (ink %.1f)", svg_ink(a, 480, 360, 0));
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+    /* B1U_SVG_AAA=0 switches back to the area rasterizer: the exact area, 0.7 of the edge */
+    setenv("B1U_SVG_AAA", "0", 1);
+    px = svg_draw(svg, 160, 120);
+    unsetenv("B1U_SVG_AAA");
+    if (px) {
+        CHECK(abs(svg_px(px, 160, 10, 10)[0] - 76) <= 1 && svg_dark(px, 160, 10, 30, 32, 50) != 41986, "B1U_SVG_AAA=0: area coverage (edge pixel %d)",
+              svg_px(px, 160, 10, 10)[0]);
+        free(px);
+    }
 }
 
 /* ------------------------------------------------------------------ svg structure */
@@ -3094,6 +3173,7 @@ int main(void) {
     test_svg_groups();
     test_svg_structure();
     test_svg_hairlines();
+    test_svg_coverage();
     test_svg_text();
     test_vscene();
     test_game();

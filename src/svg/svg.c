@@ -14,12 +14,16 @@
  * the list skips. A group is drawn to a premultiplied float buffer, then filtered
  * (svgfx.c), clipped, masked and composited with its opacity.
  *
- * Drawing flattens each shape through the canvas matrix to within a tenth of a pixel and
- * fills it scanline by scanline: 16 sub-scanlines per pixel row, each crossing's span added
- * with its exact horizontal coverage, the winding counted for the fill rule. A stroke is
- * the nonzero union of a quad per segment, a wedge or disc per join, and its caps.
+ * Drawing fills a shape with Skia's analytic coverage (aaa.c), as Chromium draws it on the
+ * CPU. Glyphs, curved strokes and shapes beyond Skia's fixed-point range take the area
+ * rasterizer here instead: the shape flattened through the canvas matrix to within a tenth
+ * of a pixel and filled scanline by scanline, 16 sub-scanlines per pixel row, each
+ * crossing's span added with its exact horizontal coverage, the winding counted for the
+ * fill rule. A stroke is the nonzero union of a quad per segment, a wedge or disc per join,
+ * and its caps.
  */
 #include "b1u/svg.h"
+#include "aaa.h"
 #include "font.h"
 #include "svgfx.h"
 
@@ -90,10 +94,17 @@ static int grow(void **p, int *cap, int need, size_t sz) {
 }
 
 enum { PC_MOVE = 0, PC_LINE, PC_CUBIC, PC_CLOSE };
+/* A path command. A cubic may stand for a curve Chromium keeps as Skia's quad or conic: then
+ * q[2] > 0 is the conic's weight (1 for a quad) and (q[0], q[1]) its control point. The cubic
+ * is the quad itself raised to degree three, or for a quarter-ellipse conic the usual cubic of
+ * that quarter. Only the edges that follow Skia exactly (aaa_shape_path, hair_shape) use it. */
 typedef struct {
     int op;
     float p[6];
+    float q[3];
 } pcmd;
+
+#define CONIC_W 0.707106781f /* SK_ScalarRoot2Over2: the weight of a quarter ellipse's conic */
 
 enum { PAINT_NONE = 0, PAINT_COLOR, PAINT_GRAD, PAINT_PAT };
 typedef struct {
@@ -140,8 +151,9 @@ typedef struct {
     float dash[8], dash_off;
     float embolden; /* synthetic bold: the fill grows by half this on each side (root units) */
     float bb[4];    /* bounds in root user space, the stroke included */
-    int plain_rect; /* an axis-aligned <rect> without rounded corners (Chromium frames its stroke directly) */
-    int conics;     /* its cubics are quarter ellipses (a circle, an ellipse, a rounded rect) */
+    int plain_rect; /* an axis-aligned <rect> without rounded corners (Chromium frames its stroke directly);
+                     * 2: text decorations, rects of M L L L Z each (Chromium fills them as rects) */
+    int glyph;      /* text glyphs: coverage as a font rasterizer gives it, not Skia's path filler */
 } shape;
 
 typedef struct {
@@ -219,11 +231,11 @@ typedef struct {
     int nrefs;
     const float *bbox_over; /* text: the object bounding box for the next shape's paint */
     float emb;              /* text: synthetic bold for the next shape (local units) */
+    int glyph;              /* text: the next shape is glyphs */
     unsigned char *lflag;   /* per loc command: 1 for an arc's pieces before its last */
     int caplflag, arc_inner;
     long markers;  /* marker instances drawn (a bound) */
-    int plain_rect; /* the geometry in loc is a <rect> without rounded corners */
-    int conics;     /* the geometry in loc is an ellipse or a rounded rect */
+    int plain_rect; /* the geometry in loc is a <rect> without rounded corners (2: decoration rects) */
     int pdepth;    /* the depth of the element being drawn */
     long patterns; /* pattern contents walked (a bound) */
 } pctx;
@@ -1081,9 +1093,117 @@ static void element_style(pctx *X, const xtag *t, const style *parent, style *st
 
 /* ------------------------------------------------------------------ transforms */
 
+/* gfx::SinCosDegrees: exact values at multiples of 45 degrees, the rest reduced to [0, 45] */
+static void sincos_deg(double deg, double *ps, double *pc) {
+    if (!(deg > -90000000.0 && deg < 90000000.0)) {
+        double r = fmod(deg, 360.0) * 3.14159265358979323846 / 180.0;
+        *ps = sin(r);
+        *pc = cos(r);
+        return;
+    }
+    double n45 = deg / 45.0;
+    int oct = (int)n45;
+    if (oct == n45) {
+        static const double h = 1.4142135623730951 / 2, t[8][2] = {{0, 1}, {h, h}, {1, 0}, {h, -h}, {0, -1}, {-h, -h}, {-1, 0}, {-h, h}};
+        *ps = t[oct & 7][0];
+        *pc = t[oct & 7][1];
+        return;
+    }
+    if (deg < 0) --oct;
+    deg -= oct * 45.0;
+    if (oct & 1) deg = 45.0 - deg;
+    double r = deg * 3.14159265358979323846 / 180.0, s = sin(r), c = cos(r);
+    if ((oct + 1) & 2) {
+        double t = s;
+        s = c;
+        c = t;
+    }
+    if (oct & 4) s = -s;
+    if ((oct + 2) & 4) c = -c;
+    *ps = s;
+    *pc = c;
+}
+
+/* gfx::Transform as Blink applies a transform list to it (the SVG transform attribute is a CSS
+ * transform): scale and translation in float while it holds nothing else (AxisTransform2d), a
+ * full matrix in double once anything else comes (Matrix44); each function applies after the
+ * ones before it (M = M T) */
+typedef struct {
+    int full;
+    float sx, sy, tx, ty;
+    double m[6];
+} gxform;
+
+static void gx_full(gxform *g) {
+    if (g->full) return;
+    g->full = 1;
+    g->m[0] = g->sx;
+    g->m[1] = g->m[2] = 0;
+    g->m[3] = g->sy;
+    g->m[4] = g->tx;
+    g->m[5] = g->ty;
+}
+
+static void gx_translate(gxform *g, float x, float y) {
+    if (!g->full) {
+        g->tx += g->sx * x;
+        g->ty += g->sy * y;
+        return;
+    }
+    g->m[4] = g->m[0] * x + g->m[2] * y + g->m[4];
+    g->m[5] = g->m[1] * x + g->m[3] * y + g->m[5];
+}
+
+static void gx_scale(gxform *g, float x, float y) {
+    if (!g->full) {
+        g->sx *= x;
+        g->sy *= y;
+        return;
+    }
+    g->m[0] *= x;
+    g->m[1] *= x;
+    g->m[2] *= y;
+    g->m[3] *= y;
+}
+
+static void gx_rotate(gxform *g, double deg) {
+    double s, c;
+    sincos_deg(deg, &s, &c);
+    if (s == 0 && c == 1) return;
+    gx_full(g);
+    double *m = g->m, a = m[0], b = m[1], cc = m[2], d = m[3];
+    m[0] = a * c + cc * s;
+    m[1] = b * c + d * s;
+    m[2] = cc * c - a * s;
+    m[3] = d * c - b * s;
+}
+
+static void gx_skew(gxform *g, double dx, double dy) {
+    if (!dx && !dy) return;
+    gx_full(g);
+    double tx = tan(dx * 3.14159265358979323846 / 180.0), ty = tan(dy * 3.14159265358979323846 / 180.0);
+    double *m = g->m, a = m[0], b = m[1], c = m[2], d = m[3];
+    m[0] = a + c * ty;
+    m[1] = b + d * ty;
+    m[2] = c + a * tx;
+    m[3] = d + b * tx;
+}
+
+static void gx_matrix(gxform *g, const float *t) {
+    if (t[1] == 0 && t[2] == 0) { /* gfx::Transform::Affine keeps it a scale and translation */
+        gx_translate(g, t[4], t[5]);
+        gx_scale(g, t[0], t[3]);
+        return;
+    }
+    gx_full(g);
+    double *x = g->m, r[6] = {x[0] * t[0] + x[2] * t[1], x[1] * t[0] + x[3] * t[1], x[0] * t[2] + x[2] * t[3],
+                              x[1] * t[2] + x[3] * t[3], x[0] * t[4] + x[2] * t[5] + x[4], x[1] * t[4] + x[3] * t[5] + x[5]};
+    memcpy(g->m, r, sizeof r);
+}
+
+/* the transform list as Blink composes it, rounded to float as Chromium hands it to Skia */
 static int parse_transform(const char *p, const char *e, float out[6]) {
-    float M[6];
-    mat_id(M);
+    gxform G = {0, 1, 1, 0, 0, {1, 0, 0, 1, 0, 0}};
     while (p < e) {
         p = skip_wsc(p, e);
         if (p >= e) break;
@@ -1107,36 +1227,33 @@ static int parse_transform(const char *p, const char *e, float out[6]) {
             if (k < 6) a[k++] = v;
             p = q;
         }
-        float T[6];
-        mat_id(T);
         if (name_is(n, nl, "matrix") && k == 6) {
-            memcpy(T, a, sizeof T);
+            gx_matrix(&G, a);
         } else if (name_is(n, nl, "translate") && k >= 1) {
-            T[4] = a[0];
-            T[5] = k > 1 ? a[1] : 0;
+            gx_translate(&G, a[0], k > 1 ? a[1] : 0);
         } else if (name_is(n, nl, "scale") && k >= 1) {
-            T[0] = a[0];
-            T[3] = k > 1 ? a[1] : a[0];
+            gx_scale(&G, a[0], k > 1 ? a[1] : a[0]);
         } else if (name_is(n, nl, "rotate") && k >= 1) {
-            float r = a[0] * SVG_PI / 180.0f, c = cosf(r), s = sinf(r);
-            T[0] = c;
-            T[1] = s;
-            T[2] = -s;
-            T[3] = c;
-            if (k >= 3) {
-                T[4] = a[1] - c * a[1] + s * a[2];
-                T[5] = a[2] - s * a[1] - c * a[2];
-            }
+            if (k >= 3) gx_translate(&G, a[1], a[2]); /* about (cx, cy) */
+            gx_rotate(&G, a[0]);
+            if (k >= 3) gx_translate(&G, -a[1], -a[2]);
         } else if (name_is(n, nl, "skewX") && k >= 1) {
-            T[2] = tanf(a[0] * SVG_PI / 180.0f);
+            gx_skew(&G, a[0], 0);
         } else if (name_is(n, nl, "skewY") && k >= 1) {
-            T[1] = tanf(a[0] * SVG_PI / 180.0f);
+            gx_skew(&G, 0, a[0]);
         } else {
             return 0;
         }
-        b1u_mat_mul(T, M, M); /* the list applies right to left */
     }
-    memcpy(out, M, sizeof M);
+    if (G.full)
+        for (int j = 0; j < 6; j++) out[j] = (float)G.m[j];
+    else {
+        out[0] = G.sx;
+        out[1] = out[2] = 0;
+        out[3] = G.sy;
+        out[4] = G.tx;
+        out[5] = G.ty;
+    }
     return 1;
 }
 
@@ -1146,8 +1263,8 @@ static int loc_push(pctx *X, int op, const float *p) {
     if (grow((void **)&X->loc, &X->caploc, X->nloc + 1, sizeof(pcmd)) || grow((void **)&X->lflag, &X->caplflag, X->nloc + 1, 1)) return -1;
     X->lflag[X->nloc] = (unsigned char)X->arc_inner;
     pcmd *c = &X->loc[X->nloc++];
+    memset(c, 0, sizeof *c);
     c->op = op;
-    memset(c->p, 0, sizeof c->p);
     int n = op == PC_CUBIC ? 6 : op == PC_CLOSE ? 0 : 2;
     for (int i = 0; i < n; i++) c->p[i] = p[i];
     return 0;
@@ -1156,6 +1273,16 @@ static int loc_push(pctx *X, int op, const float *p) {
 static void loc_cubic(pctx *X, float x1, float y1, float x2, float y2, float x, float y) {
     float p[6] = {x1, y1, x2, y2, x, y};
     loc_push(X, PC_CUBIC, p);
+}
+
+/* a cubic that stands for Skia's conic of weight w (1: a quad) with control point (qx, qy) */
+static void loc_curve(pctx *X, float x1, float y1, float x2, float y2, float x, float y, float qx, float qy, float w) {
+    float p[6] = {x1, y1, x2, y2, x, y};
+    if (loc_push(X, PC_CUBIC, p) < 0) return;
+    pcmd *c = &X->loc[X->nloc - 1];
+    c->q[0] = qx;
+    c->q[1] = qy;
+    c->q[2] = w;
 }
 
 /* an elliptical arc (endpoint form, SVG F.6.5) as cubics of at most 90 degrees */
@@ -1349,7 +1476,7 @@ static void parse_path(pctx *X, const char *p, const char *e) {
                 sy = cy;
                 open = 1;
             }
-            loc_cubic(X, cx + 2.0f / 3.0f * (qx - cx), cy + 2.0f / 3.0f * (qy - cy), x + 2.0f / 3.0f * (qx - x), y + 2.0f / 3.0f * (qy - y), x, y);
+            loc_curve(X, cx + 2.0f / 3.0f * (qx - cx), cy + 2.0f / 3.0f * (qy - cy), x + 2.0f / 3.0f * (qx - x), y + 2.0f / 3.0f * (qy - y), x, y, qx, qy, 1); /* Blink keeps the quad */
             lcx = qx;
             lcy = qy;
             cx = x;
@@ -1532,8 +1659,8 @@ static int push_item(pctx *X, int kind, int idx) {
 
 static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
-    int plain_rect = X->plain_rect, conics = X->conics; /* read before a pattern's content is walked */
-    X->plain_rect = X->conics = 0;
+    int plain_rect = X->plain_rect; /* read before a pattern's content is walked */
+    X->plain_rect = 0;
     if (X->nloc == 0 || st->hidden || st->display_none) return;
     float bb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
     if (X->bbox_over) memcpy(bb, X->bbox_over, sizeof bb);
@@ -1560,13 +1687,13 @@ static void add_shape(pctx *X, const style *st) {
     sh.sw = st->sw * sc;
     for (int k = 0; k < 4; k++) sh.swv[k] = st->ctm[k] * st->sw;
     sh.embolden = X->emb * sc;
+    sh.glyph = X->glyph;
     if (sh.sw <= 0) sh.stroke.kind = PAINT_NONE;
     if ((sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0)) return;
     sh.join = st->join;
     sh.cap = st->cap;
     sh.miter = st->miter;
-    sh.plain_rect = plain_rect && ((st->ctm[1] == 0 && st->ctm[2] == 0) || (st->ctm[0] == 0 && st->ctm[3] == 0));
-    sh.conics = conics;
+    sh.plain_rect = (st->ctm[1] == 0 && st->ctm[2] == 0) || (st->ctm[0] == 0 && st->ctm[3] == 0) ? plain_rect : 0;
     sh.ndash = st->ndash;
     for (int i = 0; i < st->ndash; i++) sh.dash[i] = st->dash[i] * sc;
     sh.dash_off = st->dash_off * sc;
@@ -1588,6 +1715,7 @@ static void add_shape(pctx *X, const style *st) {
             sh.bb[2] = fmaxf(sh.bb[2], c.p[2 * j]);
             sh.bb[3] = fmaxf(sh.bb[3], c.p[2 * j + 1]);
         }
+        if (c.op == PC_CUBIC && c.q[2] > 0) mat_apply(st->ctm, c.q[0], c.q[1], &c.q[0], &c.q[1]);
         s->cmd[s->ncmd++] = c;
     }
     if (sh.stroke.kind != PAINT_NONE || sh.embolden > 0) { /* a miter reaches at most miter x half width; square caps sqrt 2 */
@@ -1611,15 +1739,115 @@ static float attr_len(const xtag *t, const char *name, float ref, float def) {
     return ok ? v : def;
 }
 
-static void ellipse_path(pctx *X, float cx, float cy, float rx, float ry) {
+/* a quarter of an ellipse or a rounded rect from p0 to p3: in Chromium the conic with control
+ * point c, a corner of the box, and weight sqrt(2)/2; kept with the cubic whose control points
+ * lie on the conic's end tangents, a fraction k of the way to that corner */
+static void quarter_cubic(pctx *X, const float *p0, const float *c, const float *p3) {
     const float k = 0.5522847498f;
-    float m[2] = {cx + rx, cy};
-    loc_push(X, PC_MOVE, m);
-    loc_cubic(X, cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
-    loc_cubic(X, cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
-    loc_cubic(X, cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
-    loc_cubic(X, cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
+    loc_curve(X, p0[0] + k * (c[0] - p0[0]), p0[1] + k * (c[1] - p0[1]), p3[0] + k * (c[0] - p3[0]), p3[1] + k * (c[1] - p3[1]), p3[0], p3[1], c[0], c[1], CONIC_W);
+}
+
+/* an ellipse on box (l, t, r, b) as Skia builds it (SkPathRawShapes::Oval): clockwise from the
+ * top (start 0) or the right (start 1); the midpoints are SkRect::centerX/Y */
+static void oval_path(pctx *X, float l, float t, float r, float b, int start) {
+    float mx = (float)(((double)l + r) * 0.5), my = (float)(((double)t + b) * 0.5);
+    const float ov[4][2] = {{mx, t}, {r, my}, {mx, b}, {l, my}}, co[4][2] = {{l, t}, {r, t}, {r, b}, {l, b}};
+    loc_push(X, PC_MOVE, ov[start]);
+    for (int i = 1; i <= 4; i++) quarter_cubic(X, ov[(start + i - 1) & 3], co[(start + i) & 3], ov[(start + i) & 3]);
     loc_push(X, PC_CLOSE, NULL);
+}
+
+/* <circle> and <ellipse>: Blink draws the oval on the box (cx - rx, cy - ry) sized 2 rx by 2 ry
+ * (LayoutSVGEllipse, SkCanvas::drawOval), which Skia starts at its right */
+static void ellipse_path(pctx *X, float cx, float cy, float rx, float ry) {
+    float l = cx - rx, t = cy - ry;
+    oval_path(X, l, t, l + rx * 2, t + ry * 2, 1);
+}
+
+/* a rounded rect on box (l, t, r, b) with corner radii (rx, ry) as Skia builds it
+ * (SkPathRawShapes::RRect from start 0, clockwise: the top side first) */
+static void rrect_path(pctx *X, float l, float t, float r, float b, float rx, float ry) {
+    const float p[8][2] = {{l + rx, t}, {r - rx, t}, {r, t + ry}, {r, b - ry}, {r - rx, b}, {l + rx, b}, {l, b - ry}, {l, t + ry}};
+    const float co[4][2] = {{r, t}, {r, b}, {l, b}, {l, t}};
+    loc_push(X, PC_MOVE, p[0]);
+    for (int i = 0; i < 4; i++) {
+        loc_push(X, PC_LINE, p[2 * i + 1]);
+        quarter_cubic(X, p[2 * i + 1], co[i], p[(2 * i + 2) & 7]);
+    }
+    loc_push(X, PC_CLOSE, NULL);
+}
+
+/* SkRRect's fitting of radii to the sides (SkScaleToSides::AdjustRadii) */
+static void rrect_adjust(double scale, float *a, float *b, float lo, float hi) {
+    const double limit = fmin((double)hi - (double)lo, (double)(hi - lo));
+    if (scale < 1.0) {
+        *a = (float)((double)*a * scale);
+        *b = (float)((double)*b * scale);
+    }
+    if (hi - *b < lo) *b = nextafterf(hi - lo, 0.0f);
+    if (lo + *a > hi) *a = nextafterf(hi - lo, 0.0f);
+    if (*a + *b > limit) {
+        float *mn = a, *mx = b;
+        if (*mn > *mx) {
+            mn = b;
+            mx = a;
+        }
+        float nmin = *mn, nmax = (float)(limit - nmin);
+        while (nmax + nmin > limit && nmax > 0.0f) nmax = nextafterf(nmax, 0.0f);
+        *mx = nmax;
+    }
+}
+
+static double rrect_min_scale(double r1, double r2, double limit, double cur) { return r1 + r2 > limit ? fmin(cur, limit / (r1 + r2)) : cur; }
+
+static void rrect_flush(float *a, float *b) {
+    if (*a + *b == *a) *b = 0;
+    else if (*a + *b == *b) *a = 0;
+}
+
+/* SkRRect::setRectRadii with radii (rx, ry) at all four corners of box (l, t, r, b), which is
+ * finite and not empty: 0 when Skia makes it a plain rect, 2 an oval, 1 a rounded rect with
+ * the radii it keeps in *rx, *ry */
+static int skia_rrect(float l, float t, float r, float b, float *rx, float *ry) {
+    if (!(*rx > 0) || !(*ry > 0) || !isfinite(*rx) || !isfinite(*ry)) return 0; /* clamp_to_zero: square corners */
+    float c[4][2];
+    for (int i = 0; i < 4; i++) {
+        c[i][0] = *rx;
+        c[i][1] = *ry;
+    }
+    int circular = *rx == *ry;
+    double w = (double)r - (double)l, h = (double)b - (double)t, sc = 1.0;
+    sc = rrect_min_scale(c[0][0], c[1][0], w, sc);
+    sc = rrect_min_scale(c[1][1], c[2][1], h, sc);
+    sc = rrect_min_scale(c[2][0], c[3][0], w, sc);
+    sc = rrect_min_scale(c[3][1], c[0][1], h, sc);
+    rrect_flush(&c[0][0], &c[1][0]);
+    rrect_flush(&c[1][1], &c[2][1]);
+    rrect_flush(&c[2][0], &c[3][0]);
+    rrect_flush(&c[3][1], &c[0][1]);
+    rrect_adjust(sc, &c[0][0], &c[1][0], l, r);
+    rrect_adjust(sc, &c[1][1], &c[2][1], t, b);
+    rrect_adjust(sc, &c[3][0], &c[2][0], l, r);
+    rrect_adjust(sc, &c[0][1], &c[3][1], t, b);
+    int square = 1;
+    for (int i = 0; i < 4; i++) {
+        if (c[i][0] <= 0 || c[i][1] <= 0) c[i][0] = c[i][1] = 0;
+        else square = 0;
+    }
+    float mx = c[0][0], my = c[0][1];
+    if (!square) { /* the corners were alike: they stay alike */
+        for (int i = 1; i < 4; i++) {
+            mx = fminf(mx, c[i][0]);
+            my = fminf(my, c[i][1]);
+        }
+        if (circular) mx = my = fminf(mx, my);
+    }
+    if (mx == 0 || my == 0) return 0;
+    float hw = (float)((-(double)l + r) * 0.5), hh = (float)((-(double)t + b) * 0.5);
+    if (mx >= hw && my >= hh) return 2;
+    *rx = mx;
+    *ry = my;
+    return 1;
 }
 
 static void points_path(pctx *X, const xattr *a, int close) {
@@ -1647,7 +1875,7 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
     const b1u_svg *s = X->s;
     float rw = s->vb[2], rh = s->vb[3], rd = sqrtf((rw * rw + rh * rh) * 0.5f);
     X->nloc = 0;
-    X->plain_rect = X->conics = 0;
+    X->plain_rect = 0;
     if (name_is(ln, lnl, "path")) {
         const xattr *d = attr(t, "d");
         if (d) parse_path(X, d->v, d->v + d->vl);
@@ -1656,38 +1884,28 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
     if (name_is(ln, lnl, "rect")) {
         float x = attr_len(t, "x", rw, 0), y = attr_len(t, "y", rh, 0), w = attr_len(t, "width", rw, 0), h = attr_len(t, "height", rh, 0);
         if (w <= 0 || h <= 0) return 1;
-        const xattr *ax = attr(t, "rx"), *ay = attr(t, "ry");
-        float rx = ax ? attr_len(t, "rx", rw, 0) : -1, ry = ay ? attr_len(t, "ry", rh, 0) : -1;
-        if (rx < 0 && ry >= 0) rx = ry;
-        if (ry < 0 && rx >= 0) ry = rx;
-        if (rx < 0) rx = ry = 0;
+        /* radii as Blink resolves them: one that is absent, unparsable or negative takes the
+         * other's value. Any radius given makes Blink draw the rect as a path (LayoutSVGRect),
+         * an SkRRect that Skia may still turn into a plain rect or an oval. */
+        float rx = attr_len(t, "rx", rw, -1), ry = attr_len(t, "ry", rh, -1);
+        int radii = rx > 0 || ry > 0;
+        if (rx < 0) rx = fmaxf(ry, 0);
+        if (ry < 0) ry = rx;
         rx = fminf(rx, w * 0.5f);
         ry = fminf(ry, h * 0.5f);
-        if (rx <= 0 || ry <= 0) {
-            float p0[2] = {x, y}, p1[2] = {x + w, y}, p2[2] = {x + w, y + h}, p3[2] = {x, y + h};
-            X->plain_rect = 1;
+        float l = x, tp = y, r = x + w, b = y + h;
+        int kind = radii ? skia_rrect(l, tp, r, b, &rx, &ry) : 0;
+        if (kind == 2) {
+            oval_path(X, l, tp, r, b, 0);
+        } else if (kind == 1) {
+            rrect_path(X, l, tp, r, b, rx, ry);
+        } else {
+            float p0[2] = {l, tp}, p1[2] = {r, tp}, p2[2] = {r, b}, p3[2] = {l, b};
+            X->plain_rect = !radii;
             loc_push(X, PC_MOVE, p0);
             loc_push(X, PC_LINE, p1);
             loc_push(X, PC_LINE, p2);
             loc_push(X, PC_LINE, p3);
-            loc_push(X, PC_CLOSE, NULL);
-        } else {
-            const float k = 0.5522847498f;
-            float m[2] = {x + rx, y};
-            X->conics = 1;
-            loc_push(X, PC_MOVE, m);
-            float l1[2] = {x + w - rx, y};
-            loc_push(X, PC_LINE, l1);
-            loc_cubic(X, x + w - rx + rx * k, y, x + w, y + ry - ry * k, x + w, y + ry);
-            float l2[2] = {x + w, y + h - ry};
-            loc_push(X, PC_LINE, l2);
-            loc_cubic(X, x + w, y + h - ry + ry * k, x + w - rx + rx * k, y + h, x + w - rx, y + h);
-            float l3[2] = {x + rx, y + h};
-            loc_push(X, PC_LINE, l3);
-            loc_cubic(X, x + rx - rx * k, y + h, x, y + h - ry + ry * k, x, y + h - ry);
-            float l4[2] = {x, y + ry};
-            loc_push(X, PC_LINE, l4);
-            loc_cubic(X, x, y + ry - ry * k, x + rx - rx * k, y, x + rx, y);
             loc_push(X, PC_CLOSE, NULL);
         }
         return 1;
@@ -1696,7 +1914,6 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
         float r = attr_len(t, "r", rd, 0);
         if (r > 0) {
             ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), r, r);
-            X->conics = 1;
         }
         return 1;
     }
@@ -1706,7 +1923,6 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
         if (ry < 0) ry = rx;
         if (rx > 0 && ry > 0) {
             ellipse_path(X, attr_len(t, "cx", rw, 0), attr_len(t, "cy", rh, 0), rx, ry);
-            X->conics = 1;
         }
         return 1;
     }
@@ -1991,15 +2207,17 @@ static void gs_cubic(void *c, float a, float b, float d, float e, float x, float
 static void gs_close(void *c) { loc_push(((gsink *)c)->X, PC_CLOSE, NULL); }
 
 /* the shape of what is in X->loc, painted with node n's style */
-static void text_shape(tctx *T, int n, const float bb[4], float emb) {
+static void text_shape(tctx *T, int n, const float bb[4], float emb, int glyph) {
     pctx *X = T->X;
     style st = T->nd[n].st;
     st.evenodd = st.clip_rule = 0; /* glyphs fill nonzero, whatever the fill rule */
     X->bbox_over = bb;
     X->emb = emb;
+    X->glyph = glyph;
     add_shape(X, &st);
     X->bbox_over = NULL;
     X->emb = 0;
+    X->glyph = 0;
     X->nloc = 0;
 }
 
@@ -2034,7 +2252,8 @@ static void text_decor(tctx *T, int n, int bit, const float bb[4]) {
         loc_push(X, PC_LINE, r3);
         loc_push(X, PC_CLOSE, NULL);
     }
-    text_shape(T, n, bb, 0);
+    X->plain_rect = 2;
+    text_shape(T, n, bb, 0, 0);
 }
 
 static void text_layout(tctx *T) {
@@ -2271,7 +2490,7 @@ static void text_layout(tctx *T) {
             float sz = N->st.font_size * mat_scale(N->st.ctm), t = fminf(fmaxf((sz - 9.0f) / 27.0f, 0.0f), 1.0f);
             emb = N->st.font_size * (1.0f / 24.0f + t * (1.0f / 32.0f - 1.0f / 24.0f));
         }
-        if (run_node >= 0 && (C[i].node != run_node || emb != run_emb)) text_shape(T, run_node, bb, run_emb);
+        if (run_node >= 0 && (C[i].node != run_node || emb != run_emb)) text_shape(T, run_node, bb, run_emb, 1);
         run_node = C[i].node;
         run_emb = emb;
         float k = N->st.font_size / fi.upem, M[6] = {1, 0, 0, 1, 0, 0}, S[6] = {k * C[i].xs, 0, 0, -k, 0, 0};
@@ -2287,7 +2506,7 @@ static void text_layout(tctx *T) {
         b1u_pathsink sk = {&gs, gs_move, gs_line, gs_cubic, gs_close};
         b1u_face_outline(f, C[i].gid, &sk);
     }
-    if (run_node >= 0) text_shape(T, run_node, bb, run_emb);
+    if (run_node >= 0) text_shape(T, run_node, bb, run_emb, 1);
     for (int n = 0; n < T->nn; n++) text_decor(T, n, 4, bb);
 }
 
@@ -4240,6 +4459,8 @@ typedef struct {
     int capw;           /* the row arrays hold capw + 2 */
     int cw, chh;        /* the canvas size */
     struct tcache *tc;  /* pattern tiles, shared by the bands of one render */
+    aaa_path ap;        /* a path for Skia's filler (aaa.c) */
+    int no_aaa;         /* B1U_SVG_AAA=0: fill with the area rasterizer alone */
 } rctx;
 
 /* a pattern's tile rasterized at one scale: premultiplied 8-bit RGBA, as Skia keeps it */
@@ -4814,8 +5035,6 @@ typedef struct {
 
 enum { HV_DONE = 0, HV_MOVE, HV_LINE, HV_CURVE, HV_CLOSE };
 
-#define HAIR_KAPPA 0.5522847498f /* the cubics of a quarter ellipse (ellipse_path) */
-
 static int64_t sar64(int64_t v, int s) { return v >= 0 ? v >> s : ~(~v >> s); }
 
 static void hair_px(const hctx *H, int64_t x, int64_t y, int a) {
@@ -5196,9 +5415,8 @@ static int hair_next(const b1u_svg *s, const shape *sh, int i) {
     return op == PC_LINE ? HV_LINE : HV_CURVE;
 }
 
-/* a shape's path as a hairline (hair_path), segment by segment in device space; the cubics
- * of an ellipse or a rounded corner are the conics Chromium has there (weight sqrt(2)/2, the
- * control point where the cubic's end tangents meet) */
+/* a shape's path as a hairline (hair_path), segment by segment in device space, with the
+ * quads and conics Chromium keeps where B1U has their cubics */
 static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const float m[6]) {
     float out = hair_outset(sh->cap), fx = 0, fy = 0, lx = 0, ly = 0, cx = 0, cy = 0, sx = 0, sy = 0;
     int prev = HV_DONE;
@@ -5234,9 +5452,8 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
             mat_apply(m, c->p[2], c->p[3], &pts[4], &pts[5]);
             mat_apply(m, c->p[4], c->p[5], &pts[6], &pts[7]);
             n = 4;
-            if (sh->conics) {
-                pts[2] = cx + (pts[2] - cx) / HAIR_KAPPA;
-                pts[3] = cy + (pts[3] - cy) / HAIR_KAPPA;
+            if (c->q[2] > 0) {
+                mat_apply(m, c->q[0], c->q[1], &pts[2], &pts[3]);
                 pts[4] = pts[6];
                 pts[5] = pts[7];
                 n = 3;
@@ -5246,7 +5463,7 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
         cy = pts[2 * n - 1];
         if (out > 0) hair_extend(prev, hair_next(s, sh, i), pts, n, out);
         if (n == 2) hair_line(H, pts[0], pts[1], pts[2], pts[3]);
-        else if (n == 3) hair_conic(H, pts, 0.707106781f);
+        else if (n == 3) hair_conic(H, pts, c->q[2]);
         else hair_cubic(H, pts);
         lx = pts[2 * n - 2];
         ly = pts[2 * n - 1];
@@ -5368,6 +5585,139 @@ static const ptile *tile_get(rctx *R, const b1u_svg *s, const paint *pt, const f
     return t;
 }
 
+/* ------------------------------------------------------------------ Skia's filler (aaa.c) */
+
+/* the device for aaa.c: Skia holds device coordinates within 8191 in its fixed point (the
+ * short-shift limit of SkScan), so the canvas is taken as that whole square, and a path beyond
+ * it is drawn by the area rasterizer instead */
+static const int AAA_DEVICE[4] = {-8191, -8191, 8191, 8191};
+
+/* aaa.c's 8-bit coverage, blended by the painter */
+static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a) {
+    const painter *Pn = ctx;
+    float cov[256];
+    while (n > 0) {
+        int k = n < 256 ? n : 256, any = 0;
+        for (int i = 0; i < k; i++) {
+            cov[i] = (float)a[i] / 255.0f;
+            any |= a[i];
+        }
+        if (any) composite_row(Pn, y, x, x + k, cov);
+        x += k;
+        a += k;
+        n -= k;
+    }
+}
+
+/* a blitter over the rows and columns this context draws; 0 when aaa.c cannot serve them */
+static int aaa_setup(const rctx *R, const target *T, const painter *Pn, aaa_blitter *B) {
+    if (R->no_aaa) return 0;
+    B->ctx = (void *)Pn;
+    B->blit = aaa_blit;
+    B->xa = R->xa > T->x0 ? R->xa : T->x0;
+    B->xb = R->xb < T->x1 ? R->xb : T->x1;
+    B->ya = R->ya > T->y0 ? R->ya : T->y0;
+    B->yb = R->yb < T->y1 ? R->yb : T->y1;
+    return B->xa >= AAA_DEVICE[0] && B->xb <= AAA_DEVICE[2] && B->ya >= AAA_DEVICE[1] && B->yb <= AAA_DEVICE[3];
+}
+
+/* SkRectPriv::FitsInFixed */
+static int fits_in_fixed(const float r[4]) {
+    for (int k = 0; k < 4; k++)
+        if (!(fabsf(r[k]) <= 32767.0f)) return 0;
+    return 1;
+}
+
+/* a plain rect's corners on the canvas, sorted (Skia maps the rect, then sorts it); the rect
+ * whose move is command i */
+static int plain_dev_rect_at(const b1u_svg *s, const shape *sh, int i, const float m[6], float r[4]) {
+    if (i + 3 > sh->nc) return 0;
+    const pcmd *c = &s->cmd[sh->c0 + i];
+    float x0, y0, x1, y1;
+    mat_apply(m, c[0].p[0], c[0].p[1], &x0, &y0);
+    mat_apply(m, c[2].p[0], c[2].p[1], &x1, &y1);
+    r[0] = fminf(x0, x1);
+    r[1] = fminf(y0, y1);
+    r[2] = fmaxf(x0, x1);
+    r[3] = fmaxf(y0, y1);
+    return 1;
+}
+
+static int plain_dev_rect(const b1u_svg *s, const shape *sh, const float m[6], float r[4]) { return plain_dev_rect_at(s, sh, 0, m, r); }
+
+/* the shape's path on the canvas as Skia holds it: lines, cubics, and the quads and conics
+ * Chromium keeps where B1U has their cubics */
+static void aaa_shape_path(aaa_path *P, const b1u_svg *s, const shape *sh, const float m[6]) {
+    aaa_path_reset(P);
+    float x, y;
+    for (int i = 0; i < sh->nc; i++) {
+        const pcmd *c = &s->cmd[sh->c0 + i];
+        if (c->op == PC_MOVE) {
+            mat_apply(m, c->p[0], c->p[1], &x, &y);
+            aaa_move(P, x, y);
+        } else if (c->op == PC_CLOSE) {
+            aaa_close(P);
+        } else if (c->op == PC_LINE) {
+            mat_apply(m, c->p[0], c->p[1], &x, &y);
+            aaa_line(P, x, y);
+        } else {
+            float p[6];
+            for (int k = 0; k < 3; k++) mat_apply(m, c->p[2 * k], c->p[2 * k + 1], &p[2 * k], &p[2 * k + 1]);
+            if (c->q[2] > 0) {
+                mat_apply(m, c->q[0], c->q[1], &x, &y);
+                if (c->q[2] == 1) aaa_quad(P, x, y, p[4], p[5]);
+                else aaa_conic(P, x, y, p[4], p[5], c->q[2]);
+            } else aaa_cubic(P, p[0], p[1], p[2], p[3], p[4], p[5]);
+        }
+    }
+}
+
+/* polygons (each closed) as a path */
+static void aaa_poly_path(aaa_path *P, const poly *Q) {
+    aaa_path_reset(P);
+    for (int c = 0; c < Q->nc; c++) {
+        int a = Q->start[c], b = c + 1 < Q->nc ? Q->start[c + 1] : Q->n;
+        if (b - a < 2) continue;
+        aaa_move(P, Q->xy[2 * a], Q->xy[2 * a + 1]);
+        for (int i = a + 1; i < b; i++) aaa_line(P, Q->xy[2 * i], Q->xy[2 * i + 1]);
+        aaa_close(P);
+    }
+}
+
+/* any curve in the shape */
+static int shape_curved(const b1u_svg *s, const shape *sh) {
+    for (int i = 0; i < sh->nc; i++)
+        if (s->cmd[sh->c0 + i].op == PC_CUBIC) return 1;
+    return 0;
+}
+
+/* the fill as Chromium draws it: a <rect> drawn as a rect (Blink's fast path, taken when the
+ * stroke style is simple: SkScan::AntiFillRect), anything else as a path (SkScan_AAAPath).
+ * Glyphs and synthetic bold stay with the area rasterizer. 0 when drawn. */
+static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const shape *sh, const target *T, const float m[6], const painter *Pn) {
+    aaa_blitter B;
+    if (sh->glyph || sh->embolden > 0 || !aaa_setup(R, T, Pn, &B)) return -1;
+    int axis = (m[1] == 0 && m[2] == 0) || (m[0] == 0 && m[3] == 0);
+    float r[4];
+    if (sh->plain_rect == 1 && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash && plain_dev_rect(s, sh, m, r) && fits_in_fixed(r)) {
+        aaa_fill_rect(r[0], r[1], r[2], r[3], AAA_DEVICE, &B);
+        return 0;
+    }
+    if (sh->plain_rect == 2 && axis) { /* decorations: each rect filled as a rect */
+        int ok = sh->nc % 5 == 0;
+        for (int i = 0; ok && i < sh->nc; i += 5) ok = plain_dev_rect_at(s, sh, i, m, r) && fits_in_fixed(r);
+        if (ok) {
+            for (int i = 0; i < sh->nc; i += 5) {
+                plain_dev_rect_at(s, sh, i, m, r);
+                aaa_fill_rect(r[0], r[1], r[2], r[3], AAA_DEVICE, &B);
+            }
+            return 0;
+        }
+    }
+    aaa_shape_path(P, s, sh, m);
+    return aaa_fill_path(P, sh->evenodd, AAA_DEVICE, &B);
+}
+
 static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
     float msc = mat_scale(m);
     { /* skip shapes outside the target */
@@ -5412,6 +5762,7 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
         }
         R->ne = 0;
         if (!pass) {
+            if (!aaa_fill_shape(R, &R->ap, s, sh, T, m, &Pn)) continue;
             edges_from_poly(R, &R->fillp);
             if (sh->embolden > 0) embolden_edges(R, sh->embolden * msc * 0.5f);
             fill_edges(R, sh->evenodd, &Pn);
@@ -5432,9 +5783,21 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
          * hairline whose alpha is scaled by the width. A plain rect with miter joins keeps
          * its true width: Chromium frames it directly. */
         int axis = (m[1] == 0 && m[2] == 0) || (m[0] == 0 && m[3] == 0);
-        int frame = sh->plain_rect && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash;
+        int frame = sh->plain_rect == 1 && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash;
         const float *u = sh->swv; /* the width along the element's axes, on the canvas */
         float l0 = fast_len(m[0] * u[0] + m[2] * u[1], m[1] * u[0] + m[3] * u[1]), l1 = fast_len(m[0] * u[2] + m[2] * u[3], m[1] * u[2] + m[3] * u[3]);
+        if (frame) { /* SkScan::AntiFrameRect, the stroke size the width mapped along both axes */
+            aaa_blitter B;
+            float r[4], wx = u[0] + u[2], wy = u[1] + u[3];
+            float sx = fabsf(m[0] * wx + m[2] * wy), sy = fabsf(m[1] * wx + m[3] * wy);
+            if (aaa_setup(R, T, &Pn, &B) && plain_dev_rect(s, sh, m, r)) {
+                float bb[4] = {r[0] - sx / 2, r[1] - sy / 2, r[2] + sx / 2, r[3] + sy / 2};
+                if (fits_in_fixed(bb)) {
+                    aaa_frame_rect(r[0], r[1], r[2], r[3], sx, sy, AAA_DEVICE, &B);
+                    continue;
+                }
+            }
+        }
         if (!frame && l0 <= 1 && l1 <= 1) {
             int a8 = (int)(amul * 255.0f + 0.5f), k = (int)((l0 + l1) * 0.5f * 256.0f);
             Pn.amul = (float)((a8 * k) >> 8) / 255.0f; /* Skia's 8-bit alpha times the coverage */
@@ -5448,6 +5811,13 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
             if (dashed && src->closed[c] == 2) continue;
             int a = src->start[c], b = c + 1 < src->nc ? src->start[c + 1] : src->n;
             stroke_polyline(&R->strokep, src->xy + 2 * a, b - a, !dashed && src->closed[c], hw, sh->join, sh->cap, sh->miter);
+        }
+        if (!shape_curved(s, sh)) { /* the outline of straight segments is Skia's own; of curves it is not (yet) */
+            aaa_blitter B;
+            if (aaa_setup(R, T, &Pn, &B)) {
+                aaa_poly_path(&R->ap, &R->strokep);
+                if (!aaa_fill_path(&R->ap, 0, AAA_DEVICE, &B)) continue;
+            }
         }
         edges_from_poly(R, &R->strokep);
         fill_edges(R, 0, &Pn);
@@ -5661,6 +6031,10 @@ static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, cons
     R.tc = tc;
     R.ya = ya;
     R.yb = yb;
+    {
+        const char *e = getenv("B1U_SVG_AAA");
+        R.no_aaa = e && e[0] == '0';
+    }
     int rc = rctx_cols(&R, 0, W);
     target T = {px, ch, W, NULL, 0, ya, W, yb};
     if (!rc) rc = render_items(&R, s, 0, s->nit, &T, m, clamp01(opacity));
@@ -5679,6 +6053,7 @@ static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, cons
     free(R.dashp.xy);
     free(R.dashp.start);
     free(R.dashp.closed);
+    aaa_path_free(&R.ap);
     return rc;
 }
 

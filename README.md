@@ -453,7 +453,7 @@ src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
-src/svg/         SVG reader + anti-aliased rasterizer, filters, font reader + text layout, vector scenes (.b1v), tracing plumbing
+src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio

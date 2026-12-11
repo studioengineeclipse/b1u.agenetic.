@@ -183,10 +183,37 @@ From scratch in C, like B1U's codecs. It supports the following:
   mask, then opacity.
 - **Text.** `text` and `tspan` (and `a` inside text), drawn from the machine's own fonts as
   outlines. See [Text](#text) below.
-- **Rasterization.** 16 sub-scanlines per row with exact horizontal coverage, and the
-  nonzero and evenodd fill rules. Curves are flattened to within a tenth of a pixel.
-  Output is sRGB over RGB or RGBA. Rows render in bands on threads, with per-shape
-  culling.
+- **Rasterization.** Fills get the anti-aliasing Chromium's Skia gives them on the CPU (see
+  [Edge coverage](#edge-coverage) below), with the nonzero and evenodd fill rules. Output
+  is sRGB over RGB or RGBA. Rows render in bands on threads, with per-shape culling.
+
+**Edge coverage.** `src/svg/aaa.c` is a port of Skia's analytic anti-aliasing
+(`SkScan_AAAPath`, with `SkAnalyticEdge` and `SkEdgeBuilder`) and of its rectangle fillers
+(`SkScan::AntiFillRect` and `AntiFrameRect`). The shapes reach it the way Blink and Skia
+build them:
+
+- A `<rect>` with no radii and a simple stroke is drawn as a rect, as Blink draws it:
+  `AntiFillRect` for the fill, `AntiFrameRect` for a miter-joined stroke. Any radius makes
+  it a path, as in Blink, even when Skia then turns it back into a plain rect or an oval
+  (`SkRRect`'s radius fitting is ported).
+- Circles and ellipses are `SkPath::Oval` on Blink's box (`cx - rx`, width `2 rx`): four
+  conics of weight √2/2 with the box corners for control points. Rounded corners are the
+  same conics. `Q` and `T` stay quads, as Blink keeps them. B1U still holds a cubic for each
+  of these, for its stroker and area rasterizer; the cubic carries the quad or conic
+  Chromium has there, and the coverage and the hairlines are computed from that.
+- Transform lists are composed as Blink composes a CSS transform: scales and translations
+  in float, anything else in double, with exact sines and cosines at multiples of 45°,
+  then rounded to float. A matrix entry one bit off moves a point by a few millionths of a
+  pixel, and that can move Skia's rounding of a curve's points: on a rotated group it
+  changed pixels by up to 31 of 255.
+- Strokes wider than a pixel are B1U's own stroke outlines. Those of straight-line shapes,
+  dashed or not, go through the same coverage; curved ones stay with B1U's area rasterizer
+  (16 sub-scanlines per row, exact horizontal coverage, curves flattened to a tenth of a
+  pixel), because B1U's stroke pieces overlap where Skia's single stroke outline does not.
+  Glyphs stay with the area rasterizer too: Chromium draws them with FreeType.
+- Text decorations are filled as rects, as Chromium fills them.
+- A shape reaching beyond ±8,191 pixels, where Skia's fixed point stops, is drawn by the
+  area rasterizer. `B1U_SVG_AAA=0` sends every shape there.
 
 **Threads and exactness.** The bytes do not depend on the thread count, filters
 included. A blur reads rows beyond its band, so each band draws that margin of rows too.
@@ -214,8 +241,9 @@ Skia draws it on the CPU, as a hairline:
   both lengths are at most a pixel, the stroke is drawn one pixel wide, its alpha scaled by
   the mean of the two lengths.
 - The path is cut into lines as Skia cuts it. Cubics go in 2^k equal steps. Circles,
-  ellipses and rounded corners are the conics Chromium draws there, cut into quads and then
-  lines; a circle of radius 3 pixels becomes an octagon.
+  ellipses and rounded corners are the conics Chromium draws there, on the same points
+  (see [Edge coverage](#edge-coverage)), cut into quads and then lines; a circle of radius
+  3 pixels becomes an octagon. `Q` and `T` stay quads.
 - Each line is walked a pixel at a time in Skia's 26.6 fixed point, covering the two pixels
   that straddle it across its minor axis. The pixels at its ends are scaled by how much of
   them it spans. Where lines meet, the pixel is blended once for each.
@@ -232,26 +260,36 @@ sheets and one sheet of thin strokes drawn at five scales:
 
 | Sheet | Mean diff (of 255) | Pixels off by more than 64 |
 | --- | --- | --- |
-| shapes | 0.30 | 0.000% |
-| paths and arcs | 0.21 | 0.000% |
-| gradients | 0.21 | 0.000% |
-| transforms, CSS, use, symbol | 0.18 | 0.000% |
-| strokes and dashes | 0.42 | 0.027% |
-| group opacity | 0.46 | 0.000% |
-| clip paths | 0.11 | 0.000% |
-| masks | 0.14 | 0.000% |
-| blurs and a drop shadow | 0.18 | 0.000% |
-| colour filters, morphology, turbulence | 0.61 | 0.078% |
-| all of it nested, rotated, tiled, displaced | 0.71 | 0.455% |
-| viewports, preserveAspectRatio, symbols | 0.09 | 0.000% |
-| markers | 0.18 | 0.003% |
-| patterns | 0.19 | 0.015% |
-| patterns: chains, fallbacks, masks, filters, text | 0.19 | 0.000% |
-| thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.09, 0.08, 0.06, 0.05 | 0.015% or less |
-| thin strokes at 1.5× (most of them wider than a pixel there) | 0.19 | 0.005% |
+| shapes | 0.19 | 0.000% |
+| paths and arcs | 0.22 | 0.000% |
+| gradients | 0.10 | 0.000% |
+| transforms, CSS, use, symbol | 0.14 | 0.000% |
+| strokes and dashes | 0.22 | 0.030% |
+| group opacity | 0.40 | 0.000% |
+| clip paths | 0.05 | 0.000% |
+| masks | 0.09 | 0.000% |
+| blurs and a drop shadow | 0.06 | 0.000% |
+| colour filters, morphology, turbulence | 0.60 | 0.078% |
+| all of it nested, rotated, tiled, displaced | 0.71 | 0.456% |
+| viewports, preserveAspectRatio, symbols | 0.05 | 0.000% |
+| markers | 0.15 | 0.001% |
+| patterns | 0.04 | 0.000% |
+| patterns: chains, fallbacks, masks, filters, text | 0.05 | 0.000% |
+| thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.06, 0.06, 0.04, 0.04 | 0.012% or less |
+| thin strokes at 1.5× (most of them wider than a pixel there) | 0.16 | 0.005% |
 
-- Most differences are at anti-aliased edges, or at the ends of dashes on curves, where
-  dash lengths are measured along the flattened curve.
+Before the coverage port, with every fill on the area rasterizer, shapes measured 0.30,
+gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
+
+- A sheet of filled circles, ellipses, rounded rects, quads and polygons, some of them
+  under rotations and skews, matches to a mean of 0.01 (largest difference 2 of 255).
+  The unit test's sheet of eight such shapes matches Chromium exactly, pixel for pixel.
+- Strokes wider than a pixel are outlined by B1U's own stroker, not Skia's, and curved ones
+  are still filled by the area rasterizer. Most of what is left on the paths and strokes
+  sheets is along such strokes: at joins, along curves, and at the ends of dashes on
+  curves, where dash lengths are measured along the flattened curve.
+- Arcs (`A`) are still cubics, where Blink builds conics. A filled arc is most of the rest
+  of the paths sheet.
 - Blurs with a deviation of 2 or more match Chromium's to within 1 of 255.
 - The largest component-transfer differences are in the darkest linear-light values.
   B1U keeps filter results in floats. Chromium most likely keeps them in 8 bits; that is
@@ -268,22 +306,29 @@ sheets and one sheet of thin strokes drawn at five scales:
   left is mostly Skia's 8-bit blending (1 of 255 here and there). Two things are drawn
   differently: a dash on a curve is cut from B1U's flattened curve, and a glyph outline
   is cut as cubics where Skia cuts a TrueType font's quads.
-- The rest of the 1.5× figure is strokes wider than a pixel, which both renderers fill
-  as outlines with slightly different anti-aliasing. B1U samples 16 sub-scanlines per
-  row; Chromium computes coverage analytically. The strokes sheet (0.42) shows the same.
-- The pattern sheet drawn at 1.5× measures 0.15, and at 0.65× it measures 0.83. Most of
-  the 0.65× figure is a rotated tile 13 pixels wide: Chromium's float arithmetic comes to
-  a hair over 13 and rounds up to 14. B1U takes a size within 1e-5 of a whole number as
-  that number. Forcing 14 pixels matched Chromium to a mean of 0.09, so that cause is
-  confirmed. Which way the rounding falls depends on the last bit of each matrix entry, so
-  B1U does not try to copy it.
+- The rest of the 1.5× figure is strokes wider than a pixel, outlined by B1U's stroker as
+  above.
+- The pattern sheet drawn at 1.5× measures 0.09, and at 0.65× it measures 0.59. Four
+  fifths of the 0.65× figure is a rotated tile 13 pixels wide: Chromium's float
+  arithmetic comes to a hair over 13 and rounds up to 14. B1U takes a size within 1e-5 of
+  a whole number as that number. Before the coverage port, forcing 14 pixels brought the
+  sheet from 0.83 to 0.09, so that cause is confirmed. Which way the rounding falls
+  depends on the last bit of each matrix entry, so B1U does not try to copy it.
 
-**Speed.** 6,000 curved filled shapes, best of three runs:
+- Chromium draws a page larger than 512 pixels in tiles of 256. A path that crosses a tile
+  edge goes through Skia's edge clipper, which cuts its curves at their x and y extremes
+  and at the tile's edges, so their steps into lines fall differently. B1U does not copy
+  that yet. A sheet of 6,000 filled quad shapes at 960² measures 0.10 (the area rasterizer
+  0.31); one of its shapes drawn inside a single tile matches Chromium exactly, and the
+  same shape across a tile edge does not.
+
+**Speed.** 6,000 curved filled shapes, best of three runs on 4 cores, with the area
+rasterizer (`B1U_SVG_AAA=0`) in brackets:
 
 | Size | 1 thread | 4 threads |
 | --- | --- | --- |
-| 960² | 0.26 s | 0.09 s |
-| 1920² | 0.81 s | 0.33 s |
+| 960² | 0.15 s (0.23 s) | 0.04 s (0.06 s) |
+| 1920² | 0.48 s (0.70 s) | 0.13 s (0.19 s) |
 
 ## Text
 
@@ -405,7 +450,12 @@ setting.
   - hairlines: a horizontal one alone on its row at Skia's alpha, a 45° one a pixel per
     row, the three caps, a small circle, a plain rect framed at its true width, a turned
     stroke that Skia's test keeps a true stroke, an exact viewBox fit with no offset, and
-    the same bytes on 1 and 7 threads.
+    the same bytes on 1 and 7 threads;
+  - fill coverage: eight black shapes (a path edge and a `<rect>` edge at x.3, a circle, a
+    triangle, a quad, a rounded rect, an ellipse under a transform list, smooth quads),
+    each at exactly the darkness Chromium gives it, fifteen edge pixels at Chromium's
+    exact values, the same bytes on 1 and 7 threads, and `B1U_SVG_AAA=0` going back to the
+    area rasterizer.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.
