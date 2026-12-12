@@ -4502,6 +4502,7 @@ typedef struct {
     struct tcache *tc;  /* pattern tiles, shared by the bands of one render */
     aaa_path ap;        /* a path for Skia's filler (aaa.c) */
     int no_aaa;         /* B1U_SVG_AAA=0: fill with the area rasterizer alone */
+    int fxd;            /* drawing a filter's input: its layer's clip is wide open (tile_span) */
 } rctx;
 
 /* a pattern's tile rasterized at one scale: premultiplied 8-bit RGBA, as Skia keeps it */
@@ -4603,6 +4604,7 @@ typedef struct {
     float inv[6]; /* canvas -> gradient space, or (a pattern) tile pixels */
     const target *T;
     const ptile *tile;
+    int hair_a; /* a hairline's alpha in Skia's 8 bits, plus 1 (0 when not drawing a hairline) */
 } painter;
 
 static float spread_t(float t, int sp) {
@@ -5072,25 +5074,45 @@ static float fast_len(float x, float y) {
 typedef struct {
     rctx *R;
     const painter *Pn;
+    int ox, oy;             /* the raster tile's corner on the page */
+    int wxa, wxb, wya, wyb; /* the page pixels the tile shows, met with the band */
+    const int *clip;        /* the tile's device clip (left top right bottom), or none (hair_path) */
+    int cl[4];
+    float inset[4], outset[4]; /* the clip in and out by a pixel, for curves (hairquad, haircubic) */
 } hctx;
 
 enum { HV_DONE = 0, HV_MOVE, HV_LINE, HV_CURVE, HV_CLOSE };
 
 static int64_t sar64(int64_t v, int s) { return v >= 0 ? v >> s : ~(~v >> s); }
 
-static void hair_px(const hctx *H, int64_t x, int64_t y, int a) {
-    const rctx *R = H->R;
-    if (a <= 0 || x < R->xa || x >= R->xb || y < R->ya || y >= R->yb) return;
+static int solid_u8(const painter *Pn);
+static void solid_blit(const painter *Pn, int y, int x, int n, const uint8_t *a, int kind);
+
+/* one pixel of a hairline at (x, y) in the tile's device, carried by the blitter call `kind`
+ * (see solid_blit); dropped outside rect clip rc when one is given (SkRectClipBlitter) */
+static void hair_px(const hctx *H, int64_t x, int64_t y, int a, int kind, const int *rc) {
+    if (a <= 0 || (rc && (x < rc[0] || x >= rc[2] || y < rc[1] || y >= rc[3]))) return;
+    x += H->ox;
+    y += H->oy;
+    if (x < H->wxa || x >= H->wxb || y < H->wya || y >= H->wyb) return;
+    if (solid_u8(H->Pn)) {
+        uint8_t v = (uint8_t)a;
+        solid_blit(H->Pn, (int)y, (int)x, 1, &v, kind);
+        return;
+    }
     float c = (float)a / 255.0f;
     composite_row(H->Pn, (int)y, (int)x, (int)x + 1, &c);
 }
 
-/* do_anti_hairline: a line between points in 26.6 fixed point */
-static void hair_fixed(const hctx *H, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+/* do_anti_hairline: a line between points in 26.6 fixed point. With a clip (SkScan_Antihair's
+ * integer clip, a rect in the tile's device), the walk starts and stops at its edges; a line
+ * that then still reaches across it is drawn through Skia's SkRectClipBlitter, which has no
+ * blitAntiH2 or blitAntiV2 of its own, so each pair goes through as two runs. */
+static void hair_fixed(const hctx *H, int64_t x0, int64_t y0, int64_t x1, int64_t y1, const int *clip) {
     if (llabs(x1 - x0) > 511 * 64 || llabs(y1 - y0) > 511 * 64) {
         int64_t hx = sar64(x0, 1) + sar64(x1, 1), hy = sar64(y0, 1) + sar64(y1, 1);
-        hair_fixed(H, x0, y0, hx, hy);
-        hair_fixed(H, hx, hy, x1, y1);
+        hair_fixed(H, x0, y0, hx, hy, clip);
+        hair_fixed(H, hx, hy, x1, y1, clip);
         return;
     }
     int horiz = llabs(x1 - x0) > llabs(y1 - y0);
@@ -5109,6 +5131,9 @@ static void hair_fixed(const hctx *H, int64_t x0, int64_t y0, int64_t x1, int64_
         slope = (b1 - b0) * 65536 / (a1 - a0);
         f += sar64(slope * (32 - (a0 & 63)) + 32, 6); /* to the centre of the first pixel */
     }
+    /* a flat line is blitted in runs (Skia's HLine and VLine hair blitters: blitAntiH, blitV),
+     * any other in pairs across it (Horish and Vertish: blitAntiV2, blitAntiH2) */
+    int kind = b1 == b0 ? AAA_RUN : AAA_PAIR;
     int s0, s1; /* the end pixels' share, in 64ths */
     if (istop - istart == 1) {
         s0 = (int)(a1 - a0);
@@ -5117,50 +5142,105 @@ static void hair_fixed(const hctx *H, int64_t x0, int64_t y0, int64_t x1, int64_
         s0 = (int)(64 - (a0 & 63));
         s1 = (int)(a1 & 63);
     }
-    /* only the pixels of this band (the walk is in exact integer steps, so skipping is exact) */
-    const rctx *R = H->R;
-    int64_t lo = (int64_t)(horiz ? R->xa : R->ya) - 1, hi = (int64_t)(horiz ? R->xb : R->yb) + 1;
+    if (clip) {
+        int64_t lo = horiz ? clip[0] : clip[1], hi = horiz ? clip[2] : clip[3], clo = horiz ? clip[1] : clip[0], chi = horiz ? clip[3] : clip[2];
+        if (istart >= hi || istop <= lo) return;
+        if (istart < lo) {
+            f += slope * (lo - istart);
+            istart = lo;
+            s0 = 64;
+            if (istop - istart == 1) { /* partial_pixel_coverage */
+                s0 = (int)(((a1 - 1) & 63) + 1);
+                s1 = 0;
+            }
+        }
+        if (istop > hi) {
+            istop = hi;
+            s1 = 0;
+        }
+        if (istart == istop) return;
+        /* the pixels across the line, out by one more: within the clip, no clip blitter */
+        int64_t top, bottom, far = f + (istop - istart - 1) * slope;
+        if (slope >= 0) {
+            top = sar64(f - 32768, 16);
+            bottom = sar64(far + 32768 + 65535, 16);
+        } else {
+            bottom = sar64(f + 32768 + 65535, 16);
+            top = sar64(far - 32768, 16);
+        }
+        top -= 1;
+        bottom += 1;
+        if (top >= chi || bottom <= clo) return;
+        if (clo <= top && chi >= bottom) clip = NULL;
+        else kind = AAA_RUN;
+    }
+    /* only the pixels this tile shows of this band (the walk is in exact integer steps, so
+     * skipping is exact) */
+    int64_t lo = (int64_t)(horiz ? H->wxa - H->ox : H->wya - H->oy) - 1, hi = (int64_t)(horiz ? H->wxb - H->ox : H->wyb - H->oy) + 1;
     for (int64_t i = istart > lo ? istart : lo; i < istop && i < hi; i++) {
         int64_t fp = f + (i - istart) * slope + 32768, c = sar64(fp, 16);
         int a = (int)(sar64(fp, 8) & 0xFF), mod = i == istart ? s0 : i == istop - 1 && s1 > 0 ? s1 : 64;
         int alo = ((255 - a) * mod) >> 6, ahi = (a * mod) >> 6;
         if (horiz) {
-            hair_px(H, i, c - 1, alo);
-            hair_px(H, i, c, ahi);
+            hair_px(H, i, c - 1, alo, kind, clip);
+            hair_px(H, i, c, ahi, kind, clip);
         } else {
-            hair_px(H, c - 1, i, alo);
-            hair_px(H, c, i, ahi);
+            hair_px(H, c - 1, i, alo, kind, clip);
+            hair_px(H, c, i, ahi, kind, clip);
         }
     }
 }
 
-/* one line in device space: chopped to +-32767 as Skia does first, then to 26.6 by truncation */
+/* one line in the tile's device (SkScan::AntiHairLineRgn): cut to +-32767, and with the tile's
+ * clip to the clip out by a pixel (SkLineClipper::IntersectLine), then to 26.6 by truncation; a
+ * line whose pixels, out by one, are not all inside the clip keeps the clip they meet */
 static void hair_line(const hctx *H, float x0, float y0, float x1, float y1) {
     if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return;
-    const rctx *R = H->R; /* nothing is drawn two pixels beyond the line's bounds */
-    if (fmaxf(x0, x1) < (float)R->xa - 2 || fminf(x0, x1) > (float)R->xb + 2 || fmaxf(y0, y1) < (float)R->ya - 2 || fminf(y0, y1) > (float)R->yb + 2) return;
-    const double L = 32767;
-    if (fabsf(x0) > L || fabsf(y0) > L || fabsf(x1) > L || fabsf(y1) > L) {
-        double t0 = 0, t1 = 1, d[2] = {(double)x1 - x0, (double)y1 - y0}, p[2] = {x0, y0};
-        for (int k = 0; k < 2; k++)
-            for (int side = -1; side <= 1; side += 2) { /* keep side * (p + t d) <= L */
-                double num = L - side * p[k], den = side * d[k];
-                if (den == 0) {
-                    if (num < 0) return;
-                } else if (den > 0) {
-                    if (num / den < t1) t1 = num / den;
-                } else if (num / den > t0) {
-                    t0 = num / den;
-                }
-            }
-        if (t0 >= t1) return;
-        float nx0 = (float)(p[0] + t0 * d[0]), ny0 = (float)(p[1] + t0 * d[1]);
-        x1 = (float)(p[0] + t1 * d[0]);
-        y1 = (float)(p[1] + t1 * d[1]);
-        x0 = nx0;
-        y0 = ny0;
+    /* nothing is drawn two pixels beyond the line's bounds */
+    if (fmaxf(x0, x1) < (float)(H->wxa - H->ox) - 2 || fminf(x0, x1) > (float)(H->wxb - H->ox) + 2 || fmaxf(y0, y1) < (float)(H->wya - H->oy) - 2 ||
+        fminf(y0, y1) > (float)(H->wyb - H->oy) + 2)
+        return;
+    static const float fixed_bounds[4] = {-32767, -32767, 32767, 32767};
+    float p[4] = {x0, y0, x1, y1};
+    if (!aaa_intersect_line(p, fixed_bounds, p)) return;
+    const int *clip = H->clip;
+    int r[4];
+    if (clip) {
+        float cb[4] = {(float)clip[0] - 1, (float)clip[1] - 1, (float)clip[2] + 1, (float)clip[3] + 1};
+        if (!aaa_intersect_line(p, cb, p)) return;
     }
-    hair_fixed(H, (int64_t)(x0 * 64), (int64_t)(y0 * 64), (int64_t)(x1 * 64), (int64_t)(y1 * 64));
+    int64_t f[4];
+    for (int k = 0; k < 4; k++) f[k] = (int64_t)(p[k] * 64); /* SkScalarToFDot6 */
+    if (clip) {
+        int64_t l = f[0] < f[2] ? f[0] : f[2], t = f[1] < f[3] ? f[1] : f[3], rr = f[0] < f[2] ? f[2] : f[0], b = f[1] < f[3] ? f[3] : f[1];
+        int64_t ir[4] = {sar64(l, 6) - 1, sar64(t, 6) - 1, sar64(rr + 63, 6) + 1, sar64(b + 63, 6) + 1};
+        if (!(ir[0] < clip[2] && clip[0] < ir[2] && ir[1] < clip[3] && clip[1] < ir[3])) return; /* quickReject */
+        if (ir[0] >= clip[0] && ir[1] >= clip[1] && ir[2] <= clip[2] && ir[3] <= clip[3]) clip = NULL; /* quickContains */
+        else {                                                                                          /* the clip met with the line's pixels */
+            for (int k = 0; k < 2; k++) r[k] = (int)(ir[k] > clip[k] ? ir[k] : clip[k]);
+            for (int k = 2; k < 4; k++) r[k] = (int)(ir[k] < clip[k] ? ir[k] : clip[k]);
+            clip = r;
+        }
+    }
+    hair_fixed(H, f[0], f[1], f[2], f[3], clip);
+}
+
+/* a curve's own clip (hairquad, haircubic): none when its points are inside the tile's clip by
+ * a pixel; 0 when they are all beyond it by one, and the curve is not drawn */
+static int hair_seg(const hctx *H, const float *p, int n, hctx *out) {
+    *out = *H;
+    if (!H->clip) return 1;
+    float l = p[0], t = p[1], r = p[0], b = p[1];
+    for (int i = 1; i < n; i++) {
+        l = fminf(l, p[2 * i]);
+        r = fmaxf(r, p[2 * i]);
+        t = fminf(t, p[2 * i + 1]);
+        b = fmaxf(b, p[2 * i + 1]);
+    }
+    const float *o = H->outset, *in = H->inset;
+    if (!(o[0] < r && l < o[2] && o[1] < b && t < o[3])) return 0;
+    if (r <= in[2] && l >= in[0] && b <= in[3] && t >= in[1]) out->clip = NULL;
+    return 1;
 }
 
 static void hair_pts(const hctx *H, const float *p, int n) {
@@ -5169,9 +5249,11 @@ static void hair_pts(const hctx *H, const float *p, int n) {
 
 /* a quad in 2^level lines, level from how far its control point is off the chord's middle,
  * so that the subdivisions (each four times closer) bring that under a pixel */
-static void hair_quad(const hctx *H, const float *p) {
+static void hair_quad(const hctx *Hp, const float *p) {
     float dx = fabsf(0.5f * (p[0] + p[4]) - p[2]), dy = fabsf(0.5f * (p[1] + p[5]) - p[3]);
     if (!(dx < 1e9f && dy < 1e9f)) return;
+    hctx Hs, *H = &Hs;
+    if (!hair_seg(Hp, p, 3, H)) return;
     uint32_t ix = (uint32_t)ceilf(dx), iy = (uint32_t)ceilf(dy), d = ix > iy ? ix + (iy >> 1) : iy + (ix >> 1);
     int bits = 0; /* 32 less the leading zeros */
     while (bits < 32 && d >> bits) bits++;
@@ -5309,7 +5391,9 @@ static int cubic_max_curvature(const float *p, float *t) {
 
 /* a cubic: drawn whole when well behaved (its control points within the right angles its
  * ends make with each other), else first cut where its curvature peaks */
-static void hair_cubic(const hctx *H, const float *p) {
+static void hair_cubic(const hctx *Hp, const float *p) {
+    hctx Hs, *H = &Hs;
+    if (!hair_seg(Hp, p, 4, H)) return;
     int nice = 1;
     for (int e = 0; e < 2; e++) { /* about each end, towards the other */
         const float *pv = p + 6 * e, *o = p + 6 * (1 - e);
@@ -5456,11 +5540,29 @@ static int hair_next(const b1u_svg *s, const shape *sh, int i) {
     return op == PC_LINE ? HV_LINE : HV_CURVE;
 }
 
+/* whether the contour whose first command after its move is j ends in a close (Skia's
+ * is_next_contour_closed): a closed contour gets no caps */
+static int hair_closed(const b1u_svg *s, const shape *sh, int j) {
+    for (; j < sh->nc; j++) {
+        int op = s->cmd[sh->c0 + j].op;
+        if (op == PC_CLOSE) return 1;
+        if (op == PC_MOVE) return 0;
+    }
+    return 0;
+}
+
+/* all n points the same (SkPath::IsLineDegenerate, IsQuadDegenerate, IsCubicDegenerate, exact) */
+static int hair_degenerate(const float *p, int n) {
+    for (int k = 1; k < n; k++)
+        if (p[2 * k] != p[0] || p[2 * k + 1] != p[1]) return 0;
+    return 1;
+}
+
 /* a shape's path as a hairline (hair_path), segment by segment in device space, with the
  * quads and conics Chromium keeps where B1U has their cubics */
 static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const float m[6]) {
     float out = hair_outset(sh->cap), fx = 0, fy = 0, lx = 0, ly = 0, cx = 0, cy = 0, sx = 0, sy = 0;
-    int prev = HV_DONE;
+    int prev = HV_DONE, closed = 0; /* the contour ends in a close: caps only on its degenerate pieces */
     for (int i = 0; i < sh->nc; i++) {
         const pcmd *c = &s->cmd[sh->c0 + i];
         if (c->op == PC_MOVE) {
@@ -5468,6 +5570,7 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
             fx = lx = sx = cx;
             fy = ly = sy = cy;
             prev = HV_MOVE;
+            closed = hair_closed(s, sh, i + 1);
             continue;
         }
         if (c->op == PC_CLOSE) {
@@ -5483,6 +5586,7 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
             fx = lx = cx;
             fy = ly = cy;
             prev = HV_MOVE;
+            closed = hair_closed(s, sh, i);
         }
         float pts[8];
         int n = 2;
@@ -5502,7 +5606,7 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
         }
         cx = pts[2 * n - 2];
         cy = pts[2 * n - 1];
-        if (out > 0) hair_extend(prev, hair_next(s, sh, i), pts, n, out);
+        if (out > 0 && (!closed || hair_degenerate(pts, n))) hair_extend(prev, hair_next(s, sh, i), pts, n, out);
         if (n == 2) hair_line(H, pts[0], pts[1], pts[2], pts[3]);
         else if (n == 3) hair_conic(H, pts, c->q[2]);
         else hair_cubic(H, pts);
@@ -5516,18 +5620,119 @@ static void hair_shape(const hctx *H, const b1u_svg *s, const shape *sh, const f
     }
 }
 
-/* dashes as hairlines: each dash a path of its own (a move, then its lines) */
+/* dashes as hairlines: each dash a path of its own (a move, then its lines); D is on the page */
 static void hair_dashes(const hctx *H, const poly *D, int cap) {
-    float out = hair_outset(cap);
+    float out = hair_outset(cap), ox = (float)H->ox, oy = (float)H->oy;
     for (int c = 0; c < D->nc; c++) {
         if (D->closed[c] == 2) continue;
         int a = D->start[c], n = (c + 1 < D->nc ? D->start[c + 1] : D->n) - a;
         const float *p = D->xy + 2 * a;
         for (int i = 0; i + 1 < n; i++) {
-            float q[4] = {p[2 * i], p[2 * i + 1], p[2 * i + 2], p[2 * i + 3]};
+            float q[4] = {p[2 * i] - ox, p[2 * i + 1] - oy, p[2 * i + 2] - ox, p[2 * i + 3] - oy};
             if (out > 0) hair_extend(i == 0 ? HV_MOVE : HV_LINE, i + 2 == n ? HV_DONE : HV_LINE, q, 2, out);
             hair_line(H, q[0], q[1], q[2], q[3]);
         }
+    }
+}
+
+static void tile_span(int v, int t, int n, int pc, int *a, int *b, int *o, int *c0, int *c1);
+static void px_range(float lo, float hi, int wa, int wb, int *a, int *b);
+static void tile_mat(const float m[6], int x, int y, float mt[6]);
+
+/* the bounds of a hairline path's points under m (dashes: of D, on the page, less the tile's
+ * corner (ox, oy)); 0 when there are none or they are not finite */
+static int hair_bounds(const b1u_svg *s, const shape *sh, const float m[6], const poly *D, int ox, int oy, float b[4]) {
+    b[0] = b[1] = INFINITY;
+    b[2] = b[3] = -INFINITY;
+    float pt[8];
+    if (D) {
+        for (int c = 0; c < D->nc; c++) {
+            if (D->closed[c] == 2) continue;
+            int a = D->start[c], e = c + 1 < D->nc ? D->start[c + 1] : D->n;
+            for (int i = a; i < e; i++) {
+                float x = D->xy[2 * i] - (float)ox, y = D->xy[2 * i + 1] - (float)oy;
+                b[0] = fminf(b[0], x);
+                b[1] = fminf(b[1], y);
+                b[2] = fmaxf(b[2], x);
+                b[3] = fmaxf(b[3], y);
+            }
+        }
+    } else {
+        for (int i = 0; i < sh->nc; i++) {
+            const pcmd *c = &s->cmd[sh->c0 + i];
+            int n = 0;
+            if (c->op == PC_MOVE || c->op == PC_LINE) mat_apply(m, c->p[0], c->p[1], &pt[0], &pt[1]), n = 1;
+            else if (c->op == PC_CUBIC && c->q[2] > 0) {
+                mat_apply(m, c->q[0], c->q[1], &pt[0], &pt[1]);
+                mat_apply(m, c->p[4], c->p[5], &pt[2], &pt[3]);
+                n = 2;
+            } else if (c->op == PC_CUBIC) {
+                for (int k = 0; k < 3; k++) mat_apply(m, c->p[2 * k], c->p[2 * k + 1], &pt[2 * k], &pt[2 * k + 1]);
+                n = 3;
+            }
+            for (int k = 0; k < n; k++) {
+                b[0] = fminf(b[0], pt[2 * k]);
+                b[1] = fminf(b[1], pt[2 * k + 1]);
+                b[2] = fmaxf(b[2], pt[2 * k]);
+                b[3] = fmaxf(b[3], pt[2 * k + 1]);
+            }
+        }
+    }
+    return isfinite(b[0]) && isfinite(b[1]) && isfinite(b[2]) && isfinite(b[3]);
+}
+
+/* a hairline path drawn in each raster tile it reaches, as its own device: mapped by the
+ * tile's matrix, and clipped to the tile unless the path's bounds, rounded out and out by one
+ * more pixel (two with a cap), are inside it (SkScan_Hairline's hair_path) */
+static void hair_draw(rctx *R, const painter *Pn, const b1u_svg *s, const shape *sh, const float m[6], const poly *D) {
+    float b[4];
+    if (!hair_bounds(s, sh, m, D, 0, 0, b)) return;
+    int capout = sh->cap == CAP_BUTT ? 1 : 2, pr[4];
+    px_range(b[0] - 2, b[2] + 2, R->xa, R->xb, &pr[0], &pr[2]);
+    px_range(b[1] - 2, b[3] + 2, R->ya, R->yb, &pr[1], &pr[3]);
+    for (int ty = pr[1]; ty < pr[3];) {
+        int ya, yb, oy, cy0, cy1;
+        tile_span(ty, R->th, R->chh, !R->fxd, &ya, &yb, &oy, &cy0, &cy1);
+        for (int tx = pr[0]; tx < pr[2];) {
+            int xa, xb, ox, cx0, cx1;
+            tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
+            hctx H;
+            memset(&H, 0, sizeof H);
+            H.R = R;
+            H.Pn = Pn;
+            H.ox = ox;
+            H.oy = oy;
+            H.wxa = xa > R->xa ? xa : R->xa;
+            H.wxb = xb < R->xb ? xb : R->xb;
+            H.wya = ya > R->ya ? ya : R->ya;
+            H.wyb = yb < R->yb ? yb : R->yb;
+            float mt[6], tb[4];
+            tile_mat(m, ox, oy, mt);
+            if (H.wxa < H.wxb && H.wya < H.wyb && hair_bounds(s, sh, mt, D, ox, oy, tb)) {
+                double ib[4] = {floor(tb[0]) - capout, floor(tb[1]) - capout, ceil(tb[2]) + capout, ceil(tb[3]) + capout};
+                if (ib[0] < cx1 && cx0 < ib[2] && ib[1] < cy1 && cy0 < ib[3]) { /* not quickReject */
+                    if (!(ib[0] >= cx0 && ib[1] >= cy0 && ib[2] <= cx1 && ib[3] <= cy1)) {
+                        H.cl[0] = cx0;
+                        H.cl[1] = cy0;
+                        H.cl[2] = cx1;
+                        H.cl[3] = cy1;
+                        H.clip = H.cl;
+                        for (int k = 0; k < 4; k++) H.outset[k] = (float)H.cl[k] + (k < 2 ? -1.0f : 1.0f);
+                        H.inset[0] = (float)cx0 + 1;
+                        H.inset[1] = (float)cy0 + 1;
+                        H.inset[2] = (float)cx1 - 1;
+                        H.inset[3] = (float)cy1 - 1;
+                        if (H.inset[0] > H.inset[2] || H.inset[1] > H.inset[3]) H.inset[0] = H.inset[1] = H.inset[2] = H.inset[3] = 0;
+                    }
+                    if (D) hair_dashes(&H, D, sh->cap);
+                    else hair_shape(&H, s, sh, mt);
+                }
+            }
+            if (xb >= pr[2]) break;
+            tx = xb;
+        }
+        if (yb >= pr[3]) break;
+        ty = yb;
     }
 }
 
@@ -5660,10 +5865,15 @@ static void raster_tile_size(int W, int H, int *tw, int *th) {
 }
 
 /* along an axis of n pixels in tiles of t: the run [a, b) of pixels shown from the tile holding
- * pixel v, the tile's corner o, and its device [c0, c1) from that corner. Beyond the page, which
- * only filters see, the tiles go on. t 0: no tiles, one device as large as Skia's fixed point
- * allows; t -1: one device of the n pixels (a pattern's tile). */
-static void tile_span(int v, int t, int n, int *a, int *b, int *o, int *c0, int *c1) {
+ * pixel v, the tile's corner o, and its device [c0, c1) from that corner. pc: the device is also
+ * clipped to the page, as Blink draws an SVG image: SVGImage::DrawInternal clips the image's
+ * picture to its rectangle, so a tile reaching past the page's edge (the last tile, or a single
+ * tile, rounded up) has its device cut there, and a path crossing that edge is cut there too
+ * (SkEdgeClipper, SkLineClipper). A filter's input is drawn with the layer's clip instead, which
+ * is wide open (pc 0). Beyond the page, which only filters see, the tiles go on. t 0: no tiles,
+ * one device as large as Skia's fixed point allows; t -1: one device of the n pixels (a pattern's
+ * tile). */
+static void tile_span(int v, int t, int n, int pc, int *a, int *b, int *o, int *c0, int *c1) {
     if (t <= 0) {
         *a = INT_MIN;
         *b = INT_MAX;
@@ -5692,7 +5902,7 @@ static void tile_span(int v, int t, int n, int *a, int *b, int *o, int *c0, int 
     *b = hi;
     *o = in * i;
     *c0 = 0;
-    *c1 = t;
+    *c1 = pc && v >= 0 && v < n && n - *o < t ? n - *o : t;
 }
 
 /* pixel range [floor(lo) - 1, ceil(hi) + 1) met with [wa, wb); empty unless finite */
@@ -5748,7 +5958,7 @@ static unsigned skia_u8(float v) { /* clamp, scale in float, round half up */
 
 static void solid_blit(const painter *Pn, int y, int x, int n, const uint8_t *a, int kind) {
     const float *c = Pn->pt->c;
-    unsigned A = skia_u8(c[3] * Pn->amul), pm[3];
+    unsigned A = Pn->hair_a ? (unsigned)(Pn->hair_a - 1) : skia_u8(c[3] * Pn->amul), pm[3];
     if (!A) return; /* SkARGB32_Blitter draws nothing at alpha 0 */
     for (int i = 0; i < 3; i++) {
         pm[i] = skia_u8(c[i]);
@@ -5780,10 +5990,13 @@ static void solid_blit(const painter *Pn, int y, int x, int n, const uint8_t *a,
     }
 }
 
+/* a solid colour onto the 8-bit RGB page: blended by solid_blit */
+static int solid_u8(const painter *Pn) { return Pn->pt->kind == PAINT_COLOR && Pn->T->u8 && Pn->T->ch == 3 && !Pn->T->f; }
+
 /* aaa.c's 8-bit coverage, blended by the painter */
 static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a, int kind) {
     const painter *Pn = ctx;
-    if (Pn->pt->kind == PAINT_COLOR && Pn->T->u8 && Pn->T->ch == 3 && !Pn->T->f) {
+    if (solid_u8(Pn)) {
         solid_blit(Pn, y, x, n, a, kind);
         return;
     }
@@ -5896,10 +6109,10 @@ static int aaa_fill_poly(const rctx *R, aaa_path *P, const poly *Q, aaa_blitter 
     int first = 1, xa0 = B->xa, xb0 = B->xb, ya0 = B->ya, yb0 = B->yb;
     for (int ty = r[1]; ty < r[3];) {
         int ya, yb, oy, cy0, cy1;
-        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+        tile_span(ty, R->th, R->chh, !R->fxd, &ya, &yb, &oy, &cy0, &cy1);
         for (int tx = r[0]; tx < r[2];) {
             int xa, xb, ox, cx0, cx1;
-            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+            tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
             int clip[4] = {cx0, cy0, cx1, cy1};
             tile_window(B, xa0, xb0, ya0, yb0, xa, xb, ya, yb, ox, oy);
             aaa_poly_path(P, Q, ox, oy);
@@ -5947,10 +6160,10 @@ static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const sh
     px_range(y0, y1, B.ya, B.yb, &pr[1], &pr[3]);
     for (int ty = pr[1]; ty < pr[3];) {
         int ya, yb, oy, cy0, cy1;
-        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+        tile_span(ty, R->th, R->chh, !R->fxd, &ya, &yb, &oy, &cy0, &cy1);
         for (int tx = pr[0]; tx < pr[2];) {
             int xa, xb, ox, cx0, cx1;
-            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+            tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
             int clip[4] = {cx0, cy0, cx1, cy1}, done = 0;
             float mt[6], r[4];
             tile_mat(m, ox, oy, mt);
@@ -6062,10 +6275,10 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
                 for (int step = 0; ok && step < 2; step++) /* every tile's frame must fit Skia's fixed point */
                     for (int ty = pr[1]; ok && ty < pr[3];) {
                         int ya, yb, oy, cy0, cy1;
-                        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+                        tile_span(ty, R->th, R->chh, !R->fxd, &ya, &yb, &oy, &cy0, &cy1);
                         for (int tx = pr[0]; ok && tx < pr[2];) {
                             int xa, xb, ox, cx0, cx1;
-                            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+                            tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
                             float mt[6], t[4];
                             tile_mat(m, ox, oy, mt);
                             plain_dev_rect(s, sh, mt, t);
@@ -6086,11 +6299,11 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
             }
         }
         if (!frame && l0 <= 1 && l1 <= 1) {
-            int a8 = (int)(amul * 255.0f + 0.5f), k = (int)((l0 + l1) * 0.5f * 256.0f);
-            Pn.amul = (float)((a8 * k) >> 8) / 255.0f; /* Skia's 8-bit alpha times the coverage */
-            hctx H = {R, &Pn};
-            if (dashed) hair_dashes(&H, src, sh->cap);
-            else hair_shape(&H, s, sh, m);
+            /* SkDraw: the paint's 8-bit alpha times the width, alpha * (int)(width * 256) >> 8 */
+            int k = (int)((l0 + l1) * 0.5f * 256.0f);
+            if (solid_u8(&Pn)) Pn.hair_a = (int)((skia_u8(pt->c[3] * amul) * (unsigned)k) >> 8) + 1;
+            else Pn.amul = (float)(((int)(amul * 255.0f + 0.5f) * k) >> 8) / 255.0f;
+            hair_draw(R, &Pn, s, sh, m, dashed ? src : NULL);
             continue;
         }
         R->strokep.n = R->strokep.nc = 0;
@@ -6210,7 +6423,9 @@ static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T
         }
         if (cr[0] >= cr[2] || cr[1] >= cr[3] || out[0] >= out[2] || out[1] >= out[3]) return 0;
     }
+    R->fxd += f != NULL;
     float *buf = render_offscreen(R, s, g->start + 1, g->end, cr, m);
+    R->fxd -= f != NULL;
     if (!buf) return -1;
     if (f) {
         size_t n = (size_t)(cr[2] - cr[0]) * (size_t)(cr[3] - cr[1]);

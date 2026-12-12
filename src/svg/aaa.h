@@ -65,4 +65,8 @@ void aaa_fill_rect(float l, float t, float r, float b, const int clip[4], const 
  * and sy on the horizontal ones, with miter joins */
 void aaa_frame_rect(float l, float t, float r, float b, float sx, float sy, const int clip[4], const aaa_blitter *B);
 
+/* SkLineClipper::IntersectLine: the part of line src (x0 y0 x1 y1) within rect c (left top right
+ * bottom) into dst (which may be src); 0 when none of it is */
+int aaa_intersect_line(const float src[4], const float c[4], float dst[4]);
+
 #endif

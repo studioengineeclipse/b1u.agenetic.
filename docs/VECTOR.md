@@ -221,8 +221,14 @@ build them:
   pixels from 254 i + 1 to 254 (i + 1) + 1. A shape crossing a tile's edge is cut there by
   the edge clipper, which splits its curves at their x and y extremes and at the edge, so
   the steps fall where Chromium's do. The shape is mapped into each tile by a matrix with
-  the tile's corner taken off its translation, as Skia's tile canvas does.
-  `B1U_SVG_TILES=0` draws the page as one device.
+  the tile's corner taken off its translation, as Skia's tile canvas does. A tile that
+  reaches past the page (the last one along a side, or a single tile, whose size is rounded
+  up) is cut at the page's edge, because Blink clips an SVG image's picture to the image's
+  rectangle (`SVGImage::DrawInternal`), so a shape crossing the page's edge is cut there
+  too. A filter's input is not cut there: B1U draws it once, in the page's tiles, where
+  Chromium draws it tile by tile into a layer whose bounds are the tile's clip mapped back
+  through the filter (see the accuracy notes below). `B1U_SVG_TILES=0` draws the page as one
+  device.
 - A path reaching far beyond a tile is cut to it by the clipper, as in Skia, however far
   it reaches; where the clipper's arithmetic overflows, nothing is drawn, as in Skia. A
   rect beyond ±32,767 pixels of its tile is filled as a path, as Skia fills it. A path
@@ -236,8 +242,8 @@ build them:
   the pairs at curved edges (`SkFastFourByteInterp` when opaque, `SkBlendARGB32` when
   not), and the coverage mask Skia fills for a shape up to 32 pixels wide. A shape cut by
   a tile's left or right edge has its pairs blended as runs, as Skia's clip blitter splits
-  them. Gradients, layers (group opacity, clips, masks, filters), thin strokes and RGBA
-  output keep B1U's float blend.
+  them. Thin strokes in a solid colour are blended the same way (below). Gradients, layers
+  (group opacity, clips, masks, filters) and RGBA output keep B1U's float blend.
 
 **Threads and exactness.** The bytes do not depend on the thread count, filters
 included. A blur reads rows beyond its band, so each band draws that margin of rows too.
@@ -263,15 +269,28 @@ Skia draws it on the CPU, as a hairline:
 - The test is Skia's. The stroke width is measured along each of the element's own axes on
   the canvas, with Skia's quick length (the longer component plus half the shorter). If
   both lengths are at most a pixel, the stroke is drawn one pixel wide, its alpha scaled by
-  the mean of the two lengths.
+  the mean of the two lengths in Skia's integers: the paint's 8-bit alpha times the mean
+  scaled to 256, shifted down by 8 bits.
 - The path is cut into lines as Skia cuts it. Cubics go in 2^k equal steps. Circles,
   ellipses and rounded corners are the conics Chromium draws there, on the same points
   (see [Edge coverage](#edge-coverage)), cut into quads and then lines; a circle of radius
   3 pixels becomes an octagon. `Q` and `T` stay quads.
 - Each line is walked a pixel at a time in Skia's 26.6 fixed point, covering the two pixels
   that straddle it across its minor axis. The pixels at its ends are scaled by how much of
-  them it spans. Where lines meet, the pixel is blended once for each.
-- Caps move open ends out by 1/2 pixel (square) or π/8 (round); there are no joins.
+  them it spans. Where lines meet, the pixel is blended once for each. A solid colour is
+  blended by Skia's legacy blitters, as a fill is: the coverage of a horizontal or vertical
+  line as runs, that of any other line as pairs (the blitters of `SkScan_Antihair`).
+- Each tile clips the path for itself, as `SkScan_Hairline` does. The path's bounds, rounded
+  out and grown by a pixel (two with caps), decide whether the tile clips it at all, and
+  each curve's whether it lies inside the tile, outside it or across its edge. A line that
+  crosses the edge is cut to the tile grown by a pixel (`SkLineClipper::IntersectLine`)
+  before it goes to fixed point, and its walk starts and stops at the edge. Where its
+  pixels reach across the edge along the minor axis, Skia's rect clip blitter drops the
+  ones outside and blends the pairs as runs.
+- Caps move open ends out by 1/2 pixel (square) or π/8 (round); there are no joins. A
+  contour that ends in a close has no caps, as in Skia's `hair_path`, except on a piece
+  whose points all coincide; Chromium draws a closed path, polygon or rounded rect with
+  square or round caps just as with butt caps.
 - A plain rectangle with miter joins is the exception, as in Chromium: it is framed at its
   true width.
 
@@ -287,7 +306,7 @@ sheets and one sheet of thin strokes drawn at five scales:
 | shapes | 0.18 | 0.000% |
 | paths and arcs | 0.22 | 0.000% |
 | gradients | 0.10 | 0.000% |
-| transforms, CSS, use, symbol | 0.14 | 0.000% |
+| transforms, CSS, use, symbol | 0.13 | 0.000% |
 | strokes and dashes | 0.21 | 0.030% |
 | group opacity | 0.40 | 0.000% |
 | clip paths | 0.05 | 0.000% |
@@ -299,7 +318,7 @@ sheets and one sheet of thin strokes drawn at five scales:
 | markers | 0.15 | 0.001% |
 | patterns | 0.04 | 0.000% |
 | patterns: chains, fallbacks, masks, filters, text | 0.05 | 0.000% |
-| thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.06, 0.06, 0.04, 0.04 | 0.012% or less |
+| thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.05, 0.06, 0.04, 0.03 | 0.012% or less |
 | thin strokes at 1.5× (most of them wider than a pixel there) | 0.15 | 0.005% |
 
 Before the coverage port, with every fill on the area rasterizer, shapes measured 0.30,
@@ -326,11 +345,12 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
   in B1U as in Chromium. The pattern sheets' differences are the edges of the shapes
   inside the tiles.
 - On the thin-stroke sheet, hairlines at every angle, circles of radius 6 to 28, rounded
-  rects, curves, dashes and caps each match to a mean of 0.2 of 255 or better. What is
-  left is mostly blending: hairlines are still blended in float, where Skia blends them
-  in 8 bits (1 of 255 here and there). Two things are drawn differently: a dash on a
-  curve is cut from B1U's flattened curve, and a glyph outline is cut as cubics where
-  Skia cuts a TrueType font's quads.
+  rects, curves, dashes and caps each match to a mean of 0.2 of 255 or better. At 0.8×
+  every hairline in a solid colour matches Chromium exactly, pixel for pixel; the one in a
+  gradient is still blended in float, and the other differences there are the two strokes
+  wider than a pixel. Two things are drawn differently: a dash on a curve is cut from
+  B1U's flattened curve, and a glyph outline is cut as cubics where Skia cuts a TrueType
+  font's quads.
 - The rest of the 1.5× figure is strokes wider than a pixel, outlined by B1U's stroker as
   above.
 - The pattern sheet drawn at 1.5× measures 0.08, and at 0.65× it measures 0.57. Four
@@ -343,8 +363,18 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
 - Tiles: a triangle, two quads, a cubic and two more shapes crossing a tile's edge at 600 ×
   400, and a quad shape crossing the edges at 256 and 512 in x and y at 800 × 600, each
   match Chromium exactly, pixel for pixel. Before the tiles were copied they were off by
-  up to 233 of 255 along the edge. A sheet of 6,000 filled quad shapes at 960² measures
-  0.01 (0.04 with B1U's float blend, 0.10 before the tiles; the area rasterizer 0.31).
+  up to 233 of 255 along the edge. A sheet of 6,000 filled quad shapes at 960² matches
+  Chromium exactly, pixel for pixel. It measured 0.01 before the tiles were cut at the
+  page's edge (1,972 of its pixels were off), 0.04 with B1U's float blend, 0.10 before
+  the tiles, and 0.31 on the area rasterizer. Fills and thin strokes crossing the page's
+  right and bottom edges, on a page of one tile and on the last of two, match exactly.
+- Layers are where B1U is furthest from Chromium now. Chromium draws a filter's input tile
+  by tile, each into an 8-bit layer whose bounds are the tile's clip mapped back through
+  the filter, and keeps group opacity in an 8-bit layer too. B1U draws a filter's input
+  once and keeps layers in floats. On a 520 × 120 sheet of shapes crossing the page's edge,
+  an `feOffset` of zero leaves Chromium's pixels as they were drawn plain, to within 1 of
+  255, while B1U's differ from Chromium's at 301 pixels, by up to 20 of 255 at the edge;
+  with a group opacity of 0.999 they differ by 1 at 212 pixels.
 - Colours: a sheet of opaque, translucent and overlapping colour fills (curved shapes,
   shapes small enough for Skia's coverage mask, a rect, and two shapes across a tile's
   edge) matches Chromium exactly, pixel for pixel. B1U's float blend was 1 of 255 off at
@@ -494,7 +524,12 @@ setting.
     shapes in Skia's coverage mask, a rect, two shapes across a tile's edge) with the ink
     of each channel and sixteen edge pixels at Chromium's values, and the paint's rounding
     (opacities 0.7 and 0.3, fractional `rgb()`) and five `hsl()` forms at Chromium's
-    values.
+    values;
+  - thin strokes and page edges: coloured hairlines at part opacity and width (lines
+    blended as runs and as pairs, circles), lines across a tile's edge, and strokes and
+    fills across the page's right and bottom edges, with the ink of each channel and
+    thirteen pixels at Chromium's values; and caps, none on a closed path or rounded rect,
+    square ones on an open path, with the ink and six pixels at Chromium's values.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.

@@ -1470,6 +1470,54 @@ static float sect_clamp_with_vertical(const float *s, float X) {
     return pin_unsorted(y, s[1], s[3]);
 }
 
+/* y where the line s crosses x = X (not kept within the line's ys) */
+static float sect_with_vertical(const float *s, float X) {
+    float dx = s[2] - s[0];
+    if (f_nearly_zero(dx)) return f_midpoint(s[1], s[3]);
+    double X0 = s[0], Y0 = s[1], X1 = s[2], Y1 = s[3];
+    return (float)(Y0 + ((double)X - X0) * (Y1 - Y0) / (X1 - X0));
+}
+
+static inline int nested_lt(float a, float b, float dim) { return a <= b && (a < b || dim > 0); }
+
+int aaa_intersect_line(const float src[4], const float c[4], float dst[4]) {
+    float l = fminf(src[0], src[2]), t = fminf(src[1], src[3]), r = fmaxf(src[0], src[2]), b = fmaxf(src[1], src[3]);
+    if (c[0] <= l && c[1] <= t && c[2] >= r && c[3] >= b) { /* containsNoEmptyCheck */
+        if (dst != src) memcpy(dst, src, 4 * sizeof(float));
+        return 1;
+    }
+    /* no overlap, an edge shared only by a line along it */
+    if (nested_lt(r, c[0], r - l) || nested_lt(c[2], l, r - l) || nested_lt(b, c[1], b - t) || nested_lt(c[3], t, b - t)) return 0;
+    float tmp[4];
+    memcpy(tmp, src, sizeof tmp);
+    int i0 = src[1] < src[3] ? 0 : 1, i1 = 1 - i0;
+    if (tmp[2 * i0 + 1] < c[1]) {
+        tmp[2 * i0] = sect_with_horizontal(src, c[1]);
+        tmp[2 * i0 + 1] = c[1];
+    }
+    if (tmp[2 * i1 + 1] > c[3]) {
+        tmp[2 * i1] = sect_with_horizontal(src, c[3]);
+        tmp[2 * i1 + 1] = c[3];
+    }
+    i0 = tmp[0] < tmp[2] ? 0 : 1;
+    i1 = 1 - i0;
+    if (tmp[2 * i1] <= c[0] || tmp[2 * i0] >= c[2]) { /* outside in x after the cut, unless along an edge */
+        if (tmp[0] != tmp[2] || tmp[0] < c[0] || tmp[0] > c[2]) return 0;
+    }
+    if (tmp[2 * i0] < c[0]) {
+        float y = sect_with_vertical(tmp, c[0]);
+        tmp[2 * i0] = c[0];
+        tmp[2 * i0 + 1] = y;
+    }
+    if (tmp[2 * i1] > c[2]) {
+        float y = sect_with_vertical(tmp, c[2]);
+        tmp[2 * i1] = c[2];
+        tmp[2 * i1 + 1] = y;
+    }
+    memcpy(dst, tmp, sizeof tmp);
+    return 1;
+}
+
 /* SkLineClipper::ClipLine: the line pts (x0 y0 x1 y1) cut to clip c (left top right bottom) as a
  * run of 1 to 3 lines whose points (count + 1 of them) go to lines; the count, 0 when nothing is
  * left. What lies left of the clip becomes a vertical line on its left edge, and so on the

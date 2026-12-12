@@ -2858,6 +2858,99 @@ static void test_svg_blend(void) {
     }
 }
 
+static void test_svg_hair_edges(void) {
+    section("svg thin strokes and page edges: blended, and clipped per tile, as Chromium draws them");
+    /* Strokes a pixel wide or less, in colour and at part opacity: a horizontal and a vertical
+     * line (Skia blends their coverage as runs), a shallow and a steep line (pairs), circles;
+     * lines and a circle across the tile edge at x 511 (the page is 120 tall, so Chromium draws
+     * it in tiles 512 wide), each tile clipping them for itself; and strokes and fills across the
+     * page's right and bottom edges, where the tile is cut at the edge of the image. The ink of
+     * each channel and the pixels are Chromium's own, measured from its rendering of this SVG.
+     * Without the cut at the page's edge this comes out wrong at 40 pixels; without the clip at
+     * the tile edge as well, at 343; with the strokes also blended in float, at 1,222. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='520' height='120' fill='none'>"
+                      "<path d='M10.3 20.4 H120.6' stroke='#70c618'/>"
+                      "<path d='M20.3 30.2 V110.7' stroke='#d02a40' stroke-opacity='0.6' stroke-width='0.8'/>"
+                      "<path d='M30.2 35.3 L200.7 60.9' stroke='#2050e0' stroke-opacity='0.7'/>"
+                      "<path d='M40.4 40.1 L60.9 115.3' stroke='#806020' stroke-width='0.6'/>"
+                      "<circle cx='100.5' cy='85.2' r='22.3' stroke='#d02a40' stroke-width='0.9'/>"
+                      "<path d='M440.2 10.3 L580.6 50.1' stroke='#70c618'/>"
+                      "<path d='M505.3 5.2 L515.9 115.7' stroke='#2050e0' stroke-opacity='0.6'/>"
+                      "<path d='M470.1 60.3 L560.4 62.9' stroke='#000'/>"
+                      "<circle cx='510.4' cy='80.6' r='25.2' stroke='#806020'/>"
+                      "<path d='M380.5 100.2 H600' stroke='#d02a40' stroke-width='0.7'/>"
+                      "<path d='M210.3 80.2 L290.6 145.1 L190.2 140.3 Z' fill='#c04020' fill-opacity='0.7'/>"
+                      "<path d='M488.3 107.2 L560.7 112.9 L493.1 118.3 Z' fill='#30a0b0'/></svg>";
+    static const long ink[3] = {216066, 319392, 354082};
+    static const struct {
+        const char *what;
+        int x, y;
+        uint8_t c[3];
+    } pt[] = {{"horizontal line (a run)", 120, 19, {246, 252, 240}},
+              {"vertical line, 0.8 wide (a run)", 20, 109, {238, 175, 183}},
+              {"shallow line at 0.7 opacity (pairs)", 198, 61, {245, 247, 253}},
+              {"steep line, 0.6 wide (pairs)", 60, 110, {248, 246, 243}},
+              {"circle, 0.9 wide", 121, 80, {245, 213, 218}},
+              {"circle, 0.9 wide", 123, 85, {244, 203, 208}},
+              {"line across the tile edge at x 511", 509, 30, {194, 231, 156}},
+              {"steep line across the tile edge", 510, 68, {238, 242, 253}},
+              {"line across the page's edge", 519, 62, {203, 203, 203}},
+              {"line across the page's edge", 515, 32, {234, 246, 222}},
+              {"fill across the page's right edge", 519, 116, {196, 228, 233}},
+              {"fill across the page's bottom edge", 197, 117, {246, 229, 225}},
+              {"fill across the page's bottom edge", 197, 118, {232, 184, 171}}};
+    uint8_t *px = svg_draw(svg, 520, 120);
+    if (px) {
+        long got[3] = {0, 0, 0};
+        for (size_t i = 0; i < (size_t)520 * 120 * 3; i++) got[i % 3] += 255 - px[i];
+        CHECK(got[0] == ink[0] && got[1] == ink[1] && got[2] == ink[2], "ink per channel %ld %ld %ld, Chromium %ld %ld %ld", got[0], got[1], got[2], ink[0],
+              ink[1], ink[2]);
+        int bad = 0;
+        for (int i = 0; i < (int)(sizeof pt / sizeof pt[0]); i++) {
+            const uint8_t *p = svg_px(px, 520, pt[i].x, pt[i].y);
+            if (memcmp(p, pt[i].c, 3)) {
+                if (!bad) fprintf(stderr, "  %s at %d,%d: %d %d %d, Chromium %d %d %d\n", pt[i].what, pt[i].x, pt[i].y, p[0], p[1], p[2], pt[i].c[0], pt[i].c[1], pt[i].c[2]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "thin strokes and page edges as Chromium draws them (%d of %d differ)", bad, (int)(sizeof pt / sizeof pt[0]));
+        free(px);
+    }
+    /* Caps: a contour that ends in a close has none (Skia's hair_path), so a closed path with
+     * square caps and a rounded rect with round caps draw as with butt caps, while an open path
+     * keeps its square caps. Chromium's ink and pixels; capping the closed contours too comes
+     * out wrong at 231 pixels here. */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60' fill='none'>"
+                  "<path d='M10.3 10.2 L60.6 20.7 L30.1 50.4 Z' stroke='#2050e0' stroke-linecap='square'/>"
+                  "<rect x='80.3' y='10.6' width='40.4' height='30.2' rx='3' stroke='#806020' stroke-linecap='round'/>"
+                  "<path d='M140.2 10.3 L190.7 14.2 L160.4 50.1' stroke='#000' stroke-linecap='square'/></svg>",
+                  200, 60);
+    if (px) {
+        static const long cink[3] = {66023, 64582, 55812};
+        static const struct {
+            const char *what;
+            int x, y;
+            uint8_t c[3];
+        } cp[] = {{"closed path's corner, square caps", 29, 50, {224, 231, 250}}, {"closed path's corner, square caps", 29, 48, {106, 138, 234}},
+                  {"closed path's corner, square caps", 28, 48, {180, 196, 244}}, {"rounded rect's start, round caps", 83, 10, {160, 137, 89}},
+                  {"rounded rect's start, round caps", 83, 11, {246, 244, 240}},  {"open path's square cap", 139, 10, {197, 197, 197}}};
+        long got[3] = {0, 0, 0};
+        for (size_t i = 0; i < (size_t)200 * 60 * 3; i++) got[i % 3] += 255 - px[i];
+        CHECK(got[0] == cink[0] && got[1] == cink[1] && got[2] == cink[2], "caps: ink per channel %ld %ld %ld, Chromium %ld %ld %ld", got[0], got[1], got[2],
+              cink[0], cink[1], cink[2]);
+        int bad = 0;
+        for (int i = 0; i < (int)(sizeof cp / sizeof cp[0]); i++) {
+            const uint8_t *p = svg_px(px, 200, cp[i].x, cp[i].y);
+            if (memcmp(p, cp[i].c, 3)) {
+                if (!bad) fprintf(stderr, "  %s at %d,%d: %d %d %d, Chromium %d %d %d\n", cp[i].what, cp[i].x, cp[i].y, p[0], p[1], p[2], cp[i].c[0], cp[i].c[1], cp[i].c[2]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "no caps on closed contours, as Chromium draws them (%d of %d differ)", bad, (int)(sizeof cp / sizeof cp[0]));
+        free(px);
+    }
+}
+
 /* ------------------------------------------------------------------ svg structure */
 #define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
 static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
@@ -3335,6 +3428,7 @@ int main(void) {
     test_svg_coverage();
     test_svg_tiles();
     test_svg_blend();
+    test_svg_hair_edges();
     test_svg_text();
     test_vscene();
     test_game();
