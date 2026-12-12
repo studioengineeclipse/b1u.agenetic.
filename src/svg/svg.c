@@ -28,6 +28,7 @@
 #include "svgfx.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -4458,6 +4459,7 @@ typedef struct {
     int xa, xb, ya, yb; /* the rectangle drawn: columns [xa, xb), rows [ya, yb) */
     int capw;           /* the row arrays hold capw + 2 */
     int cw, chh;        /* the canvas size */
+    int tw, th;         /* Chromium's raster tiles: each a device of its own (raster_tile_size) */
     struct tcache *tc;  /* pattern tiles, shared by the bands of one render */
     aaa_path ap;        /* a path for Skia's filler (aaa.c) */
     int no_aaa;         /* B1U_SVG_AAA=0: fill with the area rasterizer alone */
@@ -5520,12 +5522,15 @@ static void tile_draw(rctx *R, const b1u_svg *s, ptile *t) {
     int rect[4] = {0, 0, t->bw, t->bh};
     float M[6] = {t->ex, 0, 0, t->ey, 0, 0};
     size_t n = (size_t)t->bw * (size_t)t->bh;
-    int cw = R->cw, chh = R->chh; /* the tile is the canvas its filters see */
-    R->cw = t->bw;
+    int cw = R->cw, chh = R->chh, tw = R->tw, th = R->th; /* the tile is the canvas its filters see */
+    R->cw = t->bw; /* and one device: Skia draws the tile's picture into one bitmap */
     R->chh = t->bh;
+    R->tw = R->th = -1;
     float *buf = render_offscreen(R, s, r->i0, r->i1, rect, M);
     R->cw = cw;
     R->chh = chh;
+    R->tw = tw;
+    R->th = th;
     t->px = buf ? malloc(n * 4) : NULL;
     if (t->px)
         for (size_t i = 0; i < n * 4; i++) {
@@ -5587,10 +5592,97 @@ static const ptile *tile_get(rctx *R, const b1u_svg *s, const paint *pt, const f
 
 /* ------------------------------------------------------------------ Skia's filler (aaa.c) */
 
-/* the device for aaa.c: Skia holds device coordinates within 8191 in its fixed point (the
- * short-shift limit of SkScan), so the canvas is taken as that whole square, and a path beyond
- * it is drawn by the area rasterizer instead */
-static const int AAA_DEVICE[4] = {-8191, -8191, 8191, 8191};
+/* Chromium rasters a page on the CPU in tiles (cc::TileSizeCalculator, with Blink's settings
+ * on Linux): 256 x 256, made 512 along one side when the page is under 256 along the other, and
+ * a single tile when the page is under 512 both ways; a tile no larger than the page needs,
+ * rounded up to 64 pixels, then to 4. Tiles overlap by a border pixel on each side
+ * (PictureLayerTiling::kBorderTexels): tile i of size t starts at (t - 2) i and is drawn whole,
+ * and the page shows of it the pixels from (t - 2) i + 1 to (t - 2)(i + 1) + 1, the first tile
+ * from 0 and the last to the page's edge (TilingData::TileBounds). Each tile is a device of its
+ * own, clipped to the tile: a path crossing a tile's edge is cut there (SkEdgeClipper), which
+ * moves the coverage near the edge by a little, and a path is mapped into the tile by a matrix
+ * whose translation has the tile's corner taken off. */
+static void raster_tile_size(int W, int H, int *tw, int *th) {
+    int dw = 256, dh = 256;
+    if (W < dw) dh = 512;
+    if (H < dh) dw = 512;
+    if (W < 512 && H < 512) dw = dh = 512;
+    int w = dw, h = dh;
+    if (W < dw) {
+        w = (W + 63) / 64 * 64;
+        if (w > dw) w = dw;
+    }
+    if (H < dh) {
+        h = (H + 63) / 64 * 64;
+        if (h > dh) h = dh;
+    }
+    *tw = (w + 3) / 4 * 4;
+    *th = (h + 3) / 4 * 4;
+}
+
+/* along an axis of n pixels in tiles of t: the run [a, b) of pixels shown from the tile holding
+ * pixel v, the tile's corner o, and its device [c0, c1) from that corner. Beyond the page, which
+ * only filters see, the tiles go on. t 0: no tiles, one device as large as Skia's fixed point
+ * allows; t -1: one device of the n pixels (a pattern's tile). */
+static void tile_span(int v, int t, int n, int *a, int *b, int *o, int *c0, int *c1) {
+    if (t <= 0) {
+        *a = INT_MIN;
+        *b = INT_MAX;
+        *o = 0;
+        *c0 = t ? 0 : -8191;
+        *c1 = t ? n : 8191;
+        return;
+    }
+    int in = t - 2, nt = n > 3 ? 1 + (n - 3) / in : 1; /* TilingData::ComputeNumTiles */
+    int i, lo, hi;
+    if (v >= 0 && v < n) {
+        i = (v - 1) / in; /* TileXIndexFromSrcCoord */
+        if (i < 0) i = 0;
+        if (i > nt - 1) i = nt - 1;
+        lo = i ? in * i + 1 : 0;
+        hi = i == nt - 1 ? n : in * (i + 1) + 1;
+    } else {
+        int d = v - 1;
+        i = d >= 0 ? d / in : -((in - 1 - d) / in);
+        lo = in * i + 1;
+        hi = lo + in;
+        if (v < 0 && hi > 0) hi = 0;
+        if (v >= n && lo < n) lo = n;
+    }
+    *a = lo;
+    *b = hi;
+    *o = in * i;
+    *c0 = 0;
+    *c1 = t;
+}
+
+/* pixel range [floor(lo) - 1, ceil(hi) + 1) met with [wa, wb); empty unless finite */
+static void px_range(float lo, float hi, int wa, int wb, int *a, int *b) {
+    *a = *b = wa;
+    if (!(isfinite(lo) && isfinite(hi) && lo <= hi)) return;
+    float fa = floorf(lo) - 1, fb = ceilf(hi) + 1;
+    *a = fa <= (float)wa ? wa : fa >= (float)wb ? wb : (int)fa;
+    *b = fb >= (float)wb ? wb : fb <= (float)wa ? wa : (int)fb;
+    if (*b < *a) *b = *a;
+}
+
+/* the blitter's window met with the pixels one tile shows, [xa, xb) x [ya, yb), the tile's
+ * corner at (ox, oy); the window was [wxa, wxb) x [wya, wyb) */
+static void tile_window(aaa_blitter *B, int wxa, int wxb, int wya, int wyb, int xa, int xb, int ya, int yb, int ox, int oy) {
+    B->xa = xa > wxa ? xa : wxa;
+    B->xb = xb < wxb ? xb : wxb;
+    B->ya = ya > wya ? ya : wya;
+    B->yb = yb < wyb ? yb : wyb;
+    B->ox = ox;
+    B->oy = oy;
+}
+
+/* a matrix into the device of the tile whose corner is (x, y) */
+static void tile_mat(const float m[6], int x, int y, float mt[6]) {
+    memcpy(mt, m, 6 * sizeof(float));
+    mt[4] = m[4] - (float)x;
+    mt[5] = m[5] - (float)y;
+}
 
 /* aaa.c's 8-bit coverage, blended by the painter */
 static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a) {
@@ -5618,7 +5710,8 @@ static int aaa_setup(const rctx *R, const target *T, const painter *Pn, aaa_blit
     B->xb = R->xb < T->x1 ? R->xb : T->x1;
     B->ya = R->ya > T->y0 ? R->ya : T->y0;
     B->yb = R->yb < T->y1 ? R->yb : T->y1;
-    return B->xa >= AAA_DEVICE[0] && B->xb <= AAA_DEVICE[2] && B->ya >= AAA_DEVICE[1] && B->yb <= AAA_DEVICE[3];
+    B->ox = B->oy = 0;
+    return 1;
 }
 
 /* SkRectPriv::FitsInFixed */
@@ -5672,16 +5765,55 @@ static void aaa_shape_path(aaa_path *P, const b1u_svg *s, const shape *sh, const
     }
 }
 
-/* polygons (each closed) as a path */
-static void aaa_poly_path(aaa_path *P, const poly *Q) {
+/* polygons (each closed) as a path, moved by (-x, -y) */
+static void aaa_poly_path(aaa_path *P, const poly *Q, int x, int y) {
     aaa_path_reset(P);
+    float fx = (float)x, fy = (float)y;
     for (int c = 0; c < Q->nc; c++) {
         int a = Q->start[c], b = c + 1 < Q->nc ? Q->start[c + 1] : Q->n;
         if (b - a < 2) continue;
-        aaa_move(P, Q->xy[2 * a], Q->xy[2 * a + 1]);
-        for (int i = a + 1; i < b; i++) aaa_line(P, Q->xy[2 * i], Q->xy[2 * i + 1]);
+        aaa_move(P, Q->xy[2 * a] - fx, Q->xy[2 * a + 1] - fy);
+        for (int i = a + 1; i < b; i++) aaa_line(P, Q->xy[2 * i] - fx, Q->xy[2 * i + 1] - fy);
         aaa_close(P);
     }
+}
+
+/* polygons filled by Skia's filler, tile by tile; 0 when drawn */
+static int aaa_fill_poly(const rctx *R, aaa_path *P, const poly *Q, aaa_blitter *B) {
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = 0; i < Q->n; i++) {
+        float x = Q->xy[2 * i], y = Q->xy[2 * i + 1];
+        if (!isfinite(x) || !isfinite(y)) return -1;
+        x0 = fminf(x0, x);
+        x1 = fmaxf(x1, x);
+        y0 = fminf(y0, y);
+        y1 = fmaxf(y1, y);
+    }
+    if (!Q->n) return 0;
+    int r[4];
+    px_range(x0, x1, B->xa, B->xb, &r[0], &r[2]);
+    px_range(y0, y1, B->ya, B->yb, &r[1], &r[3]);
+    int first = 1, xa0 = B->xa, xb0 = B->xb, ya0 = B->ya, yb0 = B->yb;
+    for (int ty = r[1]; ty < r[3];) {
+        int ya, yb, oy, cy0, cy1;
+        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+        for (int tx = r[0]; tx < r[2];) {
+            int xa, xb, ox, cx0, cx1;
+            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+            int clip[4] = {cx0, cy0, cx1, cy1};
+            tile_window(B, xa0, xb0, ya0, yb0, xa, xb, ya, yb, ox, oy);
+            aaa_poly_path(P, Q, ox, oy);
+            int rc = aaa_fill_path(P, 0, clip, B);
+            tile_window(B, xa0, xb0, ya0, yb0, INT_MIN, INT_MAX, INT_MIN, INT_MAX, 0, 0);
+            if (rc && first) return -1;
+            first = 0;
+            if (xb >= r[2]) break;
+            tx = xb;
+        }
+        if (yb >= r[3]) break;
+        ty = yb;
+    }
+    return 0;
 }
 
 /* any curve in the shape */
@@ -5698,24 +5830,57 @@ static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const sh
     aaa_blitter B;
     if (sh->glyph || sh->embolden > 0 || !aaa_setup(R, T, Pn, &B)) return -1;
     int axis = (m[1] == 0 && m[2] == 0) || (m[0] == 0 && m[3] == 0);
-    float r[4];
-    if (sh->plain_rect == 1 && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash && plain_dev_rect(s, sh, m, r) && fits_in_fixed(r)) {
-        aaa_fill_rect(r[0], r[1], r[2], r[3], AAA_DEVICE, &B);
-        return 0;
+    int rect = sh->plain_rect == 1 && axis && sh->join == JOIN_MITER && sh->miter >= 1.5f && !sh->ndash;
+    int decor = sh->plain_rect == 2 && axis && sh->nc % 5 == 0; /* decorations: each rect filled as a rect */
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int k = 0; k < 4; k++) {
+        float x, y;
+        mat_apply(m, sh->bb[k & 1 ? 2 : 0], sh->bb[k & 2 ? 3 : 1], &x, &y);
+        x0 = fminf(x0, x);
+        y0 = fminf(y0, y);
+        x1 = fmaxf(x1, x);
+        y1 = fmaxf(y1, y);
     }
-    if (sh->plain_rect == 2 && axis) { /* decorations: each rect filled as a rect */
-        int ok = sh->nc % 5 == 0;
-        for (int i = 0; ok && i < sh->nc; i += 5) ok = plain_dev_rect_at(s, sh, i, m, r) && fits_in_fixed(r);
-        if (ok) {
-            for (int i = 0; i < sh->nc; i += 5) {
-                plain_dev_rect_at(s, sh, i, m, r);
-                aaa_fill_rect(r[0], r[1], r[2], r[3], AAA_DEVICE, &B);
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return -1;
+    int pr[4], first = 1, wxa = B.xa, wxb = B.xb, wya = B.ya, wyb = B.yb;
+    px_range(x0, x1, B.xa, B.xb, &pr[0], &pr[2]);
+    px_range(y0, y1, B.ya, B.yb, &pr[1], &pr[3]);
+    for (int ty = pr[1]; ty < pr[3];) {
+        int ya, yb, oy, cy0, cy1;
+        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+        for (int tx = pr[0]; tx < pr[2];) {
+            int xa, xb, ox, cx0, cx1;
+            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+            int clip[4] = {cx0, cy0, cx1, cy1}, done = 0;
+            float mt[6], r[4];
+            tile_mat(m, ox, oy, mt);
+            tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, ox, oy);
+            if (rect && plain_dev_rect(s, sh, mt, r) && fits_in_fixed(r)) {
+                aaa_fill_rect(r[0], r[1], r[2], r[3], clip, &B);
+                done = 1;
+            } else if (decor) {
+                int ok = 1;
+                for (int i = 0; ok && i < sh->nc; i += 5) ok = plain_dev_rect_at(s, sh, i, mt, r) && fits_in_fixed(r);
+                if (ok) {
+                    for (int i = 0; i < sh->nc; i += 5) {
+                        plain_dev_rect_at(s, sh, i, mt, r);
+                        aaa_fill_rect(r[0], r[1], r[2], r[3], clip, &B);
+                    }
+                    done = 1;
+                }
             }
-            return 0;
+            if (!done) {
+                aaa_shape_path(P, s, sh, mt);
+                if (aaa_fill_path(P, sh->evenodd, clip, &B) && first) return -1;
+            }
+            first = 0;
+            if (xb >= pr[2]) break;
+            tx = xb;
         }
+        if (yb >= pr[3]) break;
+        ty = yb;
     }
-    aaa_shape_path(P, s, sh, m);
-    return aaa_fill_path(P, sh->evenodd, AAA_DEVICE, &B);
+    return 0;
 }
 
 static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
@@ -5791,11 +5956,33 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
             float r[4], wx = u[0] + u[2], wy = u[1] + u[3];
             float sx = fabsf(m[0] * wx + m[2] * wy), sy = fabsf(m[1] * wx + m[3] * wy);
             if (aaa_setup(R, T, &Pn, &B) && plain_dev_rect(s, sh, m, r)) {
-                float bb[4] = {r[0] - sx / 2, r[1] - sy / 2, r[2] + sx / 2, r[3] + sy / 2};
-                if (fits_in_fixed(bb)) {
-                    aaa_frame_rect(r[0], r[1], r[2], r[3], sx, sy, AAA_DEVICE, &B);
-                    continue;
-                }
+                int pr[4], ok = 1, wxa = B.xa, wxb = B.xb, wya = B.ya, wyb = B.yb;
+                px_range(r[0] - sx / 2, r[2] + sx / 2, B.xa, B.xb, &pr[0], &pr[2]);
+                px_range(r[1] - sy / 2, r[3] + sy / 2, B.ya, B.yb, &pr[1], &pr[3]);
+                for (int step = 0; ok && step < 2; step++) /* every tile's frame must fit Skia's fixed point */
+                    for (int ty = pr[1]; ok && ty < pr[3];) {
+                        int ya, yb, oy, cy0, cy1;
+                        tile_span(ty, R->th, R->chh, &ya, &yb, &oy, &cy0, &cy1);
+                        for (int tx = pr[0]; ok && tx < pr[2];) {
+                            int xa, xb, ox, cx0, cx1;
+                            tile_span(tx, R->tw, R->cw, &xa, &xb, &ox, &cx0, &cx1);
+                            float mt[6], t[4];
+                            tile_mat(m, ox, oy, mt);
+                            plain_dev_rect(s, sh, mt, t);
+                            float bb[4] = {t[0] - sx / 2, t[1] - sy / 2, t[2] + sx / 2, t[3] + sy / 2};
+                            if (!step) ok = fits_in_fixed(bb);
+                            else {
+                                int clip[4] = {cx0, cy0, cx1, cy1};
+                                tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, ox, oy);
+                                aaa_frame_rect(t[0], t[1], t[2], t[3], sx, sy, clip, &B);
+                            }
+                            if (xb >= pr[2]) break;
+                            tx = xb;
+                        }
+                        if (yb >= pr[3]) break;
+                        ty = yb;
+                    }
+                if (ok) continue;
             }
         }
         if (!frame && l0 <= 1 && l1 <= 1) {
@@ -5814,10 +6001,7 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
         }
         if (!shape_curved(s, sh)) { /* the outline of straight segments is Skia's own; of curves it is not (yet) */
             aaa_blitter B;
-            if (aaa_setup(R, T, &Pn, &B)) {
-                aaa_poly_path(&R->ap, &R->strokep);
-                if (!aaa_fill_path(&R->ap, 0, AAA_DEVICE, &B)) continue;
-            }
+            if (aaa_setup(R, T, &Pn, &B) && !aaa_fill_poly(R, &R->ap, &R->strokep, &B)) continue;
         }
         edges_from_poly(R, &R->strokep);
         fill_edges(R, 0, &Pn);
@@ -6034,6 +6218,12 @@ static int render_band(const b1u_svg *s, uint8_t *px, int W, int H, int ch, cons
     {
         const char *e = getenv("B1U_SVG_AAA");
         R.no_aaa = e && e[0] == '0';
+        e = getenv("B1U_SVG_TILES");
+        if (e && e[0] == '0') { /* no tiles: one device */
+            R.tw = R.th = 0;
+        } else {
+            raster_tile_size(W, H, &R.tw, &R.th);
+        }
     }
     int rc = rctx_cols(&R, 0, W);
     target T = {px, ch, W, NULL, 0, ya, W, yb};

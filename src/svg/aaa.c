@@ -8,13 +8,16 @@
  * all that (SkScan::AntiFillRect and AntiFrameRect, 24.8 fixed point).
  *
  * This file follows Skia's code closely, names included, so the two can be compared line by
- * line: SkAnalyticEdge.cpp, SkEdgeBuilder.cpp, SkScan_AAAPath.cpp, parts of SkGeometry.cpp,
- * SkPathPriv.cpp (convexity, rectangles) and SkScan_Antihair.cpp. Skia's own clipping of paths
- * that leave the device (SkEdgeClipper) is not ported: such paths are refused, and the caller
- * draws them its own way. */
+ * line: SkAnalyticEdge.cpp, SkEdgeBuilder.cpp, SkScan_AAAPath.cpp, SkEdgeClipper.cpp,
+ * SkLineClipper.cpp, parts of SkGeometry.cpp, SkCubics.cpp, SkQuads.cpp and SkBezierCurves.cpp,
+ * SkPathPriv.cpp (convexity, rectangles) and SkScan_Antihair.cpp, as Chromium 158 builds them.
+ * A path that leaves the device is cut to it the way Skia cuts it: curves are chopped where
+ * they cross the device's top, bottom, left and right, and what lies left (and, for a path
+ * that is not convex, right) of the device becomes vertical lines on its edge. */
 
 #include "aaa.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -512,28 +515,31 @@ static inline void keep_continuous(aedge *e) {
 
 /* ------------------------------------------------------------------ curve chopping (SkGeometry) */
 
-static int valid_unit_divide(double numer, double denom, float *ratio) {
+static int valid_unit_divide(float numer, float denom, float *ratio) {
     if (numer < 0) {
         numer = -numer;
         denom = -denom;
     }
     if (denom == 0 || numer == 0 || numer >= denom) return 0;
-    float r = (float)(numer / denom);
-    if (isnan(r) || r == 0 || r >= 1.0f) return 0;
+    float r = numer / denom;
+    if (isnan(r) || r == 0) return 0;
     *ratio = r;
     return 1;
 }
 
+/* SkFindUnitQuadRoots: the roots of At^2 + Bt + C in (0, 1), sorted; the discriminant in double,
+ * the rest in float */
 static int find_unit_quad_roots(float A, float B, float C, float roots[2]) {
-    if (!isfinite(A) || !isfinite(B) || !isfinite(C)) return -1;
     if (A == 0) return valid_unit_divide(-C, B, roots);
     float *r = roots;
     double dr = (double)B * B - 4 * (double)A * C;
     if (dr < 0) return 0;
     dr = sqrt(dr);
-    double dQ = B < 0 ? -((double)B - dr) * 0.5 : -((double)B + dr) * 0.5;
-    r += valid_unit_divide(dQ, A, r);
-    r += valid_unit_divide(C, dQ, r);
+    float R = (float)dr;
+    if (!isfinite(R)) return 0;
+    float Q = (B < 0) ? -(B - R) / 2 : -(B + R) / 2;
+    r += valid_unit_divide(Q, A, r);
+    r += valid_unit_divide(C, Q, r);
     if (r - roots == 2) {
         if (roots[0] > roots[1]) {
             float t = roots[0];
@@ -564,26 +570,27 @@ static void chop_quad_at(const float *src, float *dst, float t) {
     }
 }
 
-/* SkChopQuadAtYExtrema: one or two quads monotonic in y; the count less one */
-static int chop_quad_at_y_extrema(const float *src, float *dst) {
-    float a = src[1], b = src[3], c = src[5];
+/* SkChopQuadAtYExtrema (axis 1) and SkChopQuadAtXExtrema (axis 0): one or two quads monotonic
+ * along the axis; the count less one */
+static int chop_quad_at_extrema(const float *src, float *dst, int axis) {
+    float a = src[axis], b = src[2 + axis], c = src[4 + axis];
     if (is_not_monotonic(a, b, c)) {
         float t;
-        if (valid_unit_divide((double)(a - b), (double)(a - b - b + c), &t)) {
+        if (valid_unit_divide(a - b, a - b - b + c, &t)) {
             chop_quad_at(src, dst, t);
-            dst[3] = dst[7] = dst[5]; /* flatten the extremum */
+            dst[2 + axis] = dst[6 + axis] = dst[4 + axis]; /* flatten the extremum */
             return 1;
         }
         b = fabsf(a - b) < fabsf(b - c) ? a : c;
     }
-    dst[0] = src[0];
-    dst[1] = a;
-    dst[2] = src[2];
-    dst[3] = b;
-    dst[4] = src[4];
-    dst[5] = c;
+    memcpy(dst, src, 6 * sizeof(float));
+    dst[axis] = a;
+    dst[2 + axis] = b;
+    dst[4 + axis] = c;
     return 0;
 }
+
+static int chop_quad_at_y_extrema(const float *src, float *dst) { return chop_quad_at_extrema(src, dst, 1); }
 
 static void chop_cubic_at(const float *src, float *dst, float t) {
     if (t == 1) {
@@ -639,20 +646,22 @@ static void chop_cubic_at2(const float *src, float *dst, float t0, float t1) {
     }
 }
 
-/* SkChopCubicAtYExtrema: up to three cubics monotonic in y; the count less one */
-static int chop_cubic_at_y_extrema(const float *src, float *dst) {
-    float a = src[1], b = src[3], c = src[5], d = src[7], t[2];
+/* SkChopCubicAtYExtrema (axis 1) and SkChopCubicAtXExtrema (axis 0): up to three cubics
+ * monotonic along the axis; the count less one */
+static int chop_cubic_at_extrema(const float *src, float *dst, int axis) {
+    float a = src[axis], b = src[2 + axis], c = src[4 + axis], d = src[6 + axis], t[2];
     int roots = find_unit_quad_roots(d - a + 3 * (b - c), 2 * (a - b - b + c), b - a, t);
-    if (roots < 0) roots = 0;
     if (roots == 0) memcpy(dst, src, 8 * sizeof(float));
     else if (roots == 2) chop_cubic_at2(src, dst, t[0], t[1]);
     else chop_cubic_at(src, dst, t[0]);
     if (roots > 0) {
-        dst[5] = dst[9] = dst[7];
-        if (roots == 2) dst[11] = dst[15] = dst[13];
+        dst[4 + axis] = dst[8 + axis] = dst[6 + axis];
+        if (roots == 2) dst[10 + axis] = dst[14 + axis] = dst[12 + axis];
     }
     return roots;
 }
+
+static int chop_cubic_at_y_extrema(const float *src, float *dst) { return chop_cubic_at_extrema(src, dst, 1); }
 
 /* SkConic::chop as Chromium builds Skia (SK_SUPPORT_LEGACY_CONIC_CHOP) */
 static void conic_chop(const float *p, float w, float *d0, float *d1, float *nw) {
@@ -1140,15 +1149,716 @@ static void handle_quad(builder *b, const float *pts) {
     for (int i = 0; i <= n; i++) add_quad_sized(b, mono + 4 * i, 0);
 }
 
-/* SkEdgeBuilder::build over SkPathEdgeIter: every contour closed by a line */
-static void build_edges(builder *b, const aaa_path *P) {
+/* ------------------------------------------------------------------ clipping (SkLineClipper, SkEdgeClipper) */
+
+/* the solvers SkEdgeClipper chops cubics with: SkQuads, SkCubics and SkBezierCubic, in double */
+
+#define DOUBLE_PI 3.14159265358979323846264338327950288
+
+/* sk_double_nearly_zero */
+static int d_nearly_zero(double a) { return a == 0 || fabs(a) < (double)FLT_EPSILON; }
+
+/* the power of two of a double's exponent: 0 for a subnormal, infinity for a NaN */
+static double d_magnitude(double a) {
+    uint64_t bits;
+    memcpy(&bits, &a, sizeof bits);
+    bits &= 0x7FF0000000000000ull;
+    double out;
+    memcpy(&out, &bits, sizeof out);
+    return out;
+}
+
+/* sk_doubles_nearly_equal_ulps with 16 ulps */
+static int d_nearly_equal_ulps(double a, double b) {
+    double ma = d_magnitude(a), mb = d_magnitude(b);
+    double mx = ma < DBL_MIN ? DBL_MIN : ma;
+    mx = mx < mb ? mb : mx;
+    double tolerance = mx * (DBL_EPSILON * (16 + 1));
+    return a == b || fabs(b - a) < tolerance;
+}
+
+/* SkCubics' nearly_equal */
+static int d_nearly_equal(double x, double y) {
+    if (d_nearly_zero(x)) return d_nearly_zero(y);
+    return d_nearly_equal_ulps(x, y);
+}
+
+/* SkQuads::Discriminant of a x^2 - 2 b x + c, its rounding error put back when it matters */
+static double quads_discriminant(double a, double b, double c) {
+    const double b2 = b * b, ac = a * c;
+    const double rough = b2 - ac;
+    if (3 * fabs(rough) >= b2 + ac) return rough;
+    const double b2_err = fma(b, b, -b2), ac_err = fma(a, c, -ac);
+    return (b2 - ac) + (b2_err - ac_err);
+}
+
+static double d_zero_if_tiny(double x) { return d_nearly_zero(x) ? 0 : x; }
+
+/* SkQuads::RootsReal: the real roots of A x^2 + B x + C */
+static int quads_roots_real(double A, double B, double C, double s[2]) {
+    if (A == 0 || fabs(B / A) >= 1.0e+16) { /* close to linear */
+        if (d_nearly_zero(B)) {
+            s[0] = 0;
+            return d_nearly_zero(C) ? 1 : 0;
+        }
+        s[0] = -C / B;
+        return isfinite(s[0]) ? 1 : 0;
+    }
+    /* SkQuads::Roots(A, -B/2, C) */
+    const double b = -0.5 * B;
+    const double disc = quads_discriminant(A, b, C);
+    double r0, r1;
+    if (disc == 0) {
+        r0 = r1 = b / A;
+    } else if (disc > 0) {
+        const double D = sqrt(disc);
+        const double R = b > 0 ? b + D : b - D;
+        r0 = R / A;
+        r1 = C / R;
+    } else {
+        r0 = r1 = NAN;
+    }
+    if (!isfinite(disc) || disc < 0) return 0;
+    int n = 0;
+    double z0 = d_zero_if_tiny(r0), z1 = d_zero_if_tiny(r1);
+    if (isfinite(z0)) s[n++] = z0;
+    if (isfinite(z1)) s[n++] = z1;
+    if (n == 2 && d_nearly_equal_ulps(s[0], s[1])) n = 1;
+    return n;
+}
+
+static double d_pin(double x, double lo, double hi) {
+    double v = hi < x ? hi : x;
+    return lo < v ? v : lo;
+}
+
+/* SkCubics::RootsReal: the real roots of A t^3 + B t^2 + C t + D */
+static int cubics_roots_real(double A, double B, double C, double D, double s[3]) {
+    if (d_nearly_zero(B) ? d_nearly_zero(A) : fabs(A / B) < 1.0e-7) return quads_roots_real(B, C, D, s);
+    if (d_nearly_zero(D)) { /* 0 is one root */
+        int num = quads_roots_real(A, B, C, s);
+        for (int i = 0; i < num; ++i)
+            if (d_nearly_zero(s[i])) return num;
+        s[num++] = 0;
+        return num;
+    }
+    if (d_nearly_zero(A + B + C + D)) { /* 1 is one root */
+        int num = quads_roots_real(A, A + B, -D, s);
+        for (int i = 0; i < num; ++i)
+            if (d_nearly_equal_ulps(s[i], 1)) return num;
+        s[num++] = 1;
+        return num;
+    }
+    double a, b, c;
+    {
+        double inv_a = 1 / A;
+        a = B * inv_a;
+        b = C * inv_a;
+        c = D * inv_a;
+    }
+    double a2 = a * a;
+    double Q = (a2 - b * 3) / 9;
+    double R = (2 * a2 * a - 9 * a * b + 27 * c) / 54;
+    double R2 = R * R;
+    double Q3 = Q * Q * Q;
+    double R2_minus_Q3 = R2 - Q3;
+    if (!isfinite(R2_minus_Q3)) return 0;
+    double adiv3 = a / 3;
+    double r;
+    double *roots = s;
+    if (R2_minus_Q3 < 0) { /* three real roots */
+        const double theta = acos(d_pin(R / sqrt(Q3), -1., 1.));
+        const double neg2_root_Q = -2 * sqrt(Q);
+        r = neg2_root_Q * cos(theta / 3) - adiv3;
+        *roots++ = r;
+        r = neg2_root_Q * cos((theta + 2 * DOUBLE_PI) / 3) - adiv3;
+        if (!d_nearly_equal(s[0], r)) *roots++ = r;
+        r = neg2_root_Q * cos((theta - 2 * DOUBLE_PI) / 3) - adiv3;
+        if (!d_nearly_equal(s[0], r) && (roots - s == 1 || !d_nearly_equal(s[1], r))) *roots++ = r;
+    } else { /* one real root */
+        const double sqrt_R2_minus_Q3 = sqrt(R2_minus_Q3);
+        A = fabs(R) + sqrt_R2_minus_Q3;
+        A = cbrt(A);
+        if (R > 0) A = -A;
+        if (!d_nearly_zero(A)) A += Q / A;
+        r = A - adiv3;
+        *roots++ = r;
+        if (!d_nearly_zero(R2) && d_nearly_equal_ulps(R2, Q3)) {
+            r = -A / 2 - adiv3;
+            if (!d_nearly_equal(s[0], r)) *roots++ = r;
+        }
+    }
+    return (int)(roots - s);
+}
+
+/* SkCubics::RootsValidT: the roots in [0, 1], those a hair outside taken as 0 or 1 */
+static int cubics_roots_valid_t(double A, double B, double C, double D, double s[3]) {
+    double all[3] = {0, 0, 0};
+    int real = cubics_roots_real(A, B, C, D, all), found = 0;
+    for (int i = 0; i < real; ++i) {
+        double t = all[i];
+        if (t <= 1.00005 && (t >= 1.0 || d_nearly_equal_ulps(t, 1.0))) {
+            if ((found < 1 || !d_nearly_equal_ulps(s[0], 1)) && (found < 2 || !d_nearly_equal_ulps(s[1], 1))) s[found++] = 1;
+        } else if (t >= -0.00005 && (t <= 0.0 || d_nearly_zero(t))) {
+            if ((found < 1 || !d_nearly_zero(s[0])) && (found < 2 || !d_nearly_zero(s[1]))) s[found++] = 0;
+        } else if (t > 0.0 && t < 1.0) {
+            s[found++] = t;
+        }
+    }
+    return found;
+}
+
+static double cubics_eval(double A, double B, double C, double D, double t) { return fma(t, fma(t, fma(t, A, B), C), D); }
+
+static int d_approximately_zero(double x) { return fabs(x) < 0.00000001; }
+
+static double cubics_binary_search(double A, double B, double C, double D, double start, double stop) {
+    double left = cubics_eval(A, B, C, D, start);
+    if (d_approximately_zero(left)) return start;
+    double right = cubics_eval(A, B, C, D, stop);
+    if (!isfinite(left) || !isfinite(right)) return -1;
+    if ((left > 0 && right > 0) || (left < 0 && right < 0)) return -1;
+    for (int i = 0; i < 1000; i++) {
+        double step = (start + stop) / 2;
+        double curr = cubics_eval(A, B, C, D, step);
+        if (d_approximately_zero(curr)) return step;
+        if ((curr < 0 && left < 0) || (curr > 0 && left > 0)) start = step;
+        else stop = step;
+    }
+    return -1;
+}
+
+/* SkCubics::BinarySearchRootsValidT */
+static int cubics_binary_search_roots_valid_t(double A, double B, double C, double D, double s[3]) {
+    if (!isfinite(A) || !isfinite(B) || !isfinite(C) || !isfinite(D)) return 0;
+    double regions[4] = {0, 0, 0, 1};
+    double mm[2] = {0, 0}, ext[2] = {0, 0};
+    int nr = quads_roots_real(3 * A, 2 * B, C, ext), ec = 0;
+    for (int i = 0; i < nr; i++)
+        if (ext[i] >= 0 && ext[i] <= 1.0) mm[ec++] = ext[i];
+    int start = 2 - ec;
+    if (ec == 1) regions[start + 1] = mm[0];
+    if (ec == 2) {
+        regions[start + 1] = mm[1] < mm[0] ? mm[1] : mm[0];
+        regions[start + 2] = mm[0] < mm[1] ? mm[1] : mm[0];
+    }
+    int found = 0;
+    for (; start < 3; start++) {
+        double root = cubics_binary_search(A, B, C, D, regions[start], regions[start + 1]);
+        if (root >= 0 && (found < 1 || !d_approximately_zero(s[0] - root)) && (found < 2 || !d_approximately_zero(s[1] - root))) s[found++] = root;
+    }
+    return found;
+}
+
+/* SkGeometry's first_axis_intersection: where the cubic co (x y pairs) first meets the line
+ * x = v (axis 0) or y = v (axis 1) */
+static int first_axis_intersection(const double co[8], int axis, double v, double *solution) {
+    const double *P = co + axis;
+    double A = -P[0] + 3 * P[2] - 3 * P[4] + P[6];
+    double B = 3 * P[0] - 6 * P[2] + 3 * P[4];
+    double C = -3 * P[0] + 3 * P[2];
+    double D = P[0];
+    D -= v;
+    double roots[3] = {0, 0, 0};
+    int count = cubics_roots_valid_t(A, B, C, D, roots);
+    if (count == 0) return 0;
+    for (int i = 0; i < count; i++)
+        if (fabs(cubics_eval(A, B, C, D, roots[i])) < 0.00001) {
+            *solution = roots[i];
+            return 1;
+        }
+    count = cubics_binary_search_roots_valid_t(A, B, C, D, roots);
+    for (int i = 0; i < count; i++)
+        if (fabs(cubics_eval(A, B, C, D, roots[i])) < 0.00001) {
+            *solution = roots[i];
+            return 1;
+        }
+    return 0;
+}
+
+static inline double d_interp(double a, double b, double t) { return a + (b - a) * t; }
+
+/* SkChopMonoCubicAtX/Y: the cubic chopped where it meets x = v (axis 0) or y = v (axis 1),
+ * found and cut in double (SkBezierCubic::Subdivide) */
+static int chop_mono_cubic_exact(const float *src, float v, float *dst, int axis) {
+    double co[8], t = 0, out[14];
+    for (int i = 0; i < 8; i++) co[i] = src[i];
+    if (!first_axis_intersection(co, axis, v, &t)) return 0;
+    for (int k = 0; k < 2; k++) {
+        double p01 = d_interp(co[k], co[2 + k], t), p12 = d_interp(co[2 + k], co[4 + k], t), p23 = d_interp(co[4 + k], co[6 + k], t);
+        out[k] = co[k];
+        out[12 + k] = co[6 + k];
+        out[2 + k] = p01;
+        out[10 + k] = p23;
+        out[4 + k] = d_interp(p01, p12, t);
+        out[8 + k] = d_interp(p12, p23, t);
+        out[6 + k] = d_interp(out[4 + k], out[8 + k], t);
+    }
+    for (int i = 0; i < 14; i++) dst[i] = (float)out[i];
+    return 1;
+}
+
+/* mono_cubic_closestT: a binary search for where one coordinate (stride 2) of a monotonic cubic
+ * comes nearest x */
+static float mono_cubic_closest_t(const float *src, float x) {
+    float t = 0.5f, last_t, best_t = 0, step = 0.25f;
+    float D = src[0];
+    float A = src[6] + 3 * (src[2] - src[4]) - D;
+    float B = 3 * (src[4] - src[2] - src[2] + D);
+    float C = 3 * (src[2] - D);
+    x -= D;
+    float closest = FLT_MAX;
+    do {
+        float loc = ((A * t + B) * t + C) * t;
+        float dist = fabsf(loc - x);
+        if (closest > dist) {
+            closest = dist;
+            best_t = t;
+        }
+        last_t = t;
+        t += loc < x ? step : -step;
+        step *= 0.5f;
+    } while (closest > 0.25f && last_t != t);
+    return best_t;
+}
+
+static void chop_mono_cubic_at(const float *src, float v, float *dst, int axis) {
+    if (chop_mono_cubic_exact(src, v, dst, axis)) return;
+    chop_cubic_at(src, dst, mono_cubic_closest_t(src + axis, v));
+}
+
+/* SkLineClipper */
+
+static float pin_unsorted(float v, float a, float b) {
+    if (b < a) {
+        float t = a;
+        a = b;
+        b = t;
+    }
+    return v < a ? a : v > b ? b : v;
+}
+
+static double pin_unsorted_d(double v, double a, double b) {
+    if (b < a) {
+        double t = a;
+        a = b;
+        b = t;
+    }
+    return v < a ? a : v > b ? b : v;
+}
+
+static inline int f_nearly_zero(float x) { return fabsf(x) <= 1.0f / (1 << 12); }
+static inline float f_midpoint(float a, float b) { return (float)(0.5 * ((double)a + b)); }
+
+/* x where the line s (x0 y0 x1 y1) crosses y = Y */
+static float sect_with_horizontal(const float *s, float Y) {
+    float dy = s[3] - s[1];
+    if (f_nearly_zero(dy)) return f_midpoint(s[0], s[2]);
+    double X0 = s[0], Y0 = s[1], X1 = s[2], Y1 = s[3];
+    double result = X0 + ((double)Y - Y0) * (X1 - X0) / (Y1 - Y0);
+    return (float)pin_unsorted_d(result, X0, X1);
+}
+
+/* y where the line s crosses x = X, kept within the line's ys */
+static float sect_clamp_with_vertical(const float *s, float X) {
+    float y, dx = s[2] - s[0];
+    if (f_nearly_zero(dx)) y = f_midpoint(s[1], s[3]);
+    else {
+        double X0 = s[0], Y0 = s[1], X1 = s[2], Y1 = s[3];
+        y = (float)(Y0 + ((double)X - X0) * (Y1 - Y0) / (X1 - X0));
+    }
+    return pin_unsorted(y, s[1], s[3]);
+}
+
+/* SkLineClipper::ClipLine: the line pts (x0 y0 x1 y1) cut to clip c (left top right bottom) as a
+ * run of 1 to 3 lines whose points (count + 1 of them) go to lines; the count, 0 when nothing is
+ * left. What lies left of the clip becomes a vertical line on its left edge, and so on the
+ * right unless cull_right. */
+static int clip_line(const float *pts, const float *c, float *lines, int cull_right) {
+    int i0, i1;
+    if (pts[1] < pts[3]) {
+        i0 = 0;
+        i1 = 1;
+    } else {
+        i0 = 1;
+        i1 = 0;
+    }
+    if (pts[2 * i1 + 1] <= c[1]) return 0; /* above the clip */
+    if (pts[2 * i0 + 1] >= c[3]) return 0; /* below */
+    float tmp[4];
+    memcpy(tmp, pts, sizeof tmp);
+    if (pts[2 * i0 + 1] < c[1]) {
+        tmp[2 * i0] = sect_with_horizontal(pts, c[1]);
+        tmp[2 * i0 + 1] = c[1];
+    }
+    if (tmp[2 * i1 + 1] > c[3]) {
+        tmp[2 * i1] = sect_with_horizontal(pts, c[3]);
+        tmp[2 * i1 + 1] = c[3];
+    }
+    float store[8], *result;
+    int count = 1, reverse;
+    if (pts[0] < pts[2]) {
+        i0 = 0;
+        i1 = 1;
+        reverse = 0;
+    } else {
+        i0 = 1;
+        i1 = 0;
+        reverse = 1;
+    }
+    if (tmp[2 * i1] <= c[0]) { /* wholly to the left */
+        tmp[0] = tmp[2] = c[0];
+        result = tmp;
+        reverse = 0;
+    } else if (tmp[2 * i0] >= c[2]) { /* wholly to the right */
+        if (cull_right) return 0;
+        tmp[0] = tmp[2] = c[2];
+        result = tmp;
+        reverse = 0;
+    } else {
+        float *r = result = store;
+        if (tmp[2 * i0] < c[0]) {
+            r[0] = c[0];
+            r[1] = tmp[2 * i0 + 1];
+            r += 2;
+            r[0] = c[0];
+            r[1] = sect_clamp_with_vertical(tmp, c[0]);
+        } else {
+            r[0] = tmp[2 * i0];
+            r[1] = tmp[2 * i0 + 1];
+        }
+        r += 2;
+        if (tmp[2 * i1] > c[2]) {
+            r[0] = c[2];
+            r[1] = sect_clamp_with_vertical(tmp, c[2]);
+            r += 2;
+            r[0] = c[2];
+            r[1] = tmp[2 * i1 + 1];
+        } else {
+            r[0] = tmp[2 * i1];
+            r[1] = tmp[2 * i1 + 1];
+        }
+        count = (int)((r - result) / 2);
+    }
+    if (reverse) {
+        for (int i = 0; i <= count; i++) {
+            lines[2 * (count - i)] = result[2 * i];
+            lines[2 * (count - i) + 1] = result[2 * i + 1];
+        }
+    } else {
+        memcpy(lines, result, sizeof(float) * 2 * (size_t)(count + 1));
+    }
+    return count;
+}
+
+/* SkEdgeClipper: each piece of a segment cut to the clip goes straight to the builder, in the
+ * order Skia hands them over */
+typedef struct {
+    builder *b;
+    float c[4]; /* left top right bottom */
+    int cull_right;
+    int nonfinite; /* a piece came out not finite: Skia then builds no edges at all */
+} eclip;
+
+static int all_finite(const float *p, int n) {
+    for (int i = 0; i < n; i++)
+        if (!isfinite(p[i])) return 0;
+    return 1;
+}
+
+static void ec_line(eclip *E, const float *p0, const float *p1) {
+    float p[4] = {p0[0], p0[1], p1[0], p1[1]};
+    if (E->nonfinite || !all_finite(p, 4)) {
+        E->nonfinite = 1;
+        return;
+    }
+    add_line(E->b, p, p + 2);
+}
+
+static void ec_vline(eclip *E, float x, float y0, float y1, int reverse) {
+    float p[4] = {x, reverse ? y1 : y0, x, reverse ? y0 : y1};
+    ec_line(E, p, p + 2);
+}
+
+static void ec_quad(eclip *E, const float *q, int reverse) {
+    float p[6];
+    memcpy(p, q, sizeof p);
+    if (reverse) {
+        p[0] = q[4];
+        p[1] = q[5];
+        p[4] = q[0];
+        p[5] = q[1];
+    }
+    if (E->nonfinite || !all_finite(p, 6)) {
+        E->nonfinite = 1;
+        return;
+    }
+    add_quad_sized(E->b, p, 0);
+}
+
+static void ec_cubic(eclip *E, const float *q, int reverse) {
+    float p[8];
+    for (int i = 0; i < 4; i++) {
+        int j = reverse ? 3 - i : i;
+        p[2 * i] = q[2 * j];
+        p[2 * i + 1] = q[2 * j + 1];
+    }
+    if (E->nonfinite || !all_finite(p, 8)) {
+        E->nonfinite = 1;
+        return;
+    }
+    add_cubic_sized(E->b, p, 0);
+}
+
+static void ec_clip_line(eclip *E, const float *p0, const float *p1) {
+    float pts[4] = {p0[0], p0[1], p1[0], p1[1]}, lines[8];
+    int n = clip_line(pts, E->c, lines, E->cull_right);
+    for (int i = 0; i < n; i++) ec_line(E, lines + 2 * i, lines + 2 * i + 2);
+}
+
+/* the points (stride 2) in increasing y; 1 when that reversed them */
+static int sort_increasing_y(float *dst, const float *src, int count) {
+    if (src[1] > src[2 * (count - 1) + 1]) {
+        for (int i = 0; i < count; i++) {
+            dst[2 * i] = src[2 * (count - 1 - i)];
+            dst[2 * i + 1] = src[2 * (count - 1 - i) + 1];
+        }
+        return 1;
+    }
+    memcpy(dst, src, sizeof(float) * 2 * (size_t)count);
+    return 0;
+}
+
+/* chopMonoQuadAt: where a monotonic quad coordinate c0 c1 c2 reaches target */
+static int chop_mono_quad_at(float c0, float c1, float c2, float target, float *t) {
+    float A = c0 - c1 - c1 + c2, B = 2 * (c1 - c0), C = c0 - target, roots[2];
+    if (find_unit_quad_roots(A, B, C, roots)) {
+        *t = roots[0];
+        return 1;
+    }
+    return 0;
+}
+
+/* chop_quad_in_Y: pts (monotonic, increasing y) cut to the clip's top and bottom in place */
+static void chop_quad_in_y(float *pts, const float *c) {
+    float t, tmp[10];
+    if (pts[1] < c[1]) {
+        if (chop_mono_quad_at(pts[1], pts[3], pts[5], c[1], &t)) {
+            chop_quad_at(pts, tmp, t);
+            tmp[5] = c[1];
+            if (tmp[7] < c[1]) tmp[7] = c[1];
+            memcpy(pts, tmp + 4, 4 * sizeof(float));
+        } else {
+            for (int i = 0; i < 3; i++)
+                if (pts[2 * i + 1] < c[1]) pts[2 * i + 1] = c[1];
+        }
+    }
+    if (pts[5] > c[3]) {
+        if (chop_mono_quad_at(pts[1], pts[3], pts[5], c[3], &t)) {
+            chop_quad_at(pts, tmp, t);
+            if (tmp[3] > c[3]) tmp[3] = c[3];
+            tmp[5] = c[3];
+            memcpy(pts + 2, tmp + 2, 4 * sizeof(float));
+        } else {
+            for (int i = 0; i < 3; i++)
+                if (pts[2 * i + 1] > c[3]) pts[2 * i + 1] = c[3];
+        }
+    }
+}
+
+/* SkEdgeClipper::clipMonoQuad: a quad monotonic in x and y */
+static void clip_mono_quad(eclip *E, const float *src) {
+    const float *c = E->c;
+    float pts[6];
+    int reverse = sort_increasing_y(pts, src, 3);
+    if (pts[5] <= c[1] || pts[1] >= c[3]) return; /* wholly above or below */
+    chop_quad_in_y(pts, c);
+    if (pts[0] > pts[4]) {
+        float x = pts[0], y = pts[1];
+        pts[0] = pts[4];
+        pts[1] = pts[5];
+        pts[4] = x;
+        pts[5] = y;
+        reverse = !reverse;
+    }
+    if (pts[4] <= c[0]) { /* wholly to the left */
+        ec_vline(E, c[0], pts[1], pts[5], reverse);
+        return;
+    }
+    if (pts[0] >= c[2]) { /* wholly to the right */
+        if (!E->cull_right) ec_vline(E, c[2], pts[1], pts[5], reverse);
+        return;
+    }
+    float t, tmp[10];
+    if (pts[0] < c[0]) { /* partly to the left */
+        if (chop_mono_quad_at(pts[0], pts[2], pts[4], c[0], &t)) {
+            chop_quad_at(pts, tmp, t);
+            ec_vline(E, c[0], tmp[1], tmp[5], reverse);
+            tmp[4] = c[0];
+            if (tmp[6] < c[0]) tmp[6] = c[0];
+            memcpy(pts, tmp + 4, 4 * sizeof(float));
+        } else {
+            ec_vline(E, c[0], pts[1], pts[5], reverse);
+            return;
+        }
+    }
+    if (pts[4] > c[2]) { /* partly to the right */
+        if (chop_mono_quad_at(pts[0], pts[2], pts[4], c[2], &t)) {
+            chop_quad_at(pts, tmp, t);
+            if (tmp[2] > c[2]) tmp[2] = c[2];
+            tmp[4] = c[2];
+            ec_quad(E, tmp, reverse);
+            ec_vline(E, c[2], tmp[5], tmp[9], reverse);
+        } else {
+            if (c[2] < pts[2]) pts[2] = c[2];
+            if (c[2] < pts[4]) pts[4] = c[2];
+            ec_quad(E, pts, reverse);
+        }
+    } else {
+        ec_quad(E, pts, reverse);
+    }
+}
+
+/* the y range of n points; empty (0, 0) when one is not finite (SkRect::BoundsOrEmpty) */
+static void y_bounds(const float *p, int n, float *top, float *bot) {
+    float t = p[1], b = p[1];
+    for (int i = 0; i < n; i++) {
+        if (!isfinite(p[2 * i]) || !isfinite(p[2 * i + 1])) {
+            *top = *bot = 0;
+            return;
+        }
+        t = fminf(t, p[2 * i + 1]);
+        b = fmaxf(b, p[2 * i + 1]);
+    }
+    *top = t;
+    *bot = b;
+}
+
+/* SkEdgeClipper::clipQuad */
+static void clip_quad(eclip *E, const float *src) {
+    float top, bot;
+    y_bounds(src, 3, &top, &bot);
+    if (top >= E->c[3] || bot <= E->c[1]) return;
+    float mono_y[10];
+    int ny = chop_quad_at_extrema(src, mono_y, 1);
+    for (int y = 0; y <= ny; y++) {
+        float mono_x[10];
+        int nx = chop_quad_at_extrema(mono_y + 4 * y, mono_x, 0);
+        for (int x = 0; x <= nx; x++) clip_mono_quad(E, mono_x + 4 * x);
+    }
+}
+
+/* chop_cubic_in_Y: pts (monotonic, increasing y) cut to the clip's top and bottom in place */
+static void chop_cubic_in_y(float *pts, const float *c) {
+    if (pts[1] < c[1]) {
+        float tmp[14];
+        chop_mono_cubic_at(pts, c[1], tmp, 1);
+        /* a poor chop of a cubic with a large range leaves the lower piece partly above: chop
+         * that piece again */
+        if (tmp[7] < c[1] && tmp[9] < c[1] && tmp[11] < c[1]) {
+            float tmp2[8];
+            memcpy(tmp2, tmp + 6, sizeof tmp2);
+            chop_mono_cubic_at(tmp2, c[1], tmp, 1);
+        }
+        tmp[7] = c[1];
+        if (tmp[9] < c[1]) tmp[9] = c[1];
+        memcpy(pts, tmp + 6, 6 * sizeof(float));
+    }
+    if (pts[7] > c[3]) {
+        float tmp[14];
+        chop_mono_cubic_at(pts, c[3], tmp, 1);
+        tmp[7] = c[3];
+        if (tmp[5] > c[3]) tmp[5] = c[3];
+        memcpy(pts + 2, tmp + 2, 6 * sizeof(float));
+    }
+}
+
+/* SkEdgeClipper::clipMonoCubic: a cubic monotonic in x and y */
+static void clip_mono_cubic(eclip *E, const float *src) {
+    const float *c = E->c;
+    float pts[8];
+    int reverse = sort_increasing_y(pts, src, 4);
+    if (pts[7] <= c[1] || pts[1] >= c[3]) return; /* wholly above or below */
+    chop_cubic_in_y(pts, c);
+    if (pts[0] > pts[6]) {
+        for (int k = 0; k < 2; k++) {
+            float t = pts[k];
+            pts[k] = pts[6 + k];
+            pts[6 + k] = t;
+            t = pts[2 + k];
+            pts[2 + k] = pts[4 + k];
+            pts[4 + k] = t;
+        }
+        reverse = !reverse;
+    }
+    if (pts[6] <= c[0]) { /* wholly to the left */
+        ec_vline(E, c[0], pts[1], pts[7], reverse);
+        return;
+    }
+    if (pts[0] >= c[2]) { /* wholly to the right */
+        if (!E->cull_right) ec_vline(E, c[2], pts[1], pts[7], reverse);
+        return;
+    }
+    if (pts[0] < c[0]) { /* partly to the left */
+        float tmp[14];
+        chop_mono_cubic_at(pts, c[0], tmp, 0);
+        ec_vline(E, c[0], tmp[1], tmp[7], reverse);
+        tmp[6] = c[0];
+        if (tmp[8] < c[0]) tmp[8] = c[0];
+        memcpy(pts, tmp + 6, 6 * sizeof(float));
+    }
+    if (pts[6] > c[2]) { /* partly to the right */
+        float tmp[14];
+        chop_mono_cubic_at(pts, c[2], tmp, 0);
+        tmp[6] = c[2];
+        if (tmp[4] > c[2]) tmp[4] = c[2];
+        ec_cubic(E, tmp, reverse);
+        ec_vline(E, c[2], tmp[7], tmp[13], reverse);
+    } else {
+        ec_cubic(E, pts, reverse);
+    }
+}
+
+/* SkEdgeClipper::clipCubic */
+static void clip_cubic(eclip *E, const float *src) {
+    float l = src[0], t = src[1], r = src[0], b = src[1];
+    int finite = all_finite(src, 8);
+    for (int i = 1; i < 4; i++) {
+        l = fminf(l, src[2 * i]);
+        r = fmaxf(r, src[2 * i]);
+        t = fminf(t, src[2 * i + 1]);
+        b = fmaxf(b, src[2 * i + 1]);
+    }
+    if (!finite) l = t = r = b = 0;
+    if (!(b > E->c[1] && t < E->c[3])) return;
+    const float limit = (float)(1 << 22);
+    if (l < -limit || t < -limit || r > limit || b > limit) { /* too big for float: a line */
+        ec_clip_line(E, src, src + 6);
+        return;
+    }
+    float mono_y[20];
+    int ny = chop_cubic_at_extrema(src, mono_y, 1);
+    for (int y = 0; y <= ny; y++) {
+        float mono_x[20];
+        int nx = chop_cubic_at_extrema(mono_y + 6 * y, mono_x, 0);
+        for (int x = 0; x <= nx; x++) clip_mono_cubic(E, mono_x + 6 * x);
+    }
+}
+
+/* SkEdgeBuilder::build over SkPathEdgeIter: every contour closed by a line. With a clipper E
+ * (the path is not within the device) each segment is cut to the device first, as
+ * SkEdgeClipper::ClipPath cuts it; without, quads and cubics are chopped where they turn in y. */
+static void build_edges(builder *b, const aaa_path *P, eclip *E) {
     const float *pt = P->pt, *move = NULL;
     int pi = 0, wi = 0, need_close = 0;
     float last[2] = {0, 0};
     for (int i = 0; i <= P->nv; i++) {
         int v = i < P->nv ? P->vb[i] : AAA_MOVE;
         if (v == AAA_MOVE || v == AAA_CLOSE) {
-            if (need_close && move) add_line(b, last, move);
+            if (need_close && move) {
+                if (E) ec_clip_line(E, last, move);
+                else add_line(b, last, move);
+            }
             need_close = 0;
             if (v == AAA_MOVE && i < P->nv) {
                 move = pt + 2 * pi;
@@ -1161,16 +1871,26 @@ static void build_edges(builder *b, const aaa_path *P) {
         float seg[8];
         memcpy(seg, s, sizeof(float) * 2 * (size_t)(n + 1));
         pi += n;
-        if (v == AAA_LINE) add_line(b, seg, seg + 2);
-        else if (v == AAA_QUAD) handle_quad(b, seg);
-        else if (v == AAA_CONIC) {
+        if (v == AAA_LINE) {
+            if (E) ec_clip_line(E, seg, seg + 2);
+            else add_line(b, seg, seg + 2);
+        } else if (v == AAA_QUAD) {
+            if (E) clip_quad(E, seg);
+            else handle_quad(b, seg);
+        } else if (v == AAA_CONIC) {
             float q[2 * 65];
             int nq = conic_to_quads(seg, P->wt[wi++], 0.25f, q);
-            for (int k = 0; k < nq; k++) handle_quad(b, q + 4 * k);
+            for (int k = 0; k < nq; k++) {
+                if (E) clip_quad(E, q + 4 * k);
+                else handle_quad(b, q + 4 * k);
+            }
         } else if (v == AAA_CUBIC) {
-            float mono[20];
-            int n2 = chop_cubic_at_y_extrema(seg, mono);
-            for (int k = 0; k <= n2; k++) add_cubic_sized(b, mono + 6 * k, 0);
+            if (E) clip_cubic(E, seg);
+            else {
+                float mono[20];
+                int n2 = chop_cubic_at_y_extrema(seg, mono);
+                for (int k = 0; k <= n2; k++) add_cubic_sized(b, mono + 6 * k, 0);
+            }
         }
         last[0] = seg[2 * n];
         last[1] = seg[2 * n + 1];
@@ -1188,6 +1908,16 @@ typedef struct {
     int nones;
 } real_t;
 
+/* the clip met with the caller's window, in device pixels */
+static void real_window(real_t *R, const int clip[4], const aaa_blitter *Bl) {
+    int xa = Bl->xa - Bl->ox, xb = Bl->xb - Bl->ox, ya = Bl->ya - Bl->oy, yb = Bl->yb - Bl->oy;
+    R->B = Bl;
+    R->x0 = clip[0] > xa ? clip[0] : xa;
+    R->x1 = clip[2] < xb ? clip[2] : xb;
+    R->y0 = clip[1] > ya ? clip[1] : ya;
+    R->y1 = clip[3] < yb ? clip[3] : yb;
+}
+
 static void real_row(const real_t *R, int y, int x, int n, const uint8_t *a) {
     if (y < R->y0 || y >= R->y1 || n <= 0) return;
     if (x < R->x0) {
@@ -1199,7 +1929,7 @@ static void real_row(const real_t *R, int y, int x, int n, const uint8_t *a) {
     }
     if (x + n > R->x1) n = R->x1 - x;
     if (n <= 0) return;
-    R->B->blit(R->B->ctx, y, x, n, a);
+    R->B->blit(R->B->ctx, y + R->B->oy, x + R->B->ox, n, a);
 }
 
 static void real_h(const real_t *R, int x, int y, int w) {
@@ -1207,7 +1937,7 @@ static void real_h(const real_t *R, int x, int y, int w) {
     int a = x < R->x0 ? R->x0 : x, b = x + w > R->x1 ? R->x1 : x + w;
     while (a < b) {
         int n = b - a < R->nones ? b - a : R->nones;
-        R->B->blit(R->B->ctx, y, a, n, R->ones);
+        R->B->blit(R->B->ctx, y + R->B->oy, a + R->B->ox, n, R->ones);
         a += n;
     }
 }
@@ -2056,48 +2786,63 @@ static int blit_fat_anti_rect(real_t *R, const float *rect) {
     return 0;
 }
 
+/* sk_float_saturate2int */
+static int saturate_int(float x) {
+    const float lim = 2147483520.0f; /* SK_MaxS32FitsInFloat */
+    x = x < lim ? x : lim;
+    x = x > -lim ? x : -lim;
+    return (int)x;
+}
+
 int aaa_fill_path(const aaa_path *P, int evenodd, const int clip[4], const aaa_blitter *Bl) {
     if (P->err || !P->np || P->nv < 2) return P->err ? -1 : 0;
     /* the fixed-point walk holds device coordinates within 8191 (SkScan's short-shift limit) */
     if (clip[0] < -8191 || clip[1] < -8191 || clip[2] > 8191 || clip[3] > 8191 || clip[0] >= clip[2] || clip[1] >= clip[3]) return -1;
     float bx0 = P->pt[0], by0 = P->pt[1], bx1 = bx0, by1 = by0;
-    for (int i = 1; i < P->np; i++) {
+    for (int i = 0; i < P->np; i++) {
         float x = P->pt[2 * i], y = P->pt[2 * i + 1];
-        if (!(x >= -1e9f && x <= 1e9f && y >= -1e9f && y <= 1e9f)) return -1;
+        if (!isfinite(x) || !isfinite(y)) return -1;
         bx0 = fminf(bx0, x);
         bx1 = fmaxf(bx1, x);
         by0 = fminf(by0, y);
         by1 = fmaxf(by1, y);
     }
-    if (!(bx0 >= -1e9f && bx1 <= 1e9f && by0 >= -1e9f && by1 <= 1e9f)) return -1;
-    int ir[4] = {(int)floorf(bx0), (int)floorf(by0), (int)ceilf(bx1), (int)ceilf(by1)};
-    if (ir[0] >= ir[2] || ir[1] >= ir[3]) return 0;
-    /* Skia keeps paths within the device by clipping them; here the device is made large and a
-     * path outside it is refused */
-    if (ir[0] < clip[0] || ir[1] < clip[1] || ir[2] > clip[2] || ir[3] > clip[3]) return -1;
-    real_t R = {Bl, clip[0], clip[2], clip[1], clip[3], NULL, 0};
-    if (R.x0 < Bl->xa) R.x0 = Bl->xa;
-    if (R.x1 > Bl->xb) R.x1 = Bl->xb;
-    if (R.y0 < Bl->ya) R.y0 = Bl->ya;
-    if (R.y1 > Bl->yb) R.y1 = Bl->yb;
+    /* safeRoundOut: the bounds rounded out, saturated, and kept within 2^29 when that leaves any */
+    int ir[4] = {saturate_int(floorf(bx0)), saturate_int(floorf(by0)), saturate_int(ceilf(bx1)), saturate_int(ceilf(by1))};
+    {
+        const int lim = SK_MaxS32 >> 2;
+        int t[4] = {ir[0] > -lim ? ir[0] : -lim, ir[1] > -lim ? ir[1] : -lim, ir[2] < lim ? ir[2] : lim, ir[3] < lim ? ir[3] : lim};
+        if (t[0] < t[2] && t[1] < t[3]) memcpy(ir, t, sizeof ir);
+    }
+    int64_t width64 = (int64_t)ir[2] - ir[0], height64 = (int64_t)ir[3] - ir[1];
+    if (width64 <= 0 || height64 <= 0 || width64 > INT32_MAX || height64 > INT32_MAX) return 0;
+    /* the bounds met with the device; a path wholly within it is not cut */
+    int sect[4] = {ir[0] > clip[0] ? ir[0] : clip[0], ir[1] > clip[1] ? ir[1] : clip[1], ir[2] < clip[2] ? ir[2] : clip[2], ir[3] < clip[3] ? ir[3] : clip[3]};
+    if (sect[0] >= sect[2] || sect[1] >= sect[3]) return 0;
+    int contained = clip[0] <= ir[0] && clip[1] <= ir[1] && clip[2] >= ir[2] && clip[3] >= ir[3];
+    real_t R;
+    memset(&R, 0, sizeof R);
+    real_window(&R, clip, Bl);
     if (R.x0 >= R.x1 || R.y0 >= R.y1) return 0;
-    if (ir[2] <= R.x0 || ir[0] >= R.x1 || ir[3] <= R.y0 || ir[1] >= R.y1) return 0;
+    if (sect[2] <= R.x0 || sect[0] >= R.x1 || sect[3] <= R.y0 || sect[1] >= R.y1) return 0;
     int window_end = R.y1;
     int convex = path_is_convex(P);
     builder b;
     memset(&b, 0, sizeof b);
     b.cull_right = !convex;
-    build_edges(&b, P);
+    eclip E = {&b, {(float)clip[0], (float)clip[1], (float)clip[2], (float)clip[3]}, !convex, 0};
+    build_edges(&b, P, contained ? NULL : &E);
     if (b.err) {
         free(b.pool);
         free(b.list);
         return -1;
     }
+    if (E.nonfinite) b.nl = 0;
     for (int i = 0; i < b.nl; i++) b.list[i] = &b.pool[(intptr_t)b.list[i]];
     int count = b.nl, rc = 0;
-    int width = ir[2] - ir[0], height = ir[3] - ir[1];
+    int width = (int)width64, height = (int)height64;
     int64_t rb = ((int64_t)width + 3) & ~(int64_t)3;
-    int use_mask = width <= 32 && rb * height <= 1024;
+    int use_mask = width <= 32 && rb * height <= 1024; /* MaskAdditiveBlitter::CanHandleRect(ir) */
     addb A;
     memset(&A, 0, sizeof A);
     A.real = &R;
@@ -2142,11 +2887,11 @@ int aaa_fill_path(const aaa_path *P, int evenodd, const int clip[4], const aaa_b
     } else {
         if (!count) goto done;
         A.mode = convex ? MODE_RLE : MODE_SAFE_RLE;
-        A.left = ir[0];
-        A.width = width;
-        A.top = ir[1];
+        A.left = sect[0];
+        A.width = sect[2] - sect[0];
+        A.top = sect[1];
         A.cur_y = A.top - 1;
-        A.alpha = calloc((size_t)width + 1, 1);
+        A.alpha = calloc((size_t)A.width + 1, 1);
         if (!A.alpha) {
             rc = -1;
             goto done;
@@ -2179,6 +2924,8 @@ int aaa_fill_path(const aaa_path *P, int evenodd, const int clip[4], const aaa_b
         tail.upper_x = SK_MaxS32;
         last->next = &tail;
         int start_y = ir[1], stop_y = ir[3];
+        if (!contained && start_y < clip[1]) start_y = clip[1];
+        if (!contained && stop_y > clip[3]) stop_y = clip[3];
         SkFixed left_bound = int_to_fixed(clip[0]), rite_bound = int_to_fixed(clip[2]);
         if (use_mask) {
             if (left_bound < int_to_fixed(ir[0])) left_bound = int_to_fixed(ir[0]);
@@ -2266,11 +3013,7 @@ static void antifilldot8(const real_t *R, FDot8 L, FDot8 T, FDot8 Rr, FDot8 B, i
 }
 
 static int setup_real(real_t *R, const int clip[4], const aaa_blitter *Bl) {
-    R->B = Bl;
-    R->x0 = clip[0] > Bl->xa ? clip[0] : Bl->xa;
-    R->x1 = clip[2] < Bl->xb ? clip[2] : Bl->xb;
-    R->y0 = clip[1] > Bl->ya ? clip[1] : Bl->ya;
-    R->y1 = clip[3] < Bl->yb ? clip[3] : Bl->yb;
+    real_window(R, clip, Bl);
     R->nones = 256;
     R->ones = malloc(256);
     if (!R->ones) return -1;

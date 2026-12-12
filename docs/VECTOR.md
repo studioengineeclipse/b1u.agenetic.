@@ -188,7 +188,8 @@ From scratch in C, like B1U's codecs. It supports the following:
   is sRGB over RGB or RGBA. Rows render in bands on threads, with per-shape culling.
 
 **Edge coverage.** `src/svg/aaa.c` is a port of Skia's analytic anti-aliasing
-(`SkScan_AAAPath`, with `SkAnalyticEdge` and `SkEdgeBuilder`) and of its rectangle fillers
+(`SkScan_AAAPath`, with `SkAnalyticEdge` and `SkEdgeBuilder`), of the clippers that cut a
+path to the device (`SkEdgeClipper` and `SkLineClipper`) and of its rectangle fillers
 (`SkScan::AntiFillRect` and `AntiFrameRect`). The shapes reach it the way Blink and Skia
 build them:
 
@@ -212,8 +213,20 @@ build them:
   pixel), because B1U's stroke pieces overlap where Skia's single stroke outline does not.
   Glyphs stay with the area rasterizer too: Chromium draws them with FreeType.
 - Text decorations are filled as rects, as Chromium fills them.
-- A shape reaching beyond ±8,191 pixels, where Skia's fixed point stops, is drawn by the
-  area rasterizer. `B1U_SVG_AAA=0` sends every shape there.
+- The page is drawn in Chromium's raster tiles, each a device of its own. Tiles are 256
+  pixels, or 512 along a side when the page is under 256 the other way, or one tile when
+  the page is under 512 both ways (cc's `TileSizeCalculator`), and they overlap by a border
+  pixel on each side (`kBorderTexels`): tile i starts at 254 i and the page shows its
+  pixels from 254 i + 1 to 254 (i + 1) + 1. A shape crossing a tile's edge is cut there by
+  the edge clipper, which splits its curves at their x and y extremes and at the edge, so
+  the steps fall where Chromium's do. The shape is mapped into each tile by a matrix with
+  the tile's corner taken off its translation, as Skia's tile canvas does.
+  `B1U_SVG_TILES=0` draws the page as one device.
+- A path reaching far beyond a tile is cut to it by the clipper, as in Skia, however far
+  it reaches; where the clipper's arithmetic overflows, nothing is drawn, as in Skia. A
+  rect beyond ±32,767 pixels of its tile is filled as a path, as Skia fills it. A path
+  with a point that is not finite goes to the area rasterizer. `B1U_SVG_AAA=0` sends every
+  shape there.
 
 **Threads and exactness.** The bytes do not depend on the thread count, filters
 included. A blur reads rows beyond its band, so each band draws that margin of rows too.
@@ -315,12 +328,14 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
   sheet from 0.83 to 0.09, so that cause is confirmed. Which way the rounding falls
   depends on the last bit of each matrix entry, so B1U does not try to copy it.
 
-- Chromium draws a page larger than 512 pixels in tiles of 256. A path that crosses a tile
-  edge goes through Skia's edge clipper, which cuts its curves at their x and y extremes
-  and at the tile's edges, so their steps into lines fall differently. B1U does not copy
-  that yet. A sheet of 6,000 filled quad shapes at 960² measures 0.10 (the area rasterizer
-  0.31); one of its shapes drawn inside a single tile matches Chromium exactly, and the
-  same shape across a tile edge does not.
+- Tiles: a triangle, two quads, a cubic and two more shapes crossing a tile's edge at 600 ×
+  400, and a quad shape crossing the edges at 256 and 512 in x and y at 800 × 600, each
+  match Chromium exactly, pixel for pixel. Before the tiles were copied they were off by
+  up to 233 of 255 along the edge. A sheet of 6,000 filled quad shapes at 960² measures
+  0.04 (0.10 before; the area rasterizer 0.31).
+- Edges in colours other than black are off by 1 of 255 here and there: Chromium blends
+  them in 8-bit integer steps, which round differently from B1U's float blend. A black
+  shape matches exactly, since every 8-bit rule gives 255 − coverage on white.
 
 **Speed.** 6,000 curved filled shapes, best of three runs on 4 cores, with the area
 rasterizer (`B1U_SVG_AAA=0`) in brackets:
@@ -455,7 +470,11 @@ setting.
     triangle, a quad, a rounded rect, an ellipse under a transform list, smooth quads),
     each at exactly the darkness Chromium gives it, fifteen edge pixels at Chromium's
     exact values, the same bytes on 1 and 7 threads, and `B1U_SVG_AAA=0` going back to the
-    area rasterizer.
+    area rasterizer;
+  - raster tiles: five black shapes crossing the tile seams of a 600 × 400 page, each at
+    Chromium's darkness, twelve seam pixels at Chromium's values (all twelve off with
+    `B1U_SVG_TILES=0`), the same bytes on 1 and 7 threads, and paths reaching 10^7 pixels
+    beyond the page cut to the tiles with Chromium's edge rows.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.

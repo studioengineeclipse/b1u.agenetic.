@@ -2699,6 +2699,87 @@ static void test_svg_coverage(void) {
     }
 }
 
+static void test_svg_tiles(void) {
+    section("svg fill: Chromium's raster tiles and Skia's edge clipper");
+    /* A 600 x 400 page is drawn by Chromium in tiles of 256 that overlap by a border pixel:
+     * the page shows columns 0..254 from the first tile, 255..508 from the second (its device
+     * starting at 254) and the rest from the third, and the same for rows. Each shape here
+     * crosses a seam, where Skia's edge clipper cuts it to the tile; the darkness of each
+     * shape's box and the seam pixels are Chromium's own, measured from its rendering of this
+     * SVG. Drawn as one device, the pixels at the seams come out up to 82 levels off. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='600' height='400'>"
+                      "<path d='M200.3 30.7 L330.6 90.2 L240.1 170.9 Z'/>"
+                      "<path d='M465.7 51 C490.1 10.4 530.3 20.5 542.5 68.5 L490.2 120.3 Z'/>"
+                      "<path d='M105.7 211 Q154.7 233.4 182.5 268.5 L130.2 320.3 Z'/>"
+                      "<path d='M230.3 230.7 Q290.1 220.4 280.5 280.5 L240.2 290.3 Z'/>"
+                      "<path d='M480.3 230.7 Q540.1 225.4 530.5 280.5 L490.2 290.3 Z'/></svg>";
+    static const struct {
+        const char *what;
+        int x0, y0, x1, y1;
+        long dark;
+    } box[] = {{"triangle across x 255", 195, 25, 335, 175, 2026790},       {"cubic across x 509", 460, 5, 548, 125, 1096984},
+               {"quad across y 255", 100, 205, 188, 325, 982405},           {"quad across x and y 255", 225, 215, 295, 295, 613555},
+               {"quad across x 509 and y 255", 475, 220, 545, 295, 593481}};
+    static const struct {
+        int x, y, v;
+    } pt[] = {{490, 27, 160}, {522, 33, 100}, {513, 234, 64},  {520, 238, 112}, {268, 234, 187}, {528, 248, 151},
+              {509, 26, 168}, {276, 242, 215}, {531, 258, 215}, {267, 146, 143}, {256, 230, 51},  {535, 49, 183}};
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) setenv("B1U_SVG_TILES", "0", 1);
+        uint8_t *px = svg_draw(svg, 600, 400);
+        unsetenv("B1U_SVG_TILES");
+        if (!px) return;
+        int boxes_off = 0, bad = 0;
+        for (int i = 0; i < (int)(sizeof box / sizeof box[0]); i++) {
+            long d = svg_dark(px, 600, box[i].x0, box[i].y0, box[i].x1, box[i].y1);
+            if (!pass) CHECK(d == box[i].dark, "%s: darkness %ld, Chromium %ld", box[i].what, d, box[i].dark);
+            boxes_off += d != box[i].dark;
+        }
+        for (int i = 0; i < (int)(sizeof pt / sizeof pt[0]); i++)
+            if (svg_px(px, 600, pt[i].x, pt[i].y)[0] != pt[i].v) {
+                if (!bad && !pass) fprintf(stderr, "  pixel %d,%d is %d, Chromium %d\n", pt[i].x, pt[i].y, svg_px(px, 600, pt[i].x, pt[i].y)[0], pt[i].v);
+                bad++;
+            }
+        if (!pass) CHECK(!bad, "seam pixels as Chromium draws them (%d of %d differ)", bad, (int)(sizeof pt / sizeof pt[0]));
+        else CHECK(boxes_off == 5 && bad == (int)(sizeof pt / sizeof pt[0]), "B1U_SVG_TILES=0: one device, so every seam pixel differs (%d of %d)", bad,
+                   (int)(sizeof pt / sizeof pt[0]));
+        free(px);
+    }
+    /* the same in any number of bands: bands cut through tiles */
+    b1u_svg *s = svg_of(svg);
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 600, 400, 0, m);
+        uint8_t *a = malloc(600 * 400 * 3), *b = malloc(600 * 400 * 3);
+        memset(a, 255, 600 * 400 * 3);
+        memset(b, 255, 600 * 400 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 600, 400, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 600, 400, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 600 * 400 * 3), "tiles: 7 bands draw what 1 band draws");
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+    /* a path reaching far beyond every tile is cut, not dropped: a band across the page from
+     * x = -1e7 to 1e7, and a huge quad whose visible part is a band too (edge rows as
+     * Chromium draws them) */
+    uint8_t *px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='600' height='400'>"
+                           "<path d='M-1e7 100.5 L1e7 100.5 L1e7 110.5 L-1e7 110.5 Z'/>"
+                           "<path d='M-3e6 300 Q300 299 3e6 300 L3e6 320 L-3e6 320 Z'/></svg>",
+                           600, 400);
+    if (px) {
+        int ok = 1;
+        for (int x = 0; x < 600; x += 7) ok &= svg_px(px, 600, x, 105)[0] == 0 && svg_px(px, 600, x, 310)[0] == 0 && svg_px(px, 600, x, 200)[0] == 255;
+        CHECK(ok && svg_px(px, 600, 300, 100)[0] == 127 && svg_px(px, 600, 300, 110)[0] == 127 && svg_px(px, 600, 300, 299)[0] == 127,
+              "paths far beyond the tiles are cut to them (edge rows %d, %d, %d; Chromium 127)", svg_px(px, 600, 300, 100)[0], svg_px(px, 600, 300, 110)[0],
+              svg_px(px, 600, 300, 299)[0]);
+        free(px);
+    }
+}
+
 /* ------------------------------------------------------------------ svg structure */
 #define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
 static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
@@ -3174,6 +3255,7 @@ int main(void) {
     test_svg_structure();
     test_svg_hairlines();
     test_svg_coverage();
+    test_svg_tiles();
     test_svg_text();
     test_vscene();
     test_game();

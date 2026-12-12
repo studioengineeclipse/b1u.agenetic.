@@ -1,7 +1,8 @@
 /* B1U SVG renderer: anti-aliased filling as Chromium's Skia computes it.
  *
  * A port of Skia's analytic anti-aliasing (SkScan_AAAPath with SkAnalyticEdge and
- * SkEdgeBuilder) and of its rectangle fillers (SkScan::AntiFillRect and AntiFrameRect), so that
+ * SkEdgeBuilder), of the clippers that cut a path to the device (SkEdgeClipper and
+ * SkLineClipper) and of its rectangle fillers (SkScan::AntiFillRect and AntiFrameRect), so that
  * the edges of filled shapes get the 8-bit coverage Chromium gives them. */
 
 #ifndef B1U_SVG_AAA_H
@@ -11,11 +12,14 @@
 
 /* where coverage goes. blit() blends n pixels of row y from column x with 8-bit coverages
  * a[0..n-1] (a coverage may be 0). Each call blends on its own, so two calls on one pixel blend
- * twice, as with Skia's blitters. Only pixels in columns [xa, xb) and rows [ya, yb) are passed. */
+ * twice, as with Skia's blitters. The device's pixel (x, y) is the caller's (x + ox, y + oy): a
+ * raster tile is a device whose origin sits at (ox, oy). Only the caller's pixels in columns
+ * [xa, xb) and rows [ya, yb) are passed. */
 typedef struct {
     void *ctx;
     void (*blit)(void *ctx, int y, int x, int n, const uint8_t *a);
     int xa, xb, ya, yb;
+    int ox, oy;
 } aaa_blitter;
 
 /* a path in device space, built like an SkPath */
@@ -42,8 +46,10 @@ void aaa_conic(aaa_path *p, float x1, float y1, float x2, float y2, float w);
 void aaa_cubic(aaa_path *p, float x1, float y1, float x2, float y2, float x3, float y3);
 void aaa_close(aaa_path *p);
 
-/* fill a path by the nonzero or even-odd rule. clip (x0, y0, x1, y1) is the device. Returns 0,
- * or -1 when the path reaches beyond what Skia's fixed point holds (nothing is drawn then). */
+/* fill a path, in device coordinates, by the nonzero or even-odd rule. clip (x0, y0, x1, y1) is
+ * the device, within 8191 of its origin; a path reaching beyond it is cut to it as Skia cuts it.
+ * Returns 0, or -1 when the path is not finite or the clip is out of range (nothing is drawn
+ * then). */
 int aaa_fill_path(const aaa_path *p, int evenodd, const int clip[4], const aaa_blitter *B);
 
 /* SkScan::AntiFillRect: rectangle (l, t, r, b) in device space */
