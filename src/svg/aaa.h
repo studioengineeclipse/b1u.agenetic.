@@ -10,14 +10,20 @@
 
 #include <stdint.h>
 
+/* which of Skia's blitter calls a run of coverage stands for: blitAntiH, blitV, blitH or
+ * blitRect (AAA_RUN), blitAntiH2 or blitAntiV2 (AAA_PAIR), or blitMask with an A8 mask
+ * (AAA_MASK). Skia's 32-bit blitters round each kind differently. */
+enum { AAA_RUN, AAA_PAIR, AAA_MASK };
+
 /* where coverage goes. blit() blends n pixels of row y from column x with 8-bit coverages
- * a[0..n-1] (a coverage may be 0). Each call blends on its own, so two calls on one pixel blend
- * twice, as with Skia's blitters. The device's pixel (x, y) is the caller's (x + ox, y + oy): a
- * raster tile is a device whose origin sits at (ox, oy). Only the caller's pixels in columns
+ * a[0..n-1] (a coverage may be 0: Skia skips it in a run but not in a pair or a mask) by the
+ * blitter call kind. Each call blends on its own, so two calls on one pixel blend twice, as
+ * with Skia's blitters. The device's pixel (x, y) is the caller's (x + ox, y + oy): a raster
+ * tile is a device whose origin sits at (ox, oy). Only the caller's pixels in columns
  * [xa, xb) and rows [ya, yb) are passed. */
 typedef struct {
     void *ctx;
-    void (*blit)(void *ctx, int y, int x, int n, const uint8_t *a);
+    void (*blit)(void *ctx, int y, int x, int n, const uint8_t *a, int kind);
     int xa, xb, ya, yb;
     int ox, oy;
 } aaa_blitter;

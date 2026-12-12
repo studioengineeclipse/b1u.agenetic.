@@ -1904,6 +1904,8 @@ static void build_edges(builder *b, const aaa_path *P, eclip *E) {
 typedef struct {
     const aaa_blitter *B;
     int x0, x1, y0, y1; /* the clip met with the caller's window */
+    int wrapped;        /* the path is cut by the clip's sides: Skia wraps its blitter in an
+                         * SkRectClipBlitter, which has no blitAntiH2 of its own */
     uint8_t *ones;      /* a row of 255 */
     int nones;
 } real_t;
@@ -1918,7 +1920,7 @@ static void real_window(real_t *R, const int clip[4], const aaa_blitter *Bl) {
     R->y1 = clip[3] < yb ? clip[3] : yb;
 }
 
-static void real_row(const real_t *R, int y, int x, int n, const uint8_t *a) {
+static void real_blit(const real_t *R, int y, int x, int n, const uint8_t *a, int kind) {
     if (y < R->y0 || y >= R->y1 || n <= 0) return;
     if (x < R->x0) {
         int d = R->x0 - x;
@@ -1929,15 +1931,18 @@ static void real_row(const real_t *R, int y, int x, int n, const uint8_t *a) {
     }
     if (x + n > R->x1) n = R->x1 - x;
     if (n <= 0) return;
-    R->B->blit(R->B->ctx, y + R->B->oy, x + R->B->ox, n, a);
+    R->B->blit(R->B->ctx, y + R->B->oy, x + R->B->ox, n, a, kind);
 }
+
+/* blitAntiH, blitV: a row of coverage */
+static void real_row(const real_t *R, int y, int x, int n, const uint8_t *a) { real_blit(R, y, x, n, a, AAA_RUN); }
 
 static void real_h(const real_t *R, int x, int y, int w) {
     if (w <= 0 || y < R->y0 || y >= R->y1) return;
     int a = x < R->x0 ? R->x0 : x, b = x + w > R->x1 ? R->x1 : x + w;
     while (a < b) {
         int n = b - a < R->nones ? b - a : R->nones;
-        R->B->blit(R->B->ctx, y + R->B->oy, a + R->B->ox, n, R->ones);
+        R->B->blit(R->B->ctx, y + R->B->oy, a + R->B->ox, n, R->ones, AAA_RUN);
         a += n;
     }
 }
@@ -1973,9 +1978,10 @@ static void real_anti_rect(const real_t *R, int x, int y, int w, int h, SkAlpha 
     if (ra > 0) real_v(R, x, y, h, ra);
 }
 
+/* blitAntiH2; through an SkRectClipBlitter, SkBlitter's own: a run of the two */
 static void real_anti_h2(const real_t *R, int x, int y, SkAlpha a0, SkAlpha a1) {
     uint8_t a[2] = {a0, a1};
-    real_row(R, y, x, 2, a);
+    real_blit(R, y, x, 2, a, R->wrapped ? AAA_RUN : AAA_PAIR);
 }
 
 enum { MODE_MASK, MODE_RLE, MODE_SAFE_RLE };
@@ -2823,6 +2829,7 @@ int aaa_fill_path(const aaa_path *P, int evenodd, const int clip[4], const aaa_b
     real_t R;
     memset(&R, 0, sizeof R);
     real_window(&R, clip, Bl);
+    R.wrapped = !contained && (clip[0] > ir[0] || clip[2] < ir[2]); /* SkScanClipper */
     if (R.x0 >= R.x1 || R.y0 >= R.y1) return 0;
     if (sect[2] <= R.x0 || sect[0] >= R.x1 || sect[3] <= R.y0 || sect[1] >= R.y1) return 0;
     int window_end = R.y1;
@@ -2941,7 +2948,7 @@ int aaa_fill_path(const aaa_path *P, int evenodd, const int clip[4], const aaa_b
     if (A.mode == MODE_MASK) {
         for (int y = A.clip[1]; y < A.clip[3]; y++) {
             const uint8_t *row = A.store + (1 + (ptrdiff_t)(y - A.mtop) * A.mwidth - A.mleft);
-            real_row(&R, y, A.clip[0], A.clip[2] - A.clip[0], row + A.clip[0]);
+            real_blit(&R, y, A.clip[0], A.clip[2] - A.clip[0], row + A.clip[0], AAA_MASK);
         }
     } else {
         rle_flush(&A);

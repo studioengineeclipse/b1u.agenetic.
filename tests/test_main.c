@@ -2780,6 +2780,83 @@ static void test_svg_tiles(void) {
     }
 }
 
+static void test_svg_blend(void) {
+    section("svg fill: colours blended as Skia's 32-bit blitters blend them");
+    /* Opaque, translucent and overlapping colours: big curved shapes (runs and pairs of
+     * coverage), shapes small enough for Skia's coverage mask, a rect, and two shapes across
+     * the tile edge at x 255, where Skia's clip blitter turns pairs into runs. The ink of each
+     * channel and the pixels are Chromium's own, measured from its rendering of this SVG; a
+     * float blend comes out 1 off at 3,732 pixels here. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='130'>"
+                      "<path d='M10.3 20.7 Q60.1 0.4 90.5 50.5 L40.2 100.3 Z' fill='#70c618'/>"
+                      "<ellipse cx='80.4' cy='60.6' rx='45.3' ry='30.2' fill='#d02a40' fill-opacity='0.6'/>"
+                      "<path d='M100.2 10.4 L150.7 30.1 L120.3 90.8 Z' fill='#2050e0' fill-opacity='0.35'/>"
+                      "<circle cx='135.5' cy='108.3' r='9.7' fill='#f0a010'/>"
+                      "<path d='M160.4 95.2 L185.6 101.7 L170.1 121.3 Z' fill='#8030c0' fill-opacity='0.5'/>"
+                      "<rect x='20.3' y='108.6' width='60.4' height='9.5' fill='#3080b0'/>"
+                      "<path d='M230.3 20.7 Q290.1 10.4 280.5 70.5 L240.2 80.3 Z' fill='#70c618'/>"
+                      "<path d='M200.6 60.2 Q250.3 140.8 290.2 90.4 L260.1 120.7 Z' fill='#c04020' fill-opacity='0.7'/></svg>";
+    static const long ink[3] = {1145089, 1114597, 1856913};
+    static const struct {
+        const char *what;
+        int x, y;
+        uint8_t c[3];
+    } pt[] = {{"opaque quad", 32, 14, {246, 252, 240}},
+              {"opaque quad under the ellipse", 82, 54, {170, 104, 47}},
+              {"translucent ellipse", 73, 30, {118, 186, 26}},
+              {"translucent ellipse", 89, 90, {249, 229, 231}},
+              {"translucent triangle", 100, 10, {235, 240, 253}},
+              {"translucent triangle", 123, 55, {159, 110, 169}},
+              {"small circle (mask)", 133, 98, {254, 246, 232}},
+              {"small circle (mask)", 138, 117, {251, 226, 182}},
+              {"small translucent triangle (mask)", 160, 95, {235, 223, 245}},
+              {"small translucent triangle (mask)", 170, 105, {191, 151, 223}},
+              {"rect", 20, 109, {109, 166, 199}},
+              {"rect", 80, 118, {240, 246, 250}},
+              {"opaque quad across x 255", 237, 19, {239, 249, 229}},
+              {"opaque quad across x 255", 281, 48, {187, 228, 146}},
+              {"translucent quad across x 255", 200, 60, {253, 250, 249}},
+              {"translucent quad across x 255", 260, 120, {239, 208, 200}}};
+    uint8_t *px = svg_draw(svg, 300, 130);
+    if (px) {
+        long got[3] = {0, 0, 0};
+        for (size_t i = 0; i < (size_t)300 * 130 * 3; i++) got[i % 3] += 255 - px[i];
+        CHECK(got[0] == ink[0] && got[1] == ink[1] && got[2] == ink[2], "ink per channel %ld %ld %ld, Chromium %ld %ld %ld", got[0], got[1], got[2], ink[0],
+              ink[1], ink[2]);
+        int bad = 0;
+        for (int i = 0; i < (int)(sizeof pt / sizeof pt[0]); i++) {
+            const uint8_t *p = svg_px(px, 300, pt[i].x, pt[i].y);
+            if (memcmp(p, pt[i].c, 3)) {
+                if (!bad) fprintf(stderr, "  %s at %d,%d: %d %d %d, Chromium %d %d %d\n", pt[i].what, pt[i].x, pt[i].y, p[0], p[1], p[2], pt[i].c[0], pt[i].c[1], pt[i].c[2]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "edge pixels as Chromium blends them (%d of %d differ)", bad, (int)(sizeof pt / sizeof pt[0]));
+        free(px);
+    }
+    /* Paint is rounded to 8 bits half up, as Chromium rounds it: an opacity of 0.7 is 178.5
+     * of 255 in float and draws as 179, 0.3 as 77; rgb(0.5, 1.5, 2.5) is 1, 2, 3. hsl() in its
+     * forms. Each value is Chromium's, inside a rect on white. */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'><rect width='20' height='20' fill-opacity='0.7'/>"
+                  "<rect x='20' width='20' height='20' fill-opacity='0.3'/><rect x='40' width='20' height='20' fill='#c04020' fill-opacity='0.7'/>"
+                  "<rect x='60' width='20' height='20' fill='rgb(50%,30%,70%)'/><rect x='80' width='20' height='20' fill='rgb(0.5,1.5,2.5)'/>"
+                  "<rect y='20' width='20' height='20' fill='hsl(120,50%,50%)'/><rect x='20' y='20' width='20' height='20' fill='hsl(200deg 60% 40% / 70%)'/>"
+                  "<rect x='40' y='20' width='20' height='20' fill='hsl(0.5turn,40%,70%)'/><rect x='60' y='20' width='20' height='20' fill='hsla(150,60%,40%,.35)'/>"
+                  "<rect x='80' y='20' width='20' height='20' fill='hsl(-60,70%,55%)'/></svg>",
+                  100, 40);
+    if (px) {
+        static const uint8_t want[10][3] = {{76, 76, 76},    {178, 178, 178}, {211, 121, 98},  {128, 77, 179},  {1, 2, 3},
+                                            {64, 191, 64},   {105, 162, 190}, {148, 209, 209}, {180, 223, 202}, {221, 60, 221}};
+        static const char *what[10] = {"fill-opacity 0.7", "fill-opacity 0.3", "#c04020 at 0.7", "rgb(50%,30%,70%)", "rgb(0.5,1.5,2.5)",
+                                       "hsl(120,50%,50%)", "hsl(200deg 60% 40% / 70%)", "hsl(0.5turn,40%,70%)", "hsla(150,60%,40%,.35)", "hsl(-60,70%,55%)"};
+        for (int i = 0; i < 10; i++) {
+            const uint8_t *p = svg_px(px, 100, 10 + 20 * (i % 5), 10 + 20 * (i / 5));
+            CHECK(!memcmp(p, want[i], 3), "%s: %d %d %d, Chromium %d %d %d", what[i], p[0], p[1], p[2], want[i][0], want[i][1], want[i][2]);
+        }
+        free(px);
+    }
+}
+
 /* ------------------------------------------------------------------ svg structure */
 #define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
 static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
@@ -3256,6 +3333,7 @@ int main(void) {
     test_svg_hairlines();
     test_svg_coverage();
     test_svg_tiles();
+    test_svg_blend();
     test_svg_text();
     test_vscene();
     test_game();

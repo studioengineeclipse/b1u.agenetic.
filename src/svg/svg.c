@@ -413,6 +413,45 @@ static int parse_color(const char *p, const char *e, float c[4]) {
         for (int i = 0; i < 4; i++) c[i] = c[i] < 0 ? 0 : c[i] > 1 ? 1 : c[i];
         return 1;
     }
+    if (n > 4 && (!strncmp(p, "hsl(", 4) || !strncmp(p, "hsla(", 5))) {
+        /* hue (deg, grad, rad or turn), saturation and lightness (percentages, or bare
+         * numbers meaning the same in the space-separated syntax), alpha */
+        const char *q = p + (p[3] == 'a' ? 5 : 4);
+        float v[4] = {0, 0, 0, 1};
+        for (int i = 0; i < 4; i++) {
+            q = skip_wsc(q, e);
+            while (q < e && *q == '/') q = skip_wsc(q + 1, e);
+            const char *r = parse_float(q, e, &v[i]);
+            if (r == q) {
+                if (i == 3) break;
+                return 0;
+            }
+            if (!i) {
+                if (e - r >= 3 && !strncmp(r, "deg", 3)) r += 3;
+                else if (e - r >= 4 && !strncmp(r, "grad", 4)) v[0] *= 0.9f, r += 4;
+                else if (e - r >= 3 && !strncmp(r, "rad", 3)) v[0] *= 57.2957795f, r += 3;
+                else if (e - r >= 4 && !strncmp(r, "turn", 4)) v[0] *= 360.0f, r += 4;
+            } else if (r < e && *r == '%') {
+                r++;
+                if (i == 3) v[3] /= 100.0f;
+            }
+            q = r;
+        }
+        /* CSS Color 4's hsl-to-rgb, in float as Chromium works it out */
+        float h = fmodf(v[0], 360.0f), s = v[1] / 100.0f, l = v[2] / 100.0f;
+        if (h < 0) h += 360.0f;
+        s = s < 0 ? 0 : s > 1 ? 1 : s;
+        l = l < 0 ? 0 : l > 1 ? 1 : l;
+        float a = s * (l < 1.0f - l ? l : 1.0f - l);
+        static const float n0[3] = {0, 8, 4};
+        for (int i = 0; i < 3; i++) {
+            float k = fmodf(n0[i] + h / 30.0f, 12.0f), t = k - 3.0f < 9.0f - k ? k - 3.0f : 9.0f - k;
+            t = t > 1 ? 1 : t < -1 ? -1 : t;
+            c[i] = l - a * t;
+        }
+        c[3] = v[3] < 0 ? 0 : v[3] > 1 ? 1 : v[3];
+        return 1;
+    }
     char low[32];
     if (n >= sizeof low) return 0;
     for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)p[i]);
@@ -5684,9 +5723,70 @@ static void tile_mat(const float m[6], int x, int y, float mt[6]) {
     mt[5] = m[5] - (float)y;
 }
 
+/* A solid colour on the 8-bit canvas is blended the way Chromium's tiles blend it: Skia's
+ * legacy 32-bit blitters (SkBlitter::UseLegacyBlitter holds for a plain colour in source-over
+ * on an sRGB N32 tile), in their integer arithmetic. The paint's colour and alpha are rounded
+ * to 8 bits half up, as Chromium rounds them: an opacity of 0.7 is 178.5 of 255 in float and
+ * draws with alpha 179, where Skia's own Sk4f_toL32 (round half to even) would give 178. The
+ * colour is then premultiplied (SkPreMultiplyColor). Then, by the blitter call:
+ *   a run (blitAntiH, blitV, blitH, blitRect): the colour scaled by SkAlphaMulQ(c, a + 1),
+ *     then d = c' + d (256 - alpha') / 256 (SkBlitRow::Color32);
+ *   a pair (blitAntiH2, blitAntiV2): SkFastFourByteInterp when opaque (scale a + a/128),
+ *     SkBlendARGB32 when not, and d (256 - a) / 256 for black (SkARGB32_Black_Blitter);
+ *   a mask (blit_mask_d32_a8): c a / 255 + d (255 - alpha a / 255) / 255, each product
+ *     rounded as Sk4px's approxMulDiv255, (x y + x) / 256.
+ * Each product is truncated, as the shifts truncate. */
+static unsigned skia_mul_div255_round(unsigned a, unsigned b) {
+    unsigned p = a * b + 128;
+    return (p + (p >> 8)) >> 8;
+}
+
+static unsigned skia_u8(float v) { /* clamp, scale in float, round half up */
+    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    return (unsigned)lroundf(v * 255.0f);
+}
+
+static void solid_blit(const painter *Pn, int y, int x, int n, const uint8_t *a, int kind) {
+    const float *c = Pn->pt->c;
+    unsigned A = skia_u8(c[3] * Pn->amul), pm[3];
+    if (!A) return; /* SkARGB32_Blitter draws nothing at alpha 0 */
+    for (int i = 0; i < 3; i++) {
+        pm[i] = skia_u8(c[i]);
+        if (A != 255) pm[i] = skia_mul_div255_round(pm[i], A);
+    }
+    int black = A == 255 && !pm[0] && !pm[1] && !pm[2];
+    const target *T = Pn->T;
+    uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * 3;
+    for (int k = 0; k < n; k++, d += 3) {
+        unsigned v = a[k];
+        if (kind == AAA_RUN) {
+            if (!v) continue;
+            unsigned sc = v + 1, sa = (A * sc) >> 8, inv = 256 - sa;
+            for (int i = 0; i < 3; i++) d[i] = (uint8_t)(((pm[i] * sc) >> 8) + ((d[i] * inv) >> 8));
+        } else if (kind == AAA_PAIR) {
+            if (black) {
+                for (int i = 0; i < 3; i++) d[i] = (uint8_t)((d[i] * (256 - v)) >> 8);
+            } else if (A == 255) {
+                unsigned sc = v + (v >> 7);
+                for (int i = 0; i < 3; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * (256 - sc)) >> 8);
+            } else {
+                unsigned sc = v + 1, prod = 0xFFFF - A * sc, dsc = (prod + (prod >> 8)) >> 8;
+                for (int i = 0; i < 3; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * dsc) >> 8);
+            }
+        } else {
+            unsigned la = (A * v + A) >> 8;
+            for (int i = 0; i < 3; i++) d[i] = (uint8_t)(((pm[i] * v + pm[i]) >> 8) + ((d[i] * (255 - la) + d[i]) >> 8));
+        }
+    }
+}
+
 /* aaa.c's 8-bit coverage, blended by the painter */
-static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a) {
+static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a, int kind) {
     const painter *Pn = ctx;
+    if (Pn->pt->kind == PAINT_COLOR && Pn->T->u8 && Pn->T->ch == 3 && !Pn->T->f) {
+        solid_blit(Pn, y, x, n, a, kind);
+        return;
+    }
     float cov[256];
     while (n > 0) {
         int k = n < 256 ? n : 256, any = 0;
