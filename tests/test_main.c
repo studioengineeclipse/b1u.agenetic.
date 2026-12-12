@@ -2784,10 +2784,11 @@ static void test_svg_blend(void) {
     section("svg fill: colours blended as Skia's 32-bit blitters blend them");
     /* Opaque, translucent and overlapping colours: big curved shapes (runs and pairs of
      * coverage), shapes small enough for Skia's coverage mask, a rect, and two shapes across
-     * the tile edge at x 255, where Skia's clip blitter turns pairs into runs. The ink of each
-     * channel and the pixels are Chromium's own, measured from its rendering of this SVG; a
-     * float blend comes out 1 off at 3,732 pixels here. */
-    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='130'>"
+     * the tile edge at x 255 (the page is 520 tall, so Chromium draws it in tiles of 256),
+     * where Skia's clip blitter turns pairs into runs. The ink of each channel and the pixels
+     * are Chromium's own, measured from its rendering of this SVG; a float blend comes out 1
+     * off at 3,739 pixels here, and pairs blended as pairs across the tile edge at 97. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='520'>"
                       "<path d='M10.3 20.7 Q60.1 0.4 90.5 50.5 L40.2 100.3 Z' fill='#70c618'/>"
                       "<ellipse cx='80.4' cy='60.6' rx='45.3' ry='30.2' fill='#d02a40' fill-opacity='0.6'/>"
                       "<path d='M100.2 10.4 L150.7 30.1 L120.3 90.8 Z' fill='#2050e0' fill-opacity='0.35'/>"
@@ -2796,7 +2797,7 @@ static void test_svg_blend(void) {
                       "<rect x='20.3' y='108.6' width='60.4' height='9.5' fill='#3080b0'/>"
                       "<path d='M230.3 20.7 Q290.1 10.4 280.5 70.5 L240.2 80.3 Z' fill='#70c618'/>"
                       "<path d='M200.6 60.2 Q250.3 140.8 290.2 90.4 L260.1 120.7 Z' fill='#c04020' fill-opacity='0.7'/></svg>";
-    static const long ink[3] = {1145089, 1114597, 1856913};
+    static const long ink[3] = {1144580, 1114328, 1856043};
     static const struct {
         const char *what;
         int x, y;
@@ -2813,14 +2814,14 @@ static void test_svg_blend(void) {
               {"small translucent triangle (mask)", 170, 105, {191, 151, 223}},
               {"rect", 20, 109, {109, 166, 199}},
               {"rect", 80, 118, {240, 246, 250}},
-              {"opaque quad across x 255", 237, 19, {239, 249, 229}},
-              {"opaque quad across x 255", 281, 48, {187, 228, 146}},
-              {"translucent quad across x 255", 200, 60, {253, 250, 249}},
-              {"translucent quad across x 255", 260, 120, {239, 208, 200}}};
-    uint8_t *px = svg_draw(svg, 300, 130);
+              {"opaque quad across x 255", 271, 26, {251, 254, 248}},
+              {"opaque quad across x 255", 273, 29, {144, 211, 76}},
+              {"translucent quad across x 255", 204, 64, {221, 152, 134}},
+              {"translucent quad across x 255", 241, 102, {212, 126, 104}}};
+    uint8_t *px = svg_draw(svg, 300, 520);
     if (px) {
         long got[3] = {0, 0, 0};
-        for (size_t i = 0; i < (size_t)300 * 130 * 3; i++) got[i % 3] += 255 - px[i];
+        for (size_t i = 0; i < (size_t)300 * 520 * 3; i++) got[i % 3] += 255 - px[i];
         CHECK(got[0] == ink[0] && got[1] == ink[1] && got[2] == ink[2], "ink per channel %ld %ld %ld, Chromium %ld %ld %ld", got[0], got[1], got[2], ink[0],
               ink[1], ink[2]);
         int bad = 0;

@@ -348,7 +348,8 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
 - Colours: a sheet of opaque, translucent and overlapping colour fills (curved shapes,
   shapes small enough for Skia's coverage mask, a rect, and two shapes across a tile's
   edge) matches Chromium exactly, pixel for pixel. B1U's float blend was 1 of 255 off at
-  3,732 of its pixels. Opacities of 0.7 and 0.3, fractional `rgb()` values and `hsl()`
+  3,739 of its pixels, and blending pairs as pairs where a tile's edge cuts a shape, at
+  97. Opacities of 0.7 and 0.3, fractional `rgb()` values and `hsl()`
   colours match too.
 
 **Speed.** 6,000 curved filled shapes, best of three runs on 4 cores, with the area
