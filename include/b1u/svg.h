@@ -100,6 +100,37 @@ int b1u_video_extract(const char *video, const char *dir, float every, int max_f
 int b1u_trace_is_video(const char *path);
 int b1u_mkdirs(const char *path);
 
+/* ---- the native tracer (src/svg/ntrace.c): no model, deterministic, in C (the same picture
+ * gives the same SVG bytes on every machine). Colour mode: cel-shaded frames and film stills
+ * become stacked colour regions with smooth Bezier outlines, flat or linearly shaded, with ink
+ * lines kept as their own regions. Line mode: pencil keys and inked drawings become centre-line
+ * strokes, each as wide and dark as the ink it covers, over the paper colour. */
+#define B1U_NTRACE_AUTO 0
+#define B1U_NTRACE_COLOR 1
+#define B1U_NTRACE_LINE 2
+typedef struct {
+    int mode;        /* B1U_NTRACE_AUTO (line art when the picture is mostly paper), _COLOR, _LINE */
+    float detail;    /* 0..1: more colour regions, fainter lines kept (default 0.5) */
+    float tolerance; /* curve fit error in pixels (default 0.6) */
+    float smooth;    /* smoothing passes between corners (default 4) */
+} b1u_ntrace_opts;
+
+typedef struct {
+    int mode;      /* the mode used: 1 colour, 2 line */
+    int regions;   /* colour regions found */
+    int paths;     /* paths written (regions or strokes) */
+    int segments;  /* curve and line segments in them */
+    int gradients; /* regions shaded with a linear gradient */
+} b1u_ntrace_stats;
+
+void b1u_ntrace_defaults(b1u_ntrace_opts *o);
+/* an RGBA8 picture (transparent parts over white) to SVG text; the caller frees it */
+char *b1u_ntrace(const uint8_t *rgba, int w, int h, const b1u_ntrace_opts *o, size_t *len, b1u_ntrace_stats *st);
+/* the same from an image file to an SVG file (src/svg/trace.c); 0 on success */
+int b1u_ntrace_file(const char *in, const char *out, const b1u_ntrace_opts *o, b1u_ntrace_stats *st, char *err, size_t errn);
+/* an image file as RGBA8 (caller frees): PNG natively, other formats through ffmpeg */
+int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, size_t errn);
+
 #ifdef __cplusplus
 }
 #endif

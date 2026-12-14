@@ -1,0 +1,1710 @@
+/*
+ * B1U native tracer: pictures into SVG with no model (docs/VECTOR.md).
+ *
+ * For cel-shaded frames and film stills. The picture is cleaned of compression noise with an
+ * edge-keeping filter, cut into colour regions (Felzenszwalb-Huttenlocher graph segmentation,
+ * then speckles and near colours merged by the Ward cost: the squared error a merge adds), and
+ * every region's outline is traced along the pixel cracks, smoothed with its corners kept, and
+ * fitted with cubic Beziers (Schneider's method). Regions are stacked largest first, each filled
+ * over its holes and grown two pixels under the regions drawn after it, so no seam or gap shows
+ * between neighbours.
+ *
+ * Deterministic: only + - * / and sqrt (no libm powers or exponentials), sorts with fixed
+ * tie-breaks, no threads; the same picture gives the same SVG bytes on every machine.
+ */
+#include "b1u/svg.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------- text out */
+
+typedef struct {
+    char *p;
+    size_t n, cap;
+} sbuf;
+
+static void sb_grow(sbuf *b, size_t extra) {
+    if (b->n + extra + 1 <= b->cap) return;
+    size_t c = b->cap ? b->cap : 4096;
+    while (c < b->n + extra + 1) c *= 2;
+    b->p = realloc(b->p, c);
+    b->cap = c;
+}
+
+static void sb_put(sbuf *b, const char *s, size_t n) {
+    sb_grow(b, n);
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void sb_printf(sbuf *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (k < 0) return;
+    if ((size_t)k < sizeof tmp) {
+        sb_put(b, tmp, (size_t)k);
+        return;
+    }
+    sb_grow(b, (size_t)k);
+    va_start(ap, fmt);
+    vsnprintf(b->p + b->n, (size_t)k + 1, fmt, ap);
+    va_end(ap);
+    b->n += (size_t)k;
+}
+
+static void sb_str(sbuf *b, const char *s) { sb_put(b, s, strlen(s)); }
+
+/* a coordinate to two decimals, trailing zeros dropped: exact integer rounding, no locale */
+static void sb_num(sbuf *b, double v) {
+    double r = floor(v * 100.0 + 0.5);
+    long long q = (long long)r;
+    char tmp[40];
+    int k = 0;
+    if (q < 0) {
+        tmp[k++] = '-';
+        q = -q;
+    }
+    long long ip = q / 100, fp = q % 100;
+    k += snprintf(tmp + k, sizeof tmp - (size_t)k, "%lld", ip);
+    if (fp) {
+        tmp[k++] = '.';
+        tmp[k++] = (char)('0' + fp / 10);
+        if (fp % 10) tmp[k++] = (char)('0' + fp % 10);
+    }
+    if (k == 2 && tmp[0] == '-' && tmp[1] == '0') { /* "-0" */
+        tmp[0] = '0';
+        k = 1;
+    }
+    sb_put(b, tmp, (size_t)k);
+}
+
+/* a colour as #rrggbb, each channel rounded and clamped */
+static void put_hex(sbuf *b, const double *c) {
+    int v[3];
+    for (int k = 0; k < 3; k++) {
+        double x = floor(c[k] + 0.5);
+        v[k] = x < 0 ? 0 : x > 255 ? 255 : (int)x;
+    }
+    sb_printf(b, "#%02x%02x%02x", v[0], v[1], v[2]);
+}
+
+/* ---------------------------------------------------------------- colour */
+
+/* a^(1/n) for a in [0, 1]: Newton from above, monotone, so it stops on its own */
+static double root_n(double a, int n) {
+    if (a <= 0) return 0;
+    double y = 1;
+    for (int i = 0; i < 200; i++) {
+        double yp = 1;
+        for (int k = 0; k < n - 1; k++) yp *= y;
+        double ny = ((n - 1) * y + a / yp) / n;
+        if (!(ny < y)) break;
+        y = ny;
+    }
+    return y;
+}
+
+#define LAB_N 4096
+
+typedef struct {
+    float lin[256];        /* sRGB byte -> linear */
+    float f[LAB_N + 2];    /* the L*a*b* f(t) on [0, 1] */
+} labtab;
+
+static void labtab_init(labtab *T) {
+    for (int i = 0; i < 256; i++) {
+        double c = i / 255.0, v;
+        if (c <= 0.04045) v = c / 12.92;
+        else {
+            double x = (c + 0.055) / 1.055;
+            v = x * x * root_n(x * x, 5); /* x^2.4 = x^2 (x^2)^(1/5) */
+        }
+        T->lin[i] = (float)v;
+    }
+    for (int i = 0; i <= LAB_N + 1; i++) {
+        double t = (double)i / LAB_N;
+        T->f[i] = (float)(t > 0.008856 ? root_n(t > 1 ? 1 : t, 3) : 7.787 * t + 16.0 / 116.0);
+    }
+}
+
+static float lab_f(const labtab *T, float t) {
+    if (t <= 0) return 16.0f / 116.0f;
+    float x = t * LAB_N;
+    if (x >= LAB_N) return T->f[LAB_N];
+    int i = (int)x;
+    float fr = x - (float)i;
+    return T->f[i] + (T->f[i + 1] - T->f[i]) * fr;
+}
+
+static void to_lab(const labtab *T, int r, int g, int b, float *out) {
+    float R = T->lin[r], G = T->lin[g], B = T->lin[b];
+    float X = (0.4124564f * R + 0.3575761f * G + 0.1804375f * B) / 0.95047f;
+    float Y = 0.2126729f * R + 0.7151522f * G + 0.0721750f * B;
+    float Z = (0.0193339f * R + 0.1191920f * G + 0.9503041f * B) / 1.08883f;
+    float fx = lab_f(T, X), fy = lab_f(T, Y), fz = lab_f(T, Z);
+    out[0] = 116.0f * fy - 16.0f;
+    out[1] = 500.0f * (fx - fy);
+    out[2] = 200.0f * (fy - fz);
+}
+
+static float d2lab(const float *p, const float *q) {
+    float a = p[0] - q[0], b = p[1] - q[1], c = p[2] - q[2];
+    return a * a + b * b + c * c;
+}
+
+/* ---------------------------------------------------------------- denoise */
+
+/* drawn lines: pixels darker in L* by more than `depth` than the brightest pixel within three
+ * steps on BOTH sides along some direction (across, down, or a diagonal). Ink lines up to about
+ * three pixels wide qualify; the rim of a dark area does not (one side stays dark). */
+static void dark_lines(const float *lab, int w, int h, float depth, uint8_t *ln) {
+    static const int DX[4] = {1, 0, 1, 1}, DY[4] = {0, 1, 1, -1};
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            float L = lab[3 * i], best = 0;
+            for (int d = 0; d < 4; d++) {
+                float a = -1, b = -1;
+                for (int k = 1; k <= 3; k++) {
+                    int xa = x - k * DX[d], ya = y - k * DY[d], xb = x + k * DX[d], yb = y + k * DY[d];
+                    if (xa >= 0 && ya >= 0 && xa < w && ya < h && lab[3 * ((size_t)ya * w + xa)] > a) a = lab[3 * ((size_t)ya * w + xa)];
+                    if (xb >= 0 && yb >= 0 && xb < w && yb < h && lab[3 * ((size_t)yb * w + xb)] > b) b = lab[3 * ((size_t)yb * w + xb)];
+                }
+                if (a < 0 || b < 0) continue;
+                float r = (a < b ? a : b) - L;
+                if (r > best) best = r;
+            }
+            ln[i] = best > depth;
+        }
+    /* a one-pixel line on a slant touches only at corners: bridge each diagonal step with the
+     * darker of its two corner pixels, so the line is one 4-connected region */
+    for (int y = 0; y + 1 < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            if (!ln[i]) continue;
+            for (int s = -1; s <= 1; s += 2) {
+                int xx = x + s;
+                if (xx < 0 || xx >= w) continue;
+                size_t j = i + (size_t)w + (size_t)s, a = i + (size_t)s, b = i + (size_t)w; /* diagonal, side, below */
+                if (!ln[j] || ln[a] || ln[b]) continue;
+                ln[lab[3 * a] <= lab[3 * b] ? a : b] = 2;
+            }
+        }
+    for (size_t i = 0; i < (size_t)w * h; i++)
+        if (ln[i]) ln[i] = 1;
+}
+
+/* one pass of a 5x5 bilateral filter with a binomial space kernel and a biweight range kernel
+ * (Tukey: pixels further than sr in L*a*b* get no weight, so edges stay sharp). Line pixels
+ * and the rest are smoothed apart: a line is cleaned along itself, never washed into paper. */
+static void bilateral(const float *in, float *out, int w, int h, float sr, const uint8_t *ln) {
+    static const float ws[5] = {1, 4, 6, 4, 1};
+    float inv = 1.0f / (sr * sr);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const float *c = in + 3 * ((size_t)y * w + x);
+            uint8_t lc = ln[(size_t)y * w + x];
+            float s = 0, a0 = 0, a1 = 0, a2 = 0;
+            for (int dy = -2; dy <= 2; dy++) {
+                int yy = y + dy;
+                if (yy < 0 || yy >= h) continue;
+                for (int dx = -2; dx <= 2; dx++) {
+                    int xx = x + dx;
+                    if (xx < 0 || xx >= w || ln[(size_t)yy * w + xx] != lc) continue;
+                    const float *q = in + 3 * ((size_t)yy * w + xx);
+                    float d = d2lab(c, q) * inv;
+                    if (d >= 1) continue;
+                    float t = 1 - d, wt = ws[dy + 2] * ws[dx + 2] * t * t;
+                    s += wt;
+                    a0 += wt * q[0];
+                    a1 += wt * q[1];
+                    a2 += wt * q[2];
+                }
+            }
+            float *o = out + 3 * ((size_t)y * w + x);
+            o[0] = a0 / s;
+            o[1] = a1 / s;
+            o[2] = a2 / s;
+        }
+}
+
+/* ---------------------------------------------------------------- segmentation */
+
+static int uf_find(int *p, int x) {
+    while (p[x] != x) {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    return x;
+}
+
+/* quasi-flat zones: neighbours joined in order of their L*a*b* distance (1/16 quantized,
+ * stable counting sort) while the joined zone's range stays within `range` in each of L*, a*
+ * and b*, so smooth shading splits into bands instead of chaining into one region. lbl gets
+ * each pixel's root. */
+static int flat_zones(const float *lab, int w, int h, float range, const uint8_t *ln, int *lbl) {
+    size_t np = (size_t)w * h, ne = 0;
+    uint32_t *edge = malloc(sizeof(uint32_t) * 2 * np), *sorted = malloc(sizeof(uint32_t) * 2 * np);
+    uint16_t *key = malloc(sizeof(uint16_t) * 2 * np);
+    uint32_t *cnt = calloc(65537, sizeof(uint32_t));
+    int *par = malloc(sizeof(int) * np);
+    float *mn = malloc(sizeof(float) * 3 * np), *mx = malloc(sizeof(float) * 3 * np);
+    if (!edge || !sorted || !key || !cnt || !par || !mn || !mx) {
+        free(edge), free(sorted), free(key), free(cnt), free(par), free(mn), free(mx);
+        return -1;
+    }
+    for (size_t i = 0; i < np; i++) {
+        int x = (int)(i % (size_t)w), y = (int)(i / (size_t)w);
+        for (int d = 0; d < 2; d++) {
+            if (d == 0 && x + 1 >= w) continue;
+            if (d == 1 && y + 1 >= h) continue;
+            size_t j = d ? i + (size_t)w : i + 1;
+            float q = sqrtf(d2lab(lab + 3 * i, lab + 3 * j)) * 16.0f + 0.5f;
+            uint16_t kq = q >= 65535.0f ? 65535 : (uint16_t)q;
+            edge[ne] = (uint32_t)(2 * i + (size_t)d);
+            key[ne++] = kq;
+            cnt[kq + 1]++;
+        }
+    }
+    for (int i = 0; i < 65536; i++) cnt[i + 1] += cnt[i];
+    for (size_t e = 0; e < ne; e++) sorted[cnt[key[e]]++] = edge[e];
+    for (size_t i = 0; i < np; i++) {
+        par[i] = (int)i;
+        for (int c = 0; c < 3; c++) mn[3 * i + c] = mx[3 * i + c] = lab[3 * i + c];
+    }
+    for (size_t s = 0; s < ne; s++) {
+        uint32_t e = sorted[s];
+        size_t i = e >> 1, j = (e & 1) ? i + (size_t)w : i + 1;
+        if (ln[i] != ln[j]) continue; /* lines and the rest never share a zone */
+        int a = uf_find(par, (int)i), b = uf_find(par, (int)j);
+        if (a == b) continue;
+        int ok = 1;
+        float nmn[3], nmx[3];
+        for (int c = 0; c < 3 && ok; c++) {
+            nmn[c] = mn[3 * a + c] < mn[3 * b + c] ? mn[3 * a + c] : mn[3 * b + c];
+            nmx[c] = mx[3 * a + c] > mx[3 * b + c] ? mx[3 * a + c] : mx[3 * b + c];
+            if (nmx[c] - nmn[c] > range) ok = 0;
+        }
+        if (!ok) continue;
+        if (a > b) {
+            int t = a;
+            a = b;
+            b = t;
+        }
+        par[b] = a;
+        for (int c = 0; c < 3; c++) mn[3 * a + c] = nmn[c], mx[3 * a + c] = nmx[c];
+    }
+    for (size_t i = 0; i < np; i++) lbl[i] = uf_find(par, (int)i);
+    free(edge), free(sorted), free(key), free(cnt), free(par), free(mn), free(mx);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- region graph */
+
+typedef struct {
+    int id, len;
+} nbr;
+
+/* a region's moments: pixel count, sums of x, y, xx, xy, yy, and per L*a*b* channel the sums
+ * of c, cx, cy, cc. Enough to fit c = c0 + bx + gy by least squares and know its error. */
+typedef struct {
+    double n, sx, sy, sxx, sxy, syy;
+    double s[3], sc[3][3];
+} moments;
+
+typedef struct {
+    moments m;
+    double sse; /* squared error of the region's own model */
+    int alive, ver, line;
+    nbr *nb;
+    int nn, cap;
+} region;
+
+static void mom_add(moments *a, const moments *b) {
+    a->n += b->n, a->sx += b->sx, a->sy += b->sy, a->sxx += b->sxx, a->sxy += b->sxy, a->syy += b->syy;
+    for (int c = 0; c < 3; c++) {
+        a->s[c] += b->s[c];
+        for (int k = 0; k < 3; k++) a->sc[c][k] += b->sc[c][k];
+    }
+}
+
+static void mom_pixel(moments *a, double x, double y, const float *c) {
+    a->n += 1, a->sx += x, a->sy += y, a->sxx += x * x, a->sxy += x * y, a->syy += y * y;
+    for (int k = 0; k < 3; k++) {
+        a->s[k] += c[k];
+        a->sc[k][0] += c[k] * x;
+        a->sc[k][1] += c[k] * y;
+        a->sc[k][2] += (double)c[k] * c[k];
+    }
+}
+
+/* the least-squares shading of a region: per channel the slopes (b, g) along x and y about the
+ * region's mean; 0 when the region is too small or too thin for a plane */
+static int mom_plane(const moments *m, double nlin, double bg[3][2]) {
+    double n = m->n;
+    memset(bg, 0, sizeof(double) * 6);
+    if (n < nlin) return 0;
+    double suu = m->sxx - m->sx * m->sx / n + 1e-6 * n, suv = m->sxy - m->sx * m->sy / n, svv = m->syy - m->sy * m->sy / n + 1e-6 * n;
+    double det = suu * svv - suv * suv;
+    if (!(det > 1e-6 * n * n)) return 0;
+    for (int c = 0; c < 3; c++) {
+        double scu = m->sc[c][0] - m->s[c] * m->sx / n, scv = m->sc[c][1] - m->s[c] * m->sy / n;
+        bg[c][0] = (scu * svv - scv * suv) / det;
+        bg[c][1] = (suu * scv - suv * scu) / det;
+    }
+    return 1;
+}
+
+/* the squared error left by the region's model: a plane per channel when it has nlin pixels,
+ * else its mean colour */
+static double mom_sse(const moments *m, double nlin) {
+    double n = m->n, bg[3][2], tot = 0;
+    int lin = mom_plane(m, nlin, bg);
+    for (int c = 0; c < 3; c++) {
+        double scc = m->sc[c][2] - m->s[c] * m->s[c] / n;
+        if (lin) {
+            double scu = m->sc[c][0] - m->s[c] * m->sx / n, scv = m->sc[c][1] - m->s[c] * m->sy / n;
+            scc -= bg[c][0] * scu + bg[c][1] * scv;
+        }
+        tot += scc > 0 ? scc : 0;
+    }
+    return tot;
+}
+
+static void nb_add(region *r, int id, int len) {
+    for (int i = 0; i < r->nn; i++)
+        if (r->nb[i].id == id) {
+            r->nb[i].len += len;
+            return;
+        }
+    if (r->nn == r->cap) {
+        r->cap = r->cap ? r->cap * 2 : 8;
+        r->nb = realloc(r->nb, sizeof(nbr) * (size_t)r->cap);
+    }
+    r->nb[r->nn].id = id;
+    r->nb[r->nn++].len = len;
+}
+
+static void nb_del(region *r, int id) {
+    for (int i = 0; i < r->nn; i++)
+        if (r->nb[i].id == id) {
+            memmove(r->nb + i, r->nb + i + 1, sizeof(nbr) * (size_t)(r->nn - i - 1));
+            r->nn--;
+            return;
+        }
+}
+
+static float reg_d2(const region *a, const region *b) {
+    float p[3], q[3];
+    for (int c = 0; c < 3; c++) {
+        p[c] = (float)(a->m.s[c] / a->m.n);
+        q[c] = (float)(b->m.s[c] / b->m.n);
+    }
+    return d2lab(p, q);
+}
+
+
+/* b into a (the larger survives; ties keep the lower id); returns the survivor */
+static int reg_merge(region *R, int *par, int a, int b, double nlin) {
+    if (R[a].m.n < R[b].m.n || (R[a].m.n == R[b].m.n && a > b)) {
+        int t = a;
+        a = b;
+        b = t;
+    }
+    region *A = &R[a], *B = &R[b];
+    mom_add(&A->m, &B->m);
+    A->sse = mom_sse(&A->m, nlin);
+    for (int i = 0; i < B->nn; i++) {
+        int c = B->nb[i].id, len = B->nb[i].len;
+        if (c == a) continue;
+        nb_del(&R[c], b);
+        nb_add(&R[c], a, len);
+        nb_add(A, c, len);
+    }
+    nb_del(A, b);
+    free(B->nb);
+    B->nb = NULL;
+    B->nn = B->cap = 0;
+    B->alive = 0;
+    par[b] = a;
+    A->ver++;
+    B->ver++;
+    return a;
+}
+
+typedef struct {
+    double cost;
+    int a, b, va, vb;
+} hent;
+
+static int hent_less(const hent *x, const hent *y) {
+    if (x->cost != y->cost) return x->cost < y->cost;
+    if (x->a != y->a) return x->a < y->a;
+    return x->b < y->b;
+}
+
+typedef struct {
+    hent *e;
+    int n, cap;
+} heap;
+
+static void heap_push(heap *H, hent v) {
+    if (H->n == H->cap) {
+        H->cap = H->cap ? H->cap * 2 : 1024;
+        H->e = realloc(H->e, sizeof(hent) * (size_t)H->cap);
+    }
+    int i = H->n++;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (!hent_less(&v, &H->e[p])) break;
+        H->e[i] = H->e[p];
+        i = p;
+    }
+    H->e[i] = v;
+}
+
+static hent heap_pop(heap *H) {
+    hent top = H->e[0], v = H->e[--H->n];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1, r = l + 1, m = i;
+        const hent *best = &v;
+        if (l < H->n && hent_less(&H->e[l], best)) m = l, best = &H->e[l];
+        if (r < H->n && hent_less(&H->e[r], best)) m = r;
+        if (m == i) break;
+        H->e[i] = H->e[m];
+        i = m;
+    }
+    if (H->n) H->e[i] = v;
+    return top;
+}
+
+/* the squared error a merge adds (Ward's cost, with planes for regions big enough to carry
+ * shading) */
+static double merge_cost(const region *a, const region *b, double nlin) {
+    moments u = a->m;
+    mom_add(&u, &b->m);
+    return mom_sse(&u, nlin) - a->sse - b->sse;
+}
+
+static void push_pair(heap *H, region *R, int a, int b, float dmax2, double nlin) {
+    if (R[a].line != R[b].line) return; /* a line never melts into a colour region */
+    /* far-apart colours stay apart unless both regions are big enough to shade */
+    if ((R[a].m.n < nlin || R[b].m.n < nlin) && reg_d2(&R[a], &R[b]) > dmax2) return;
+    hent e;
+    e.cost = merge_cost(&R[a], &R[b], nlin);
+    e.a = a < b ? a : b;
+    e.b = a < b ? b : a;
+    e.va = R[e.a].ver;
+    e.vb = R[e.b].ver;
+    heap_push(H, e);
+}
+
+static int cmp_u64(const void *x, const void *y) {
+    uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+    return a < b ? -1 : a > b;
+}
+
+typedef struct {
+    int n;
+    double d;
+    int id;
+} small_ent;
+
+static int cmp_small(const void *x, const void *y) {
+    const small_ent *a = x, *b = y;
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    return a->id < b->id ? -1 : a->id > b->id;
+}
+
+/* merge the over-segmentation: speckles into their nearest-coloured neighbour, then pairs by
+ * the Ward cost while it stays under ward_max (and their colours under dmax apart). lbl is
+ * rewritten to compact region ids 0..n-1 in raster order; returns n. */
+static int merge_regions(const float *lab, const uint8_t *ln, int w, int h, int *lbl, int min_area, int min_line, double ward_max, float dmax,
+                         double nlin) {
+    size_t np = (size_t)w * h;
+    int *id = malloc(sizeof(int) * np);
+    int nr = 0;
+    for (size_t i = 0; i < np; i++) id[i] = -1;
+    int *cmp = malloc(sizeof(int) * np);
+    for (size_t i = 0; i < np; i++) {
+        int r = lbl[i];
+        if (id[r] < 0) id[r] = nr++;
+        cmp[i] = id[r];
+    }
+    region *R = calloc((size_t)nr, sizeof(region));
+    int *par = malloc(sizeof(int) * (size_t)nr);
+    for (int r = 0; r < nr; r++) {
+        par[r] = r;
+        R[r].alive = 1;
+    }
+    for (size_t i = 0; i < np; i++) {
+        mom_pixel(&R[cmp[i]].m, (double)(i % (size_t)w), (double)(i / (size_t)w), lab + 3 * i);
+        R[cmp[i]].line = ln[i];
+    }
+    for (int r = 0; r < nr; r++) R[r].sse = mom_sse(&R[r].m, nlin);
+    /* adjacency with shared boundary lengths */
+    size_t na = 0, acap = 1024;
+    uint64_t *adj = malloc(sizeof(uint64_t) * acap);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            for (int d = 0; d < 2; d++) {
+                if (d == 0 && x + 1 >= w) continue;
+                if (d == 1 && y + 1 >= h) continue;
+                int a = cmp[i], b = cmp[d ? i + (size_t)w : i + 1];
+                if (a == b) continue;
+                if (na == acap) adj = realloc(adj, sizeof(uint64_t) * (acap *= 2));
+                adj[na++] = a < b ? ((uint64_t)a << 32 | (uint32_t)b) : ((uint64_t)b << 32 | (uint32_t)a);
+            }
+        }
+    qsort(adj, na, sizeof(uint64_t), cmp_u64);
+    for (size_t i = 0; i < na;) {
+        size_t j = i;
+        while (j < na && adj[j] == adj[i]) j++;
+        int a = (int)(adj[i] >> 32), b = (int)(adj[i] & 0xffffffffu), len = (int)(j - i);
+        nb_add(&R[a], b, len);
+        nb_add(&R[b], a, len);
+        i = j;
+    }
+    free(adj);
+    /* speckles */
+    small_ent *sm = malloc(sizeof(small_ent) * (size_t)nr);
+    for (;;) {
+        int ns = 0;
+        for (int r = 0; r < nr; r++)
+            if (R[r].alive && R[r].m.n < (R[r].line ? min_line : min_area) && R[r].nn) sm[ns].n = (int)R[r].m.n, sm[ns].d = 0, sm[ns++].id = r;
+        if (!ns) break;
+        qsort(sm, (size_t)ns, sizeof(small_ent), cmp_small);
+        for (int k = 0; k < ns; k++) {
+            int r = sm[k].id;
+            if (!R[r].alive || R[r].m.n >= (R[r].line ? min_line : min_area) || !R[r].nn) continue;
+            /* the nearest colour among neighbours of its own kind (line or not), else any */
+            int best = -1, bsame = 0;
+            float bd = 0;
+            for (int i = 0; i < R[r].nn; i++) {
+                int c = R[r].nb[i].id, same = R[c].line == R[r].line;
+                float d = reg_d2(&R[r], &R[c]);
+                if (best < 0 || same > bsame || (same == bsame && (d < bd || (d == bd && c < best)))) best = c, bd = d, bsame = same;
+            }
+            reg_merge(R, par, r, best, nlin);
+        }
+    }
+    free(sm);
+    /* Ward */
+    heap H = {0};
+    float dmax2 = dmax * dmax;
+    for (int a = 0; a < nr; a++)
+        if (R[a].alive)
+            for (int i = 0; i < R[a].nn; i++)
+                if (R[a].nb[i].id > a) push_pair(&H, R, a, R[a].nb[i].id, dmax2, nlin);
+    while (H.n) {
+        hent e = heap_pop(&H);
+        if (!R[e.a].alive || !R[e.b].alive || R[e.a].ver != e.va || R[e.b].ver != e.vb) continue;
+        if (e.cost > ward_max) break;
+        int s = reg_merge(R, par, e.a, e.b, nlin);
+        for (int i = 0; i < R[s].nn; i++) push_pair(&H, R, s, R[s].nb[i].id, dmax2, nlin);
+    }
+    free(H.e);
+    /* compact ids in raster order */
+    int *fin = malloc(sizeof(int) * (size_t)nr), nf = 0;
+    for (int r = 0; r < nr; r++) fin[r] = -1;
+    for (size_t i = 0; i < np; i++) {
+        int r = uf_find(par, cmp[i]);
+        if (fin[r] < 0) fin[r] = nf++;
+        lbl[i] = fin[r];
+    }
+    for (int r = 0; r < nr; r++) free(R[r].nb);
+    free(R), free(par), free(fin), free(id), free(cmp);
+    return nf;
+}
+
+/* ---------------------------------------------------------------- outlines */
+
+typedef struct {
+    double x, y;
+} pt;
+
+typedef struct {
+    pt *p;
+    int n, cap;
+} ptv;
+
+static void pv_push(ptv *v, double x, double y) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 256;
+        v->p = realloc(v->p, sizeof(pt) * (size_t)v->cap);
+    }
+    v->p[v->n].x = x;
+    v->p[v->n++].y = y;
+}
+
+/* the outer crack outline of a 4-connected mask (mw x mh, one empty pixel of padding all
+ * round), clockwise on screen, from the top-left corner of the first pixel in raster order.
+ * Vertices go to v (one per unit step), offset by (ox, oy). */
+static void trace_outline(const uint8_t *m, int mw, int mh, int ox, int oy, ptv *v) {
+    int sx = -1, sy = -1;
+    for (int y = 0; y < mh && sx < 0; y++)
+        for (int x = 0; x < mw; x++)
+            if (m[(size_t)y * mw + x]) {
+                sx = x, sy = y;
+                break;
+            }
+    v->n = 0;
+    if (sx < 0) return;
+    static const int DX[4] = {1, 0, -1, 0}, DY[4] = {0, 1, 0, -1};
+    /* the pixel ahead-left and ahead-right of a vertex, per direction (E S W N) */
+    static const int ALX[4] = {0, 0, -1, -1}, ALY[4] = {-1, 0, 0, -1};
+    static const int ARX[4] = {0, -1, -1, 0}, ARY[4] = {0, 0, -1, -1};
+    int vx = sx, vy = sy, d = 0;
+    do {
+        pv_push(v, vx + ox, vy + oy);
+        vx += DX[d], vy += DY[d];
+        int ax = vx + ALX[d], ay = vy + ALY[d], bx = vx + ARX[d], by = vy + ARY[d];
+        int fa = ax >= 0 && ay >= 0 && ax < mw && ay < mh && m[(size_t)ay * mw + ax];
+        int fb = bx >= 0 && by >= 0 && bx < mw && by < mh && m[(size_t)by * mw + bx];
+        if (!fb) d = (d + 1) & 3;
+        else if (fa) d = (d + 3) & 3;
+    } while (!(vx == sx && vy == sy && d == 0));
+}
+
+/* ---------------------------------------------------------------- curve fitting */
+
+typedef struct {
+    pt p[4];
+    int line;
+} bez;
+
+typedef struct {
+    bez *b;
+    int n, cap;
+} bezv;
+
+static void bv_push(bezv *v, const pt *p, int line) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 64;
+        v->b = realloc(v->b, sizeof(bez) * (size_t)v->cap);
+    }
+    for (int i = 0; i < 4; i++) v->b[v->n].p[i] = p[i];
+    v->b[v->n++].line = line;
+}
+
+static pt P(double x, double y) {
+    pt r;
+    r.x = x, r.y = y;
+    return r;
+}
+static pt padd(pt a, pt b) { return P(a.x + b.x, a.y + b.y); }
+static pt psub(pt a, pt b) { return P(a.x - b.x, a.y - b.y); }
+static pt pmul(pt a, double s) { return P(a.x * s, a.y * s); }
+static double pdot(pt a, pt b) { return a.x * b.x + a.y * b.y; }
+static double plen(pt a) { return sqrt(a.x * a.x + a.y * a.y); }
+static pt pnorm(pt a) {
+    double l = plen(a);
+    return l > 1e-12 ? pmul(a, 1 / l) : P(0, 0);
+}
+
+static pt bez_at(const pt *b, double t) {
+    double s = 1 - t;
+    double b0 = s * s * s, b1 = 3 * t * s * s, b2 = 3 * t * t * s, b3 = t * t * t;
+    return P(b[0].x * b0 + b[1].x * b1 + b[2].x * b2 + b[3].x * b3, b[0].y * b0 + b[1].y * b1 + b[2].y * b2 + b[3].y * b3);
+}
+
+static void gen_bezier(const pt *d, int first, int last, const double *u, pt t1, pt t2, pt *bz) {
+    int n = last - first + 1;
+    double c00 = 0, c01 = 0, c11 = 0, x0 = 0, x1 = 0;
+    pt p0 = d[first], p3 = d[last];
+    for (int i = 0; i < n; i++) {
+        double t = u[i], s = 1 - t;
+        double b0 = s * s * s, b1 = 3 * t * s * s, b2 = 3 * t * t * s, b3 = t * t * t;
+        pt a0 = pmul(t1, b1), a1 = pmul(t2, b2);
+        c00 += pdot(a0, a0);
+        c01 += pdot(a0, a1);
+        c11 += pdot(a1, a1);
+        pt tmp = psub(d[first + i], padd(pmul(p0, b0 + b1), pmul(p3, b2 + b3)));
+        x0 += pdot(a0, tmp);
+        x1 += pdot(a1, tmp);
+    }
+    double det = c00 * c11 - c01 * c01;
+    double al = det != 0 ? (x0 * c11 - x1 * c01) / det : 0, ar = det != 0 ? (c00 * x1 - c01 * x0) / det : 0;
+    double seg = plen(psub(p3, p0)), eps = 1e-6 * seg;
+    if (al < eps || ar < eps || al > 2 * seg + 1 || ar > 2 * seg + 1) al = ar = seg / 3;
+    bz[0] = p0;
+    bz[1] = padd(p0, pmul(t1, al));
+    bz[2] = padd(p3, pmul(t2, ar));
+    bz[3] = p3;
+}
+
+static double max_err(const pt *d, int first, int last, const pt *bz, const double *u, int *split) {
+    double mx = 0;
+    int n = last - first + 1;
+    *split = first + n / 2;
+    for (int i = 1; i < n - 1; i++) {
+        pt q = bez_at(bz, u[i]);
+        pt e = psub(q, d[first + i]);
+        double dd = pdot(e, e);
+        if (dd > mx) mx = dd, *split = first + i;
+    }
+    return mx;
+}
+
+static void reparam(const pt *d, int first, int last, double *u, const pt *bz) {
+    int n = last - first + 1;
+    pt q1[3], q2[2];
+    for (int i = 0; i < 3; i++) q1[i] = pmul(psub(bz[i + 1], bz[i]), 3);
+    for (int i = 0; i < 2; i++) q2[i] = pmul(psub(q1[i + 1], q1[i]), 2);
+    for (int i = 0; i < n; i++) {
+        double t = u[i], s = 1 - t;
+        pt q = bez_at(bz, t);
+        pt qd = P(q1[0].x * s * s + q1[1].x * 2 * s * t + q1[2].x * t * t, q1[0].y * s * s + q1[1].y * 2 * s * t + q1[2].y * t * t);
+        pt qdd = P(q2[0].x * s + q2[1].x * t, q2[0].y * s + q2[1].y * t);
+        pt e = psub(q, d[first + i]);
+        double num = pdot(e, qd), den = pdot(qd, qd) + pdot(e, qdd);
+        if (den != 0) {
+            double nt = t - num / den;
+            u[i] = nt < 0 ? 0 : nt > 1 ? 1 : nt;
+        }
+    }
+}
+
+static pt tangent_at(const pt *d, int first, int last, int i, int dir) {
+    /* a tangent from up to three points along, pointing toward increasing (dir 1) or
+     * decreasing (dir -1) index, kept inside [first, last] */
+    int k = 3;
+    if (dir > 0) {
+        if (i + k > last) k = last - i;
+        return pnorm(psub(d[i + k], d[i]));
+    }
+    if (i - k < first) k = i - first;
+    return pnorm(psub(d[i - k], d[i]));
+}
+
+static void fit_cubic(const pt *d, int first, int last, pt t1, pt t2, double err2, bezv *out, double *u, int depth) {
+    int n = last - first + 1;
+    if (n <= 2 || depth > 40) {
+        double dist = plen(psub(d[last], d[first])) / 3;
+        pt bz[4] = {d[first], padd(d[first], pmul(t1, dist)), padd(d[last], pmul(t2, dist)), d[last]};
+        bv_push(out, bz, 0);
+        return;
+    }
+    u[0] = 0;
+    for (int i = 1; i < n; i++) u[i] = u[i - 1] + plen(psub(d[first + i], d[first + i - 1]));
+    double tot = u[n - 1];
+    for (int i = 1; i < n; i++) u[i] = tot > 0 ? u[i] / tot : (double)i / (n - 1);
+    pt bz[4];
+    gen_bezier(d, first, last, u, t1, t2, bz);
+    int split;
+    double e = max_err(d, first, last, bz, u, &split);
+    if (e < err2) {
+        bv_push(out, bz, 0);
+        return;
+    }
+    if (e < err2 * 16) {
+        for (int it = 0; it < 6; it++) {
+            reparam(d, first, last, u, bz);
+            gen_bezier(d, first, last, u, t1, t2, bz);
+            e = max_err(d, first, last, bz, u, &split);
+            if (e < err2) {
+                bv_push(out, bz, 0);
+                return;
+            }
+        }
+    }
+    if (split <= first) split = first + 1;
+    if (split >= last) split = last - 1;
+    int k = 2;
+    if (split - k < first) k = split - first;
+    if (split + k > last) k = last - split;
+    pt tc = pnorm(psub(d[split - k], d[split + k]));
+    if (plen(tc) == 0) tc = pnorm(psub(d[split - 1], d[split + 1]));
+    fit_cubic(d, first, split, t1, tc, err2, out, u, depth + 1);
+    fit_cubic(d, split, last, pmul(tc, -1), t2, err2, out, u, depth + 1);
+}
+
+/* Beziers through a closed or open run of points. Pinned points (pin != 0) stay put and end
+ * the spans; the free ones get corners where the run turns more than about 63 degrees at a
+ * three-step scale, binomial smoothing between pins, and Schneider fits within tol pixels.
+ * Nearly straight curves become lines. An open run pins its two ends. */
+static void fit_points(const pt *q, uint8_t *pin, int nq, int closed, int passes, double tol, bezv *out) {
+    out->n = 0;
+    if (nq < 2) return;
+    if (!closed) pin[0] = pin[nq - 1] = 1;
+    pt *s = malloc(sizeof(pt) * (size_t)nq), *t = malloc(sizeof(pt) * (size_t)nq);
+    int k = nq >= 24 ? 3 : nq >= 12 ? 2 : 1;
+    double *cs = malloc(sizeof(double) * (size_t)nq);
+    for (int i = 0; i < nq; i++) {
+        cs[i] = 1;
+        if (!closed && (i - k < 0 || i + k >= nq)) continue;
+        pt a = psub(q[i], q[(i - k + nq) % nq]), b = psub(q[(i + k) % nq], q[i]);
+        double la = plen(a), lb = plen(b);
+        if (la > 0 && lb > 0) cs[i] = pdot(a, b) / (la * lb);
+    }
+    for (int i = 0; i < nq; i++) {
+        if (pin[i] || cs[i] > 0.45) continue; /* turns more than about 63 degrees */
+        int best = 1;
+        for (int j = -k; j <= k && best; j++) {
+            int r = i + j;
+            if (closed) r = (r + nq) % nq;
+            else if (r < 0 || r >= nq) continue;
+            if (j && (cs[r] < cs[i] || (cs[r] == cs[i] && r < i))) best = 0;
+        }
+        if (best) pin[i] = 2;
+    }
+    memcpy(s, q, sizeof(pt) * (size_t)nq);
+    for (int it = 0; it < passes; it++) {
+        for (int i = 0; i < nq; i++) {
+            if (pin[i]) {
+                t[i] = s[i];
+                continue;
+            }
+            pt a = s[(i - 1 + nq) % nq], b = s[(i + 1) % nq];
+            t[i] = P(s[i].x * 0.5 + (a.x + b.x) * 0.25, s[i].y * 0.5 + (a.y + b.y) * 0.25);
+        }
+        memcpy(s, t, sizeof(pt) * (size_t)nq);
+    }
+    int first_c = -1;
+    for (int i = 0; i < nq && first_c < 0; i++)
+        if (pin[i]) first_c = i;
+    double err2 = tol * tol;
+    double *u = malloc(sizeof(double) * (size_t)(nq + 2));
+    pt *d = malloc(sizeof(pt) * (size_t)(nq + 2));
+    if (first_c < 0) {
+        /* a closed smooth loop */
+        for (int i = 0; i < nq; i++) d[i] = s[i];
+        d[nq] = s[0];
+        pt t1 = pnorm(psub(s[1 % nq], s[nq - 1]));
+        fit_cubic(d, 0, nq, t1, pmul(t1, -1), err2, out, u, 0);
+    } else {
+        int i = first_c;
+        do {
+            int dn = 0, j = (i + 1) % nq;
+            d[dn++] = s[i];
+            while (!pin[j]) {
+                d[dn++] = s[j];
+                j = (j + 1) % nq;
+            }
+            d[dn++] = s[j];
+            if (dn == 2) {
+                pt bz[4] = {d[0], d[0], d[1], d[1]};
+                bv_push(out, bz, 1);
+            } else {
+                pt t1 = tangent_at(d, 0, dn - 1, 0, 1), t2 = tangent_at(d, 0, dn - 1, dn - 1, -1);
+                fit_cubic(d, 0, dn - 1, t1, t2, err2, out, u, 0);
+            }
+            i = j;
+        } while (i != first_c && (closed || i != nq - 1));
+    }
+    for (int b = 0; b < out->n; b++) {
+        bez *z = &out->b[b];
+        if (z->line) continue;
+        pt c = psub(z->p[3], z->p[0]);
+        double l = plen(c);
+        if (l < 1e-9) continue;
+        double d1 = fabs((z->p[1].x - z->p[0].x) * c.y - (z->p[1].y - z->p[0].y) * c.x) / l;
+        double d2 = fabs((z->p[2].x - z->p[0].x) * c.y - (z->p[2].y - z->p[0].y) * c.x) / l;
+        double t1 = pdot(psub(z->p[1], z->p[0]), c) / (l * l), t2 = pdot(psub(z->p[2], z->p[0]), c) / (l * l);
+        if (d1 < 0.08 && d2 < 0.08 && t1 >= 0 && t1 <= 1 && t2 >= 0 && t2 <= 1) z->line = 1;
+    }
+    free(s), free(t), free(cs), free(u), free(d);
+}
+
+/* the outline from crack vertices to Beziers. Inside the picture each crack step gives its
+ * midpoint; a run along the picture's edge keeps its exact vertices (where it meets the edge,
+ * and the picture's corners) pinned, so the outline hugs the frame. Corners where the outline
+ * turns hard at a three-step scale; binomial smoothing between pinned points; Schneider fits
+ * within tol pixels; nearly straight curves become lines. */
+static int on_edge(pt a, pt b, int W, int H) {
+    return (a.x == b.x && (a.x == 0 || a.x == W)) || (a.y == b.y && (a.y == 0 || a.y == H));
+}
+
+static void fit_outline(const ptv *v, int W, int H, int passes, double tol, bezv *out) {
+    int n = v->n;
+    out->n = 0;
+    if (n < 4) return;
+    int cap = 2 * n + 4;
+    pt *q = malloc(sizeof(pt) * (size_t)cap);
+    uint8_t *pin = calloc((size_t)cap, 1);
+    int nq = 0;
+    for (int i = 0; i < n; i++) {
+        pt a = v->p[i], b = v->p[(i + 1) % n];
+        if (!on_edge(a, b, W, H)) {
+            q[nq] = P((a.x + b.x) / 2, (a.y + b.y) / 2);
+            pin[nq++] = 0;
+            continue;
+        }
+        pt pa = v->p[(i - 1 + n) % n], nb = v->p[(i + 2) % n];
+        int prev_edge = on_edge(pa, a, W, H), next_edge = on_edge(b, nb, W, H);
+        if (!prev_edge) q[nq] = a, pin[nq++] = 1; /* the outline meets the frame */
+        if (!next_edge) q[nq] = b, pin[nq++] = 1; /* and leaves it */
+        else if ((b.x - a.x) != (nb.x - b.x) || (b.y - a.y) != (nb.y - b.y)) q[nq] = b, pin[nq++] = 1; /* a corner of the frame */
+    }
+    fit_points(q, pin, nq, 1, passes, tol, out);
+    free(q), free(pin);
+}
+
+/* ---------------------------------------------------------------- line art */
+
+typedef struct {
+    int *p;
+    int n, cap;
+} ivec;
+
+static void iv_push(ivec *v, int x) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 64;
+        v->p = realloc(v->p, sizeof(int) * (size_t)v->cap);
+    }
+    v->p[v->n++] = x;
+}
+
+static const int NX[8] = {0, 1, 1, 1, 0, -1, -1, -1}, NY[8] = {-1, -1, 0, 1, 1, 1, 0, -1}; /* N NE E SE S SW W NW */
+
+/* the paper's level under each pixel: the brightest L* within r, then a box mean over r */
+static void paper_level(const float *lab, int w, int h, int r, float *bg, float *tmp) {
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float m = -1;
+            for (int k = -r; k <= r; k++) {
+                int xx = x + k;
+                if (xx >= 0 && xx < w && lab[3 * ((size_t)y * w + xx)] > m) m = lab[3 * ((size_t)y * w + xx)];
+            }
+            tmp[(size_t)y * w + x] = m;
+        }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float m = -1;
+            for (int k = -r; k <= r; k++) {
+                int yy = y + k;
+                if (yy >= 0 && yy < h && tmp[(size_t)yy * w + x] > m) m = tmp[(size_t)yy * w + x];
+            }
+            bg[(size_t)y * w + x] = m;
+        }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float s = 0;
+            int c = 0;
+            for (int k = -r; k <= r; k++) {
+                int xx = x + k;
+                if (xx >= 0 && xx < w) s += bg[(size_t)y * w + xx], c++;
+            }
+            tmp[(size_t)y * w + x] = s / (float)c;
+        }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float s = 0;
+            int c = 0;
+            for (int k = -r; k <= r; k++) {
+                int yy = y + k;
+                if (yy >= 0 && yy < h) s += tmp[(size_t)yy * w + x], c++;
+            }
+            bg[(size_t)y * w + x] = s / (float)c;
+        }
+}
+
+static int sk_at(const uint8_t *m, int w, int h, int x, int y) { return x >= 0 && y >= 0 && x < w && y < h && m[(size_t)y * w + x]; }
+
+/* Zhang-Suen thinning, then a raster sweep that drops every remaining pixel whose removal keeps
+ * its neighbours 8-connected (Yokoi's connectivity number 1) and is not an end: one-pixel lines */
+static void thin(uint8_t *m, int w, int h) {
+    size_t np = (size_t)w * h;
+    uint8_t *del = calloc(np, 1);
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int sub = 0; sub < 2; sub++) {
+            memset(del, 0, np);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    if (!m[(size_t)y * w + x]) continue;
+                    int v[8], b = 0, a = 0;
+                    for (int k = 0; k < 8; k++) b += v[k] = sk_at(m, w, h, x + NX[k], y + NY[k]);
+                    if (b < 2 || b > 6) continue;
+                    for (int k = 0; k < 8; k++) a += !v[k] && v[(k + 1) & 7];
+                    if (a != 1) continue;
+                    /* v: 0 N(P2) 1 NE 2 E(P4) 3 SE 4 S(P6) 5 SW 6 W(P8) 7 NW */
+                    if (!sub && ((v[0] && v[2] && v[4]) || (v[2] && v[4] && v[6]))) continue;
+                    if (sub && ((v[0] && v[2] && v[6]) || (v[0] && v[4] && v[6]))) continue;
+                    del[(size_t)y * w + x] = 1;
+                }
+            for (size_t i = 0; i < np; i++)
+                if (del[i]) m[i] = 0, changed = 1;
+        }
+    }
+    free(del);
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                if (!m[(size_t)y * w + x]) continue;
+                int v[9], b = 0;
+                /* Yokoi order: E NE N NW W SW S SE */
+                static const int YX[8] = {1, 1, 0, -1, -1, -1, 0, 1}, YY[8] = {0, -1, -1, -1, 0, 1, 1, 1};
+                for (int k = 0; k < 8; k++) b += v[k] = sk_at(m, w, h, x + YX[k], y + YY[k]);
+                v[8] = v[0];
+                if (b < 2) continue;
+                int n8 = 0;
+                for (int k = 0; k < 8; k += 2) n8 += (1 - v[k]) - (1 - v[k]) * (1 - v[k + 1]) * (1 - v[(k + 2) & 7]);
+                if (n8 != 1) continue;
+                m[(size_t)y * w + x] = 0;
+                changed = 1;
+            }
+    }
+}
+
+static int sk_deg(const uint8_t *sk, int w, int h, int x, int y) {
+    int d = 0;
+    for (int k = 0; k < 8; k++) d += sk_at(sk, w, h, x + NX[k], y + NY[k]);
+    return d;
+}
+
+/* the skeleton's strokes: runs of two-neighbour pixels between ends and junctions, and closed
+ * loops. Each stroke is a list of pixel indices; a closed one is flagged in cl. */
+static int sk_strokes(const uint8_t *sk, int w, int h, ivec **out, uint8_t **cl) {
+    size_t np = (size_t)w * h;
+    uint8_t *deg = calloc(np, 1), *vis = calloc(np, 1);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (sk[(size_t)y * w + x]) deg[(size_t)y * w + x] = (uint8_t)sk_deg(sk, w, h, x, y);
+    int ns = 0, cap = 64;
+    ivec *S = calloc((size_t)cap, sizeof(ivec));
+    uint8_t *C = calloc((size_t)cap, 1);
+    for (int pass = 0; pass < 2; pass++)
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t i = (size_t)y * w + x;
+                if (!sk[i]) continue;
+                if (pass == 0 && deg[i] == 2) continue; /* first from the ends and junctions */
+                if (pass == 1 && (deg[i] != 2 || vis[i])) continue; /* then the loops left */
+                for (int k = 0; k < 8; k++) {
+                    int xx = x + NX[k], yy = y + NY[k];
+                    if (!sk_at(sk, w, h, xx, yy)) continue;
+                    size_t j = (size_t)yy * w + xx;
+                    if (ns == cap) {
+                        S = realloc(S, sizeof(ivec) * (size_t)(cap * 2));
+                        C = realloc(C, (size_t)(cap * 2));
+                        memset(S + cap, 0, sizeof(ivec) * (size_t)cap);
+                        memset(C + cap, 0, (size_t)cap);
+                        cap *= 2;
+                    }
+                    if (deg[j] != 2) {
+                        /* two nodes side by side: a stroke only when one of them is an end */
+                        if (pass == 0 && (deg[i] == 1 || deg[j] == 1) && j > i) {
+                            iv_push(&S[ns], (int)i);
+                            iv_push(&S[ns++], (int)j);
+                        }
+                        continue;
+                    }
+                    if (vis[j]) continue;
+                    ivec *v = &S[ns];
+                    iv_push(v, (int)i);
+                    if (pass == 1) vis[i] = 1;
+                    size_t prev = i, cur = j;
+                    for (;;) {
+                        iv_push(v, (int)cur);
+                        if (deg[cur] != 2) break;
+                        if (vis[cur]) {
+                            if (cur == i) C[ns] = 1;
+                            break;
+                        }
+                        vis[cur] = 1;
+                        int cx = (int)(cur % (size_t)w), cy = (int)(cur / (size_t)w);
+                        size_t nx = cur;
+                        for (int q = 0; q < 8; q++) {
+                            int ax = cx + NX[q], ay = cy + NY[q];
+                            if (!sk_at(sk, w, h, ax, ay)) continue;
+                            size_t a = (size_t)ay * w + ax;
+                            if (a != prev) {
+                                nx = a;
+                                break;
+                            }
+                        }
+                        if (nx == cur) break;
+                        prev = cur, cur = nx;
+                    }
+                    ns++;
+                    if (pass == 1) break; /* a loop is traced once, from its first pixel */
+                }
+            }
+    free(deg), free(vis);
+    *out = S;
+    *cl = C;
+    return ns;
+}
+
+static double stroke_len(const ivec *v, int w) {
+    double l = 0;
+    for (int k = 1; k < v->n; k++) {
+        int a = v->p[k - 1], b = v->p[k];
+        int dx = a % w - b % w, dy = a / w - b / w;
+        l += dx && dy ? 1.41421356 : 1.0;
+    }
+    return l;
+}
+
+/* line art (pencil keys, inked drawings, manga pages): the ink is what is darker than the
+ * paper's local level (hysteresis: strong marks seed, faint ones that touch them join); it is
+ * thinned to centre lines, cut into strokes at ends and junctions (short spurs pruned), and each
+ * stroke is drawn once as a round-capped curve with the width and colour of the ink it covers. */
+static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, const b1u_ntrace_opts *o, b1u_ntrace_stats *st, size_t *len) {
+    size_t np = (size_t)w * h;
+    float *bg = malloc(sizeof(float) * np), *tmp = malloc(sizeof(float) * np);
+    uint8_t *ink = calloc(np, 1), *sk = malloc(np);
+    int *q = malloc(sizeof(int) * np), *own = malloc(sizeof(int) * np);
+    paper_level(lab, w, h, 6, bg, tmp);
+    float det = o->detail < 0 ? 0 : o->detail > 1 ? 1 : o->detail;
+    float hi = 22 - 12 * det, lo = 10 - 5 * det;
+    /* hysteresis */
+    int qn = 0;
+    for (size_t i = 0; i < np; i++)
+        if (bg[i] - lab[3 * i] > hi) ink[i] = 1, q[qn++] = (int)i;
+    for (int qi = 0; qi < qn; qi++) {
+        int i = q[qi], x = i % w, y = i / w;
+        for (int k = 0; k < 8; k++) {
+            int xx = x + NX[k], yy = y + NY[k];
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            size_t j = (size_t)yy * w + xx;
+            if (ink[j] || !(bg[j] - lab[3 * j] > lo)) continue;
+            ink[j] = 1;
+            q[qn++] = (int)j;
+        }
+    }
+    /* pinholes inside thick marks are ink; specks of fewer than 5 pixels are not */
+    {
+        int *lab4 = own;
+        for (size_t i = 0; i < np; i++) lab4[i] = -1;
+        for (size_t s0 = 0; s0 < np; s0++) {
+            if (lab4[s0] >= 0) continue;
+            int val = ink[s0], n = 0, edge = 0;
+            q[n++] = (int)s0;
+            lab4[s0] = (int)s0;
+            for (int qi = 0; qi < n; qi++) {
+                int i = q[qi], x = i % w, y = i / w;
+                if (x == 0 || y == 0 || x == w - 1 || y == h - 1) edge = 1;
+                for (int k = 0; k < 8; k++) {
+                    if (!val && (k & 1)) continue; /* paper 4-connected, ink 8-connected */
+                    int xx = x + NX[k], yy = y + NY[k];
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                    size_t j = (size_t)yy * w + xx;
+                    if (lab4[j] >= 0 || ink[j] != val) continue;
+                    lab4[j] = (int)s0;
+                    q[n++] = (int)j;
+                }
+            }
+            if ((!val && !edge && n <= 4) || (val && n < 5))
+                for (int qi = 0; qi < n; qi++) ink[q[qi]] = (uint8_t)!val;
+        }
+    }
+    memcpy(sk, ink, np);
+    thin(sk, w, h);
+    /* prune spurs: an end-to-junction stroke shorter than the ink is wide there */
+    ivec *S = NULL;
+    uint8_t *cl = NULL;
+    int ns = 0;
+    for (int round = 0; round < 3; round++) {
+        ns = sk_strokes(sk, w, h, &S, &cl);
+        int cut = 0;
+        for (int k = 0; k < ns; k++) {
+            ivec *v = &S[k];
+            if (v->n < 2 || cl[k]) continue;
+            int a = v->p[0], b = v->p[v->n - 1];
+            int da = sk_deg(sk, w, h, a % w, a / w), db = sk_deg(sk, w, h, b % w, b / w);
+            double l = stroke_len(v, w);
+            if ((da == 1) != (db == 1) && l < 4.5) {
+                for (int i = 0; i < v->n; i++) {
+                    int p = v->p[i];
+                    if (sk_deg(sk, w, h, p % w, p / w) < 3) sk[p] = 0;
+                }
+                cut = 1;
+            } else if (da == 1 && db == 1 && l < 2.5) {
+                for (int i = 0; i < v->n; i++) sk[v->p[i]] = 0;
+                cut = 1;
+            }
+        }
+        if (!cut || round == 2) break;
+        for (int k = 0; k < ns; k++) free(S[k].p);
+        free(S), free(cl);
+        thin(sk, w, h);
+    }
+    /* every ink pixel to its nearest centre-line pixel (breadth first through the ink) */
+    double *orgb = calloc(np * 3, sizeof(double)), *omass = calloc(np, sizeof(double));
+    int *ocnt = calloc(np, sizeof(int));
+    qn = 0;
+    for (size_t i = 0; i < np; i++) {
+        own[i] = -1;
+        if (sk[i]) own[i] = (int)i, q[qn++] = (int)i;
+    }
+    for (int qi = 0; qi < qn; qi++) {
+        int i = q[qi], x = i % w, y = i / w;
+        for (int k = 0; k < 8; k++) {
+            int xx = x + NX[k], yy = y + NY[k];
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            size_t j = (size_t)yy * w + xx;
+            if (!ink[j] || own[j] >= 0) continue;
+            own[j] = own[i];
+            q[qn++] = (int)j;
+        }
+    }
+    double paper[3] = {0, 0, 0}, pn = 0;
+    for (size_t i = 0; i < np; i++) {
+        if (own[i] >= 0) {
+            ocnt[own[i]]++;
+            if (bg[i] > lab[3 * i]) omass[own[i]] += bg[i] - lab[3 * i];
+            for (int c = 0; c < 3; c++) orgb[3 * (size_t)own[i] + c] += rgb[3 * i + c];
+        } else if (!ink[i]) {
+            for (int c = 0; c < 3; c++) paper[c] += rgb[3 * i + c];
+            pn++;
+        }
+    }
+    for (int c = 0; c < 3; c++) paper[c] = pn > 0 ? paper[c] / pn : 255;
+    sbuf sb = {0};
+    sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", w, h, w, h);
+    sb_printf(&sb, "<!-- traced by the B1U native tracer (no model): line art, %d strokes over the paper -->\n", ns);
+    sb_str(&sb, "<rect width=\"100%\" height=\"100%\" fill=\"");
+    put_hex(&sb, paper);
+    sb_str(&sb, "\"/>\n<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
+    double tol = o->tolerance > 0.05f ? o->tolerance : 0.05;
+    int passes = (int)(o->smooth + 0.5f), nstroke = 0, segs = 0;
+    bezv bv = {0};
+    int pcap = 0;
+    pt *pts = NULL;
+    uint8_t *pin = NULL;
+    for (int k = 0; k < ns; k++) {
+        ivec *v = &S[k];
+        if (v->n < 2) continue;
+        /* the ink a stroke covers (its pixels' darkness below the paper) drawn at the colour of
+         * its centre line, as wide as keeps that ink: dark core, same weight on the page */
+        double cnt = 0, mass = 0, core = 0, col[3] = {0, 0, 0};
+        int nc = v->n - (cl[k] ? 1 : 0);
+        for (int i = 0; i < nc; i++) {
+            int p = v->p[i];
+            cnt += ocnt[p];
+            mass += omass[p];
+            core += bg[p] - lab[3 * (size_t)p];
+            for (int c = 0; c < 3; c++) col[c] += rgb[3 * (size_t)p + c];
+        }
+        if (cnt <= 0) continue;
+        for (int c = 0; c < 3; c++) col[c] /= nc;
+        core /= nc;
+        double l = stroke_len(v, w), wd = cnt / (l + 1);
+        if (core > 1) {
+            double wm = mass / (core * (l + 1));
+            if (wm < wd) wd = wm;
+        }
+        if (wd < 0.6) wd = 0.6;
+        int nq = v->n - (cl[k] ? 1 : 0);
+        if (nq > pcap) {
+            pcap = nq;
+            pts = realloc(pts, sizeof(pt) * (size_t)pcap);
+            pin = realloc(pin, (size_t)pcap);
+        }
+        for (int i = 0; i < nq; i++) pts[i] = P(v->p[i] % w + 0.5, v->p[i] / w + 0.5), pin[i] = 0;
+        if (nq == 1) continue;
+        fit_points(pts, pin, nq, cl[k], passes, tol, &bv);
+        if (!bv.n) continue;
+        sb_str(&sb, "<path stroke=\"");
+        put_hex(&sb, col);
+        sb_str(&sb, "\" stroke-width=\"");
+        sb_num(&sb, wd);
+        sb_str(&sb, "\" d=\"M");
+        sb_num(&sb, bv.b[0].p[0].x);
+        sb_str(&sb, " ");
+        sb_num(&sb, bv.b[0].p[0].y);
+        char last = 'M';
+        for (int b = 0; b < bv.n; b++) {
+            bez *z = &bv.b[b];
+            if (z->line) {
+                if (cl[k] && b == bv.n - 1) break;
+                sb_str(&sb, last != 'L' ? "L" : " ");
+                last = 'L';
+                sb_num(&sb, z->p[3].x);
+                sb_str(&sb, " ");
+                sb_num(&sb, z->p[3].y);
+            } else {
+                sb_str(&sb, last != 'C' ? "C" : " ");
+                last = 'C';
+                for (int c = 1; c < 4; c++) {
+                    if (c > 1) sb_str(&sb, " ");
+                    sb_num(&sb, z->p[c].x);
+                    sb_str(&sb, " ");
+                    sb_num(&sb, z->p[c].y);
+                }
+            }
+            segs++;
+        }
+        if (cl[k]) sb_str(&sb, "Z");
+        sb_str(&sb, "\"/>\n");
+        nstroke++;
+    }
+    sb_str(&sb, "</g>\n</svg>\n");
+    if (st) {
+        st->mode = 2;
+        st->regions = 0;
+        st->paths = nstroke;
+        st->segments = segs;
+    }
+    for (int k = 0; k < ns; k++) free(S[k].p);
+    free(S), free(cl), free(pts), free(pin), free(bv.b);
+    free(bg), free(tmp), free(ink), free(sk), free(q), free(own), free(orgb), free(omass), free(ocnt);
+    if (len) *len = sb.n;
+    return sb.p;
+}
+
+/* is it line art? mostly paper (near the local paper level and nearly grey), with the ink
+ * a small share of the picture */
+static int looks_like_line_art(const float *lab, int w, int h) {
+    size_t np = (size_t)w * h, paper = 0, grey = 0;
+    float *bg = malloc(sizeof(float) * np), *tmp = malloc(sizeof(float) * np);
+    paper_level(lab, w, h, 6, bg, tmp);
+    for (size_t i = 0; i < np; i++) {
+        float c2 = lab[3 * i + 1] * lab[3 * i + 1] + lab[3 * i + 2] * lab[3 * i + 2];
+        if (c2 < 12 * 12) grey++;
+        if (bg[i] - lab[3 * i] < 6 && lab[3 * i] > 70) paper++;
+    }
+    free(bg), free(tmp);
+    return paper > np * 0.80 && grey > np * 0.85;
+}
+
+/* ---------------------------------------------------------------- the tracer */
+
+typedef struct {
+    int n, x0, y0, x1, y1, first;
+    moments all, in; /* sRGB moments of every pixel, and of the pixels inside (not on an edge) */
+    long filled;
+    int rank;
+} rinfo;
+
+/* a region's paint: its mean colour, or a linear gradient along the main direction of its
+ * shading when the plane fitted to its sRGB pixels changes by more than a few levels across
+ * it. SVG interpolates gradients in sRGB, so the straight line in sRGB is drawn as fitted. */
+
+static int cmp_dbl(const void *x, const void *y) {
+    double a = *(const double *)x, b = *(const double *)y;
+    return a < b ? -1 : a > b;
+}
+
+/* writes the gradient element (if any) and the fill attribute value into fill[] */
+static int region_paint(sbuf *sb, const rinfo *q, int X0, int Y0, int X1, int Y1, double nlin, int gid, char *fill, size_t fn) {
+    const moments *m = q->in.n >= 12 ? &q->in : &q->all;
+    double n = m->n, mean[3], bg[3][2];
+    for (int c = 0; c < 3; c++) mean[c] = m->s[c] / n;
+    sbuf hx = {0};
+    int lin = mom_plane(m, nlin, bg);
+    double gx = 0, gy = 0, sl[3] = {0, 0, 0}, t0 = 0, t1 = 0;
+    if (lin) {
+        /* the main direction of the shading: the top eigenvector of G'G */
+        double A = 0, B = 0, C = 0;
+        for (int c = 0; c < 3; c++) A += bg[c][0] * bg[c][0], B += bg[c][0] * bg[c][1], C += bg[c][1] * bg[c][1];
+        double hm = (A - C) / 2, disc = sqrt(hm * hm + B * B), lam = (A + C) / 2 + disc;
+        if (A >= C) gx = lam - C, gy = B;
+        else gx = B, gy = lam - A;
+        double l = sqrt(gx * gx + gy * gy);
+        if (l > 0) {
+            gx /= l, gy /= l;
+            /* refit each channel's slope along that direction */
+            double mx = m->sx / n, my = m->sy / n;
+            double suu = m->sxx - m->sx * mx, suv = m->sxy - m->sx * my, svv = m->syy - m->sy * my;
+            double vt = gx * gx * suu + 2 * gx * gy * suv + gy * gy * svv;
+            double ch = 0;
+            if (vt > 0) {
+                for (int c = 0; c < 3; c++) {
+                    double scu = m->sc[c][0] - m->s[c] * mx, scv = m->sc[c][1] - m->s[c] * my;
+                    sl[c] = (gx * scu + gy * scv) / vt;
+                }
+                /* the extent along it, over the drawn box */
+                double cx[4] = {X0, X1 + 1, X0, X1 + 1}, cy[4] = {Y0, Y0, Y1 + 1, Y1 + 1};
+                for (int k = 0; k < 4; k++) {
+                    double t = gx * (cx[k] - mx) + gy * (cy[k] - my);
+                    if (!k || t < t0) t0 = t;
+                    if (!k || t > t1) t1 = t;
+                }
+                /* the change across the region's own pixels (its spread along g) */
+                double sd = sqrt(vt / n);
+                for (int c = 0; c < 3; c++) {
+                    double d = fabs(sl[c]) * 4 * sd;
+                    if (d > ch) ch = d;
+                }
+            }
+            if (ch < 3 || !(t1 > t0)) lin = 0;
+            else {
+                /* stops at the ends, and where a channel reaches 0 or 255 between them */
+                double ts[16];
+                int nt = 0;
+                ts[nt++] = t0;
+                ts[nt++] = t1;
+                for (int c = 0; c < 3; c++)
+                    if (sl[c] != 0)
+                        for (int e = 0; e < 2; e++) {
+                            double t = ((e ? 255.0 : 0.0) - mean[c]) / sl[c];
+                            if (t > t0 && t < t1) ts[nt++] = t;
+                        }
+                qsort(ts, (size_t)nt, sizeof(double), cmp_dbl);
+                sb_printf(&hx, "<linearGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" x1=\"", gid);
+                sb_num(&hx, mx + gx * t0);
+                sb_str(&hx, "\" y1=\"");
+                sb_num(&hx, my + gy * t0);
+                sb_str(&hx, "\" x2=\"");
+                sb_num(&hx, mx + gx * t1);
+                sb_str(&hx, "\" y2=\"");
+                sb_num(&hx, my + gy * t1);
+                sb_str(&hx, "\">");
+                double prev = -1;
+                for (int k = 0; k < nt; k++) {
+                    double off = (ts[k] - t0) / (t1 - t0);
+                    off = floor(off * 10000 + 0.5) / 10000;
+                    if (off <= prev) continue;
+                    prev = off;
+                    double col[3];
+                    for (int c = 0; c < 3; c++) col[c] = mean[c] + sl[c] * ts[k];
+                    sb_printf(&hx, "<stop offset=\"%.4g\" stop-color=\"", off);
+                    put_hex(&hx, col);
+                    sb_str(&hx, "\"/>");
+                }
+                sb_str(&hx, "</linearGradient>\n");
+            }
+        } else
+            lin = 0;
+    }
+    if (lin) {
+        sb_put(sb, hx.p, hx.n);
+        snprintf(fill, fn, "url(#g%d)", gid);
+    } else {
+        sbuf c = {0};
+        put_hex(&c, mean);
+        snprintf(fill, fn, "%s", c.p);
+        free(c.p);
+    }
+    free(hx.p);
+    return lin;
+}
+
+typedef struct {
+    long filled;
+    int first, id;
+} oent;
+
+/* drawing order: the largest filled area first, then the first pixel in raster order */
+static int cmp_order(const void *x, const void *y) {
+    const oent *a = x, *b = y;
+    if (a->filled != b->filled) return a->filled > b->filled ? -1 : 1;
+    return a->first < b->first ? -1 : a->first > b->first;
+}
+
+void b1u_ntrace_defaults(b1u_ntrace_opts *o) {
+    memset(o, 0, sizeof *o);
+    o->mode = 0;
+    o->detail = 0.5f;
+    o->tolerance = 0.6f;
+    o->smooth = 4;
+}
+
+/* fill the holes of mask m (mw x mh, padded): the empty pixels 8-connected to the padding are
+ * outside, every other one is set to v. Returns the count set. stack holds mw*mh ints. */
+static long fill_holes(uint8_t *m, int mw, int mh, int *stack, uint8_t v) {
+    size_t np = (size_t)mw * mh;
+    /* mark outside with 255 */
+    int sp = 0;
+    m[0] = 255;
+    stack[sp++] = 0;
+    while (sp) {
+        int i = stack[--sp], x = i % mw, y = i / mw;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                int xx = x + dx, yy = y + dy;
+                if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= mw || yy >= mh) continue;
+                int j = yy * mw + xx;
+                if (m[j]) continue;
+                m[j] = 255;
+                stack[sp++] = j;
+            }
+    }
+    long cnt = 0;
+    for (size_t i = 0; i < np; i++) {
+        if (m[i] == 255) m[i] = 0;
+        else if (!m[i]) {
+            m[i] = v;
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+char *b1u_ntrace(const uint8_t *rgba, int w, int h, const b1u_ntrace_opts *opt, size_t *len, b1u_ntrace_stats *st) {
+    b1u_ntrace_opts o;
+    if (opt) o = *opt;
+    else b1u_ntrace_defaults(&o);
+    if (st) memset(st, 0, sizeof *st);
+    if (len) *len = 0;
+    if (w <= 0 || h <= 0 || (size_t)w * h > (size_t)1 << 28) return NULL;
+    size_t np = (size_t)w * h;
+    labtab *T = malloc(sizeof(labtab));
+    float *lab = malloc(sizeof(float) * 3 * np), *tmp = malloc(sizeof(float) * 3 * np);
+    uint8_t *rgb = malloc(3 * np);
+    int *lbl = malloc(sizeof(int) * np);
+    if (!T || !lab || !tmp || !rgb || !lbl) {
+        free(T), free(lab), free(tmp), free(rgb), free(lbl);
+        return NULL;
+    }
+    labtab_init(T);
+    /* over white where transparent */
+    for (size_t i = 0; i < np; i++) {
+        int a = rgba[4 * i + 3];
+        for (int c = 0; c < 3; c++) rgb[3 * i + c] = (uint8_t)((rgba[4 * i + c] * a + 255 * (255 - a) + 127) / 255);
+        to_lab(T, rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2], lab + 3 * i);
+    }
+    int mode = o.mode;
+    if (mode == 0) mode = looks_like_line_art(lab, w, h) ? 2 : 1;
+    if (mode == 2) {
+        char *r = trace_lines(rgb, lab, w, h, &o, st, len);
+        free(T), free(lab), free(tmp), free(rgb), free(lbl);
+        return r;
+    }
+    /* clean */
+    uint8_t *ln = malloc(np);
+    dark_lines(lab, w, h, 8.0f, ln);
+    bilateral(lab, tmp, w, h, 14.0f, ln);
+    bilateral(tmp, lab, w, h, 10.0f, ln);
+    /* cut: zones, then speckles and the Ward merge; detail 0.5 allows a merge to add about
+     * area/200 squared L*a*b* units of error, detail 0 about twice that, detail 1 a third */
+    float det = o.detail < 0 ? 0 : o.detail > 1 ? 1 : o.detail;
+    double area = (double)np, f = (1.6 - det) * (1.6 - det) / 1.21;
+    int min_area = (int)(area / 20000.0 * (1.6 - det) + 6), min_line = 6;
+    double ward_max = area / 200.0 * f, nlin = 24;
+    flat_zones(lab, w, h, 4.0f, ln, lbl);
+    int nreg = merge_regions(lab, ln, w, h, lbl, min_area, min_line, ward_max, 22.0f, nlin);
+    /* region facts */
+    rinfo *ri = calloc((size_t)nreg, sizeof(rinfo));
+    for (int r = 0; r < nreg; r++) {
+        ri[r].x0 = w, ri[r].y0 = h, ri[r].x1 = -1, ri[r].y1 = -1, ri[r].first = -1;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            rinfo *r = &ri[lbl[i]];
+            if (r->first < 0) r->first = (int)i;
+            r->n++;
+            if (x < r->x0) r->x0 = x;
+            if (x > r->x1) r->x1 = x;
+            if (y < r->y0) r->y0 = y;
+            if (y > r->y1) r->y1 = y;
+            float cf[3] = {rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]};
+            mom_pixel(&r->all, x, y, cf);
+            int in = x > 0 && y > 0 && x + 1 < w && y + 1 < h && lbl[i - 1] == lbl[i] && lbl[i + 1] == lbl[i] && lbl[i - (size_t)w] == lbl[i] &&
+                     lbl[i + (size_t)w] == lbl[i];
+            if (in) {
+                mom_pixel(&r->in, x, y, cf);
+            }
+        }
+    /* filled areas, then the order: largest first */
+    const int D = 2;
+    int bw = w + 2 * D + 2, bh = h + 2 * D + 2;
+    uint8_t *m = malloc((size_t)bw * bh), *m2 = malloc((size_t)bw * bh);
+    int *stack = malloc(sizeof(int) * (size_t)bw * bh * 1 + 16);
+    for (int r = 0; r < nreg; r++) {
+        rinfo *q = &ri[r];
+        int mw = q->x1 - q->x0 + 3, mh = q->y1 - q->y0 + 3;
+        memset(m, 0, (size_t)mw * mh);
+        for (int y = q->y0; y <= q->y1; y++)
+            for (int x = q->x0; x <= q->x1; x++)
+                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - q->y0 + 1) * mw + (x - q->x0 + 1)] = 1;
+        q->filled = q->n + fill_holes(m, mw, mh, stack, 1);
+    }
+    int *ord = malloc(sizeof(int) * (size_t)nreg);
+    oent *oe = malloc(sizeof(oent) * (size_t)nreg);
+    for (int r = 0; r < nreg; r++) oe[r].filled = ri[r].filled, oe[r].first = ri[r].first, oe[r].id = r;
+    qsort(oe, (size_t)nreg, sizeof(oent), cmp_order);
+    for (int i = 0; i < nreg; i++) ord[i] = oe[i].id, ri[oe[i].id].rank = i;
+    free(oe);
+    /* trace and fit, in drawing order */
+    sbuf sb = {0};
+    sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", w, h, w, h);
+    sb_printf(&sb, "<!-- traced by the B1U native tracer (no model): %d colour regions, stacked largest first -->\n", nreg);
+    ptv v = {0};
+    bezv bv = {0};
+    int paths = 0, segs = 0, ngrad = 0;
+    double tol = o.tolerance > 0.05f ? o.tolerance : 0.05;
+    int passes = (int)(o.smooth + 0.5f);
+    for (int oi = 0; oi < nreg; oi++) {
+        int r = ord[oi];
+        rinfo *q = &ri[r];
+        int X0 = q->x0 - D, Y0 = q->y0 - D, X1 = q->x1 + D, Y1 = q->y1 + D;
+        if (X0 < 0) X0 = 0;
+        if (Y0 < 0) Y0 = 0;
+        if (X1 > w - 1) X1 = w - 1;
+        if (Y1 > h - 1) Y1 = h - 1;
+        int mw = X1 - X0 + 3, mh = Y1 - Y0 + 3;
+        memset(m, 0, (size_t)mw * mh);
+        for (int y = Y0; y <= Y1; y++)
+            for (int x = X0; x <= X1; x++)
+                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - Y0 + 1) * mw + (x - X0 + 1)] = 1;
+        /* grow under the regions drawn later, a pixel per step through 4-neighbours */
+        for (int step = 0; step < D; step++) {
+            memcpy(m2, m, (size_t)mw * mh);
+            for (int y = Y0; y <= Y1; y++)
+                for (int x = X0; x <= X1; x++) {
+                    size_t li = (size_t)(y - Y0 + 1) * mw + (x - X0 + 1);
+                    if (m[li]) continue;
+                    if (ri[lbl[(size_t)y * w + x]].rank <= q->rank) continue;
+                    if (m[li - 1] || m[li + 1] || m[li - (size_t)mw] || m[li + (size_t)mw]) m2[li] = 1;
+                }
+            memcpy(m, m2, (size_t)mw * mh);
+        }
+        fill_holes(m, mw, mh, stack, 1);
+        trace_outline(m, mw, mh, X0 - 1, Y0 - 1, &v);
+        if (v.n < 4) continue;
+        fit_outline(&v, w, h, passes, tol, &bv);
+        if (!bv.n) continue;
+        char fill[32];
+        ngrad += region_paint(&sb, q, X0, Y0, X1, Y1, nlin, ngrad, fill, sizeof fill);
+        sb_printf(&sb, "<path fill=\"%s\" d=\"M", fill);
+        sb_num(&sb, bv.b[0].p[0].x);
+        sb_str(&sb, " ");
+        sb_num(&sb, bv.b[0].p[0].y);
+        char last = 'M';
+        for (int b = 0; b < bv.n; b++) {
+            bez *z = &bv.b[b];
+            if (z->line) {
+                if (b == bv.n - 1) break; /* Z closes it */
+                if (last != 'L') sb_str(&sb, "L");
+                else sb_str(&sb, " ");
+                last = 'L';
+                sb_num(&sb, z->p[3].x);
+                sb_str(&sb, " ");
+                sb_num(&sb, z->p[3].y);
+            } else {
+                if (last != 'C') sb_str(&sb, "C");
+                else sb_str(&sb, " ");
+                last = 'C';
+                for (int c = 1; c < 4; c++) {
+                    if (c > 1) sb_str(&sb, " ");
+                    sb_num(&sb, z->p[c].x);
+                    sb_str(&sb, " ");
+                    sb_num(&sb, z->p[c].y);
+                }
+            }
+            segs++;
+        }
+        sb_str(&sb, "Z\"/>\n");
+        paths++;
+    }
+    sb_str(&sb, "</svg>\n");
+    if (st) {
+        st->mode = 1;
+        st->regions = nreg;
+        st->paths = paths;
+        st->segments = segs;
+        st->gradients = ngrad;
+    }
+    free(v.p), free(bv.b);
+    free(m), free(m2), free(stack), free(ord), free(ri);
+    free(T), free(lab), free(tmp), free(rgb), free(lbl), free(ln);
+    if (len) *len = sb.n;
+    return sb.p;
+}

@@ -955,12 +955,31 @@ static int svg_preview(const char *svg, const char *png) {
 static int cmd_vectorize(int argc, char **argv) {
     b1u_trace_opts to;
     b1u_trace_defaults(&to);
-    const char *out = NULL, *ins[256];
+    b1u_ntrace_opts no;
+    b1u_ntrace_defaults(&no);
+    const char *out = NULL, *ins[256], *engine = "auto";
     int nin = 0, check = 0, png = 0, maxf = 0;
     float every = 1;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "--engine") && i + 1 < argc) {
+            engine = argv[++i];
+            if (strcmp(engine, "auto") && strcmp(engine, "native") && strcmp(engine, "model")) {
+                fprintf(stderr, "b1u vectorize: --engine is auto, native or model\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "auto")) no.mode = B1U_NTRACE_AUTO;
+            else if (!strcmp(m, "color") || !strcmp(m, "colour")) no.mode = B1U_NTRACE_COLOR;
+            else if (!strcmp(m, "line")) no.mode = B1U_NTRACE_LINE;
+            else {
+                fprintf(stderr, "b1u vectorize: --mode is auto, color or line\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--detail") && i + 1 < argc) no.detail = num("--detail", argv[++i], 0, 1);
+        else if (!strcmp(a, "--tolerance") && i + 1 < argc) no.tolerance = num("--tolerance", argv[++i], 0.05f, 10);
         else if (!strcmp(a, "--every") && i + 1 < argc) every = num("--every", argv[++i], 0.01f, 3600);
         else if (!strcmp(a, "--max") && i + 1 < argc) maxf = (int)num("--max", argv[++i], 1, 100000);
         else if (!strcmp(a, "--max-tokens") && i + 1 < argc) to.max_tokens = (int)num("--max-tokens", argv[++i], 16, 200000);
@@ -987,8 +1006,10 @@ static int cmd_vectorize(int argc, char **argv) {
         return rc ? 1 : 0;
     }
     if (!nin) {
-        fprintf(stderr, "b1u vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device auto|cpu|cuda]\n"
-                        "              [--threads n] [--model dir] [--png] [--keep-pad] [--no-cache] [--check]\n");
+        fprintf(stderr, "b1u vectorize <image|video|dir>... -o out.svg|dir [--engine auto|native|model] [--every s] [--max n] [--png]\n"
+                        "  native: [--mode auto|color|line] [--detail 0..1] [--tolerance px]\n"
+                        "  model:  [--max-tokens n] [--device auto|cpu|cuda] [--threads n] [--model dir] [--keep-pad] [--no-cache] [--check]\n"
+                        "  auto (the default) uses the model when --check passes, else the native tracer, and says so\n");
         return 2;
     }
     /* the jobs */
@@ -1060,25 +1081,57 @@ static int cmd_vectorize(int argc, char **argv) {
     if (!n) { fprintf(stderr, "b1u vectorize: no images found\n"); return 1; }
     b1u_trace_result *res = calloc((size_t)n, sizeof *res);
     double t0 = b1u_now_ms();
-    fprintf(stderr, "  tracing %d image%s with Unlimited-SVG (device %s, up to %d tokens each)\n", n, n > 1 ? "s" : "", to.device,
-            to.max_tokens);
-    b1u_trace_images(&to, (const char *const *)in, (const char *const *)op, n, res, err, sizeof err);
-    if (err[0]) fprintf(stderr, "b1u: %s\n", err);
+    int native = !strcmp(engine, "native");
+    if (!strcmp(engine, "auto")) {
+        char rep[4096];
+        native = b1u_trace_check(&to, rep, sizeof rep) != 0;
+        if (native)
+            fprintf(stderr, "  Unlimited-SVG is not ready on this machine (b1u vectorize --check says why);\n"
+                            "  tracing with the native tracer instead (--engine native: no model, deterministic)\n");
+    }
     int nok = 0;
-    for (int i = 0; i < n; i++) {
-        const b1u_trace_result *r = &res[i];
-        if (!r->ok) { fprintf(stderr, "  %s: FAILED: %s\n", in[i], r->error); continue; }
-        nok++;
-        fprintf(stderr, "  %s -> %s: %d shapes, %d gradients", in[i], op[i], r->info.shapes, r->info.gradients);
-        if (r->cached) fprintf(stderr, " (from the cache)");
-        else fprintf(stderr, "; %d tokens in %.0f s (%.1f s to the first, then %.1f/s)%s", r->tokens, (double)r->seconds,
-                     (double)r->prefill_seconds, (double)r->tokens_per_second, r->complete ? "" : r->repaired ? "; cut off at the token limit and closed" : "");
-        if (r->info.skipped) fprintf(stderr, "; not drawn natively: %s", r->info.skipped_names);
-        fprintf(stderr, "\n");
-        if (png) {
-            char pp[4096];
-            snprintf(pp, sizeof pp, "%.*s.png", (int)strlen(op[i]) - 4, op[i]);
-            if (!svg_preview(op[i], pp)) fprintf(stderr, "    preview %s\n", pp);
+    if (native) {
+        static const char *mname[3] = {"auto", "colour", "line art"};
+        fprintf(stderr, "  tracing %d image%s with the native tracer (mode %s, detail %g)\n", n, n > 1 ? "s" : "", mname[no.mode],
+                (double)no.detail);
+        for (int i = 0; i < n; i++) {
+            b1u_ntrace_stats ns;
+            double t1 = b1u_now_ms();
+            if (b1u_ntrace_file(in[i], op[i], &no, &ns, err, sizeof err)) {
+                fprintf(stderr, "  %s: FAILED: %s\n", in[i], err);
+                continue;
+            }
+            res[i].ok = 1;
+            nok++;
+            if (ns.mode == 2) fprintf(stderr, "  %s -> %s: line art, %d strokes", in[i], op[i], ns.paths);
+            else fprintf(stderr, "  %s -> %s: %d colour regions (%d shaded)", in[i], op[i], ns.regions, ns.gradients);
+            fprintf(stderr, ", %d segments in %.0f ms\n", ns.segments, b1u_now_ms() - t1);
+            if (png) {
+                char pp[4096];
+                snprintf(pp, sizeof pp, "%.*s.png", (int)strlen(op[i]) - 4, op[i]);
+                if (!svg_preview(op[i], pp)) fprintf(stderr, "    preview %s\n", pp);
+            }
+        }
+    } else {
+        fprintf(stderr, "  tracing %d image%s with Unlimited-SVG (device %s, up to %d tokens each)\n", n, n > 1 ? "s" : "", to.device,
+                to.max_tokens);
+        b1u_trace_images(&to, (const char *const *)in, (const char *const *)op, n, res, err, sizeof err);
+        if (err[0]) fprintf(stderr, "b1u: %s\n", err);
+        for (int i = 0; i < n; i++) {
+            const b1u_trace_result *r = &res[i];
+            if (!r->ok) { fprintf(stderr, "  %s: FAILED: %s\n", in[i], r->error); continue; }
+            nok++;
+            fprintf(stderr, "  %s -> %s: %d shapes, %d gradients", in[i], op[i], r->info.shapes, r->info.gradients);
+            if (r->cached) fprintf(stderr, " (from the cache)");
+            else fprintf(stderr, "; %d tokens in %.0f s (%.1f s to the first, then %.1f/s)%s", r->tokens, (double)r->seconds,
+                         (double)r->prefill_seconds, (double)r->tokens_per_second, r->complete ? "" : r->repaired ? "; cut off at the token limit and closed" : "");
+            if (r->info.skipped) fprintf(stderr, "; not drawn natively: %s", r->info.skipped_names);
+            fprintf(stderr, "\n");
+            if (png) {
+                char pp[4096];
+                snprintf(pp, sizeof pp, "%.*s.png", (int)strlen(op[i]) - 4, op[i]);
+                if (!svg_preview(op[i], pp)) fprintf(stderr, "    preview %s\n", pp);
+            }
         }
     }
     if (video && nok) { /* the timing of the frames, for b1u animate */
@@ -1086,7 +1139,8 @@ static int cmd_vectorize(int argc, char **argv) {
         snprintf(mp, sizeof mp, "%s/frames.txt", dir);
         FILE *f = fopen(mp, "w");
         if (f) {
-            fprintf(f, "# b1u vectorize: %s, one frame every %g s\n", ins[0], (double)every);
+            fprintf(f, "# b1u vectorize: %s, one frame every %g s, traced by %s\n", ins[0], (double)every,
+                    native ? "the native tracer" : "Unlimited-SVG");
             for (int i = 0; i < n; i++)
                 if (res[i].ok) {
                     const char *b = strrchr(op[i], '/');

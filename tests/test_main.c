@@ -3695,6 +3695,166 @@ static void test_vscene(void) {
     rm_tree(dir);
 }
 
+/* ------------------------------------------------------------------ native tracer */
+
+/* coverage of a pixel by a shape, 4x4 supersampled: inside(x, y) for the shape */
+typedef int (*nt_shape)(double x, double y, const double *a);
+static double nt_cover(nt_shape f, const double *a, int px, int py) {
+    int n = 0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) n += f(px + (i + 0.5) / 4, py + (j + 0.5) / 4, a);
+    return n / 16.0;
+}
+static int nt_disc(double x, double y, const double *a) { return (x - a[0]) * (x - a[0]) + (y - a[1]) * (y - a[1]) < a[2] * a[2]; }
+static int nt_ring(double x, double y, const double *a) {
+    double d = sqrt((x - a[0]) * (x - a[0]) + (y - a[1]) * (y - a[1]));
+    return fabs(d - a[2]) < a[3] / 2;
+}
+static int nt_seg(double x, double y, const double *a) { /* a segment a0,a1 -> a2,a3 of width a4 */
+    double dx = a[2] - a[0], dy = a[3] - a[1], t = ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    double ex = a[0] + t * dx - x, ey = a[1] + t * dy - y;
+    return ex * ex + ey * ey < a[4] * a[4] / 4;
+}
+static int nt_rect(double x, double y, const double *a) { return x >= a[0] && y >= a[1] && x < a[2] && y < a[3]; }
+static void nt_paint(uint8_t *img, int w, int h, nt_shape f, const double *a, int r, int g, int b) {
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double c = nt_cover(f, a, x, y);
+            if (c <= 0) continue;
+            uint8_t *p = img + 4 * ((size_t)y * w + x);
+            p[0] = (uint8_t)(p[0] + (r - p[0]) * c + 0.5);
+            p[1] = (uint8_t)(p[1] + (g - p[1]) * c + 0.5);
+            p[2] = (uint8_t)(p[2] + (b - p[2]) * c + 0.5);
+        }
+}
+static double nt_back(const char *svg, size_t len, const uint8_t *img, int w, int h, uint8_t *px) {
+    char err[256];
+    b1u_svg *s = b1u_svg_parse(svg, len, err, sizeof err);
+    if (!s) return -1;
+    memset(px, 255, (size_t)w * h * 3);
+    float m[6];
+    b1u_svg_fit(s, w, h, 0, m);
+    b1u_svg_render(s, px, w, h, m, 1);
+    b1u_svg_free(s);
+    double se = 0;
+    for (size_t i = 0; i < (size_t)w * h; i++)
+        for (int c = 0; c < 3; c++) {
+            double d = (double)px[3 * i + c] - img[4 * i + c];
+            se += d * d;
+        }
+    double mse = se / ((double)w * h * 3);
+    return mse > 0 ? 10 * log10(255.0 * 255.0 / mse) : 99;
+}
+
+static void test_ntrace(void) {
+    section("native tracer: cel frames to shaded regions, line art to strokes");
+    /* a cel: a sky gradient, a red disc with an ink outline, a green block, anti-aliased */
+    int w = 160, h = 120;
+    uint8_t *img = malloc((size_t)w * h * 4), *px = malloc((size_t)w * h * 3);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = img + 4 * ((size_t)y * w + x);
+            p[0] = (uint8_t)(110 + 90 * y / (h - 1)), p[1] = (uint8_t)(160 + 60 * y / (h - 1)), p[2] = (uint8_t)(225 + 25 * y / (h - 1)), p[3] = 255;
+        }
+    double disc[3] = {58, 60, 30}, ring[4] = {58, 60, 30, 2.2}, blk[4] = {104, 70, 146, 112};
+    nt_paint(img, w, h, nt_rect, blk, 60, 150, 70);
+    nt_paint(img, w, h, nt_disc, disc, 215, 45, 50);
+    nt_paint(img, w, h, nt_ring, ring, 25, 20, 30);
+    b1u_ntrace_opts o;
+    b1u_ntrace_defaults(&o);
+    b1u_ntrace_stats st;
+    size_t len = 0, len2 = 0;
+    char *svg = b1u_ntrace(img, w, h, &o, &len, &st);
+    CHECK(svg && len > 100 && st.mode == B1U_NTRACE_COLOR, "cel traced in colour mode: mode %d", st.mode);
+    CHECK(st.regions >= 3 && st.regions <= 40 && st.paths == st.regions, "a handful of regions: %d (%d paths)", st.regions, st.paths);
+    CHECK(st.gradients >= 1 && svg && strstr(svg, "<linearGradient"), "the sky is shaded with a gradient: %d", st.gradients);
+    CHECK(svg && strstr(svg, "native tracer"), "the SVG says which tracer made it");
+    char *again = b1u_ntrace(img, w, h, &o, &len2, NULL);
+    CHECK(again && len2 == len && !memcmp(svg, again, len), "the same picture gives the same bytes");
+    free(again);
+    double psnr = svg ? nt_back(svg, len, img, w, h, px) : -1;
+    CHECK(psnr > 30, "drawn back within 30 dB of the picture: %.2f dB", psnr);
+    const uint8_t *c = px + 3 * ((size_t)60 * w + 58);
+    CHECK(abs(c[0] - 215) <= 6 && abs(c[1] - 45) <= 6 && abs(c[2] - 50) <= 6, "disc centre red: %d,%d,%d", c[0], c[1], c[2]);
+    const uint8_t *k = px + 3 * ((size_t)60 * w + 88);
+    CHECK(k[0] < 90 && k[1] < 90 && k[2] < 90, "the ink outline survives as its own region: %d,%d,%d", k[0], k[1], k[2]);
+    const uint8_t *g = px + 3 * ((size_t)100 * w + 130);
+    CHECK(abs(g[0] - 60) <= 6 && abs(g[1] - 150) <= 6 && abs(g[2] - 70) <= 6, "green block: %d,%d,%d", g[0], g[1], g[2]);
+    const uint8_t *s0 = px + 3 * ((size_t)3 * w + 140), *s1 = px + 3 * ((size_t)116 * w + 3);
+    CHECK(abs(s0[0] - 113) <= 8 && abs(s1[0] - 198) <= 8, "the sky's ramp kept, top %d bottom %d", s0[0], s1[0]);
+    free(svg);
+    /* line art: two ink strokes and a ring on paper */
+    w = 200, h = 150;
+    img = realloc(img, (size_t)w * h * 4);
+    px = realloc(px, (size_t)w * h * 3);
+    for (size_t i = 0; i < (size_t)w * h; i++) img[4 * i] = 250, img[4 * i + 1] = 248, img[4 * i + 2] = 244, img[4 * i + 3] = 255;
+    double l1[5] = {20, 20, 180, 40, 3}, l2[5] = {30, 130, 90, 70, 2}, r2[4] = {140, 100, 28, 2};
+    nt_paint(img, w, h, nt_seg, l1, 40, 40, 45);
+    nt_paint(img, w, h, nt_seg, l2, 40, 40, 45);
+    nt_paint(img, w, h, nt_ring, r2, 40, 40, 45);
+    svg = b1u_ntrace(img, w, h, &o, &len, &st);
+    CHECK(svg && st.mode == B1U_NTRACE_LINE, "a drawing on paper is traced as line art: mode %d", st.mode);
+    CHECK(st.paths == 3, "three strokes: %d", st.paths);
+    CHECK(svg && strstr(svg, "stroke-linecap=\"round\"") && strstr(svg, "Z\"/>"), "round strokes, the ring closed");
+    /* widths near the drawn ones */
+    int n3 = 0, n2 = 0;
+    for (const char *q = svg; q && (q = strstr(q, "stroke-width=\"")); q += 14) {
+        double v = atof(q + 14);
+        n3 += v > 2.4 && v < 3.6;
+        n2 += v > 1.5 && v < 2.6;
+    }
+    CHECK(n3 >= 1 && n2 >= 2, "stroke widths follow the ink: %d near 3 px, %d near 2 px", n3, n2);
+    psnr = svg ? nt_back(svg, len, img, w, h, px) : -1;
+    CHECK(psnr > 24, "line art drawn back within 24 dB: %.2f dB", psnr);
+    const uint8_t *on = px + 3 * ((size_t)30 * w + 100), *off = px + 3 * ((size_t)100 * w + 100);
+    CHECK(on[0] < 110 && off[0] > 240, "ink on the line (%d), paper off it (%d)", on[0], off[0]);
+    free(svg);
+    o.mode = B1U_NTRACE_COLOR;
+    svg = b1u_ntrace(img, w, h, &o, &len, &st);
+    CHECK(svg && st.mode == B1U_NTRACE_COLOR, "the mode can be forced");
+    free(svg);
+    /* odd pictures: one pixel, transparent */
+    uint8_t one[4] = {10, 200, 30, 255}, clear[16] = {0};
+    b1u_ntrace_defaults(&o);
+    svg = b1u_ntrace(one, 1, 1, &o, &len, &st);
+    char err[256];
+    b1u_svg *sv = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+    CHECK(sv != NULL, "a one-pixel picture traces to a valid SVG");
+    b1u_svg_free(sv);
+    free(svg);
+    svg = b1u_ntrace(clear, 2, 2, &o, &len, &st);
+    CHECK(svg != NULL, "a transparent picture traces (over white)");
+    free(svg);
+    CHECK(b1u_ntrace(one, 0, 1, &o, &len, &st) == NULL, "an empty picture is refused");
+    /* the file path: a PNG in, an SVG out */
+    char dir[512], ip[700], op[700];
+    snprintf(dir, sizeof dir, "%s/b1u-ntrace-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (mkdtemp(dir)) {
+        snprintf(ip, sizeof ip, "%s/in.png", dir);
+        snprintf(op, sizeof op, "%s/in.svg", dir);
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(img, w, h, 4, 1, NULL, 0, &pb);
+        b1u_write_file(ip, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        CHECK(!b1u_ntrace_file(ip, op, &o, &st, err, sizeof err) && st.mode == B1U_NTRACE_LINE, "file traced: %s", err);
+        b1u_svg_info info;
+        b1u_svg *f = b1u_svg_load(op, err, sizeof err);
+        CHECK(f != NULL, "the written SVG loads: %s", err);
+        if (f) {
+            b1u_svg_stats(f, &info);
+            CHECK(fabsf(info.width - 200) < 1e-6f && fabsf(info.height - 150) < 1e-6f, "at the picture's size: %gx%g", (double)info.width,
+                  (double)info.height);
+            b1u_svg_free(f);
+        }
+        snprintf(ip, sizeof ip, "%s/missing.png", dir);
+        CHECK(b1u_ntrace_file(ip, op, &o, &st, err, sizeof err) && strstr(err, "missing.png"), "a missing file is named: %s", err);
+        rm_tree(dir);
+    }
+    free(img), free(px);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     use_test_font();
@@ -3733,6 +3893,7 @@ int main(void) {
     test_svg_layer_bounds();
     test_svg_text();
     test_vscene();
+    test_ntrace();
     test_game();
     test_synth();
     test_ffi();

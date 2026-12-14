@@ -269,7 +269,25 @@ run "the same on 4 threads" env B1U_SVG_THREADS=4 "$B" svg "$OUT/struct.svg" -w 
 if cmp -s "$OUT/struct1.png" "$OUT/struct4.png"; then ok "patterned svg: 4 threads = 1 thread, byte for byte"; else bad "patterned svg differs across threads"; fi
 if "$B" svg "$OUT/struct.svg" --info 2>&1 | grep -q "not drawn"; then bad "a pattern or marker reported as not drawn"; else ok "patterns, markers and symbols all drawn"; fi
 if command -v python3 >/dev/null 2>&1; then
-    run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" -o "$OUT/traced.svg"
+    run "vectorize plumbing (test stub, not the model)" env B1U_USVG_SCRIPT=tests/fixtures/usvg_stub.py B1U_USVG_CACHE="$OUT/cache" "$B" vectorize "$OUT/sky.png" --engine model -o "$OUT/traced.svg"
+fi
+run "vectorize with the native tracer" "$B" vectorize "$OUT/sky.png" --engine native -o "$OUT/native1.svg" --png
+run "the same again" "$B" vectorize "$OUT/sky.png" --engine native -o "$OUT/native2.svg"
+if cmp -s "$OUT/native1.svg" "$OUT/native2.svg" && grep -q "native tracer" "$OUT/native1.svg" && [ -s "$OUT/native1.png" ]; then
+    ok "native trace: same bytes twice, says its engine, preview drawn"
+else bad "native trace not repeatable or unlabelled"; fi
+cat > "$OUT/ink.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 150"><rect width="200" height="150" fill="#fbfaf6"/>
+<g fill="none" stroke="#333" stroke-linecap="round"><path d="M30 110 C 60 40 120 40 160 100" stroke-width="3"/><circle cx="100" cy="95" r="22" stroke-width="2"/></g></svg>
+SVG
+run "an ink drawing to png" "$B" svg "$OUT/ink.svg" -w 400 -o "$OUT/ink.png"
+if "$B" vectorize "$OUT/ink.png" --engine native -o "$OUT/ink-traced.svg" 2>&1 | grep -q "line art, 2 strokes"; then
+    ok "a drawing on paper traces as line art: two strokes"
+else bad "line art not found in the ink drawing"; fi
+if command -v ffmpeg >/dev/null 2>&1; then
+    run "vectorize a GIF's frames natively" "$B" vectorize "$OUT/sky.gif" --engine native --every 0.25 -o "$OUT/traced-gif"
+    if grep -q "traced by the native tracer" "$OUT/traced-gif/frames.txt" 2>/dev/null; then ok "the frame list names the tracer"; else bad "frames.txt"; fi
+    run "render the traced frames" "$B" render "$OUT/traced-gif" -t 0.5 -w 160 -o "$OUT/traced-gif.png"
 fi
 if command -v ffprobe >/dev/null 2>&1; then
     if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/scene.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: vector AVI = MJPEG + PCM"; else bad "ffprobe vector AVI"; fi

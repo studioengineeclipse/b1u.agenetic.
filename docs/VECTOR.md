@@ -1,13 +1,14 @@
 # Vector: Unlimited-SVG tracing, the SVG renderer, and vector scenes
 
 B1U has a vector path next to its procedural one. A picture or a video frame is redrawn
-as an SVG by Baidu's [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) model (MIT).
-The SVG is drawn by B1U's own rasterizer at any size. SVG layers are animated by a scene
-file (keys, camera, parallax, sway, traced sequences) and exported as video with the
-engine's music.
+as an SVG by Baidu's [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) model (MIT),
+or, with no model, by B1U's own tracer in C. The SVG is drawn by B1U's own rasterizer at
+any size. SVG layers are animated by a scene file (keys, camera, parallax, sway, traced
+sequences) and exported as video with the engine's music.
 
 ```
-image / video ──► b1u vectorize ──► Unlimited-SVG (Python sidecar) ──► .svg (+ cache)
+image / video ──► b1u vectorize ──┬─► Unlimited-SVG (Python sidecar) ──► .svg (+ cache)
+                                  └─► native tracer (C, no model) ─────► .svg
                                                                           │
 .b1v scene (layers, keys, camera) ─────────────────────────────────────► vector scene
                                                                           │
@@ -25,6 +26,96 @@ painter (PAINT/STROKE) is kept as it is; no further work is planned on it.
 The model is the one part of B1U that is machine learning. It runs only inside `b1u
 vectorize`, in Python (PyTorch), as a separate process. Everything after tracing is
 B1U's own C code: reading SVG, rasterizing, animating, encoding.
+
+`vectorize` picks its engine with `--engine auto|native|model`. `auto`, the default, uses
+the model when `vectorize --check` passes. Otherwise it says so and uses the native tracer
+(below). Every SVG names the engine that traced it: the native tracer writes a comment, and
+a traced video's `frames.txt` names the engine too.
+
+## The native tracer (no model)
+
+`src/svg/ntrace.c` traces in C, with no model and no Python. It is deterministic: it uses
+only + − × ÷ and square roots (no libm powers or exponentials), sorts with fixed
+tie-breaks, and runs on one thread, so the same picture gives the same SVG bytes on every
+machine. It has two modes. `--mode auto` (the default) picks line art when the picture is
+mostly paper (at least 80% of pixels near the local paper level and 85% nearly grey),
+and colour otherwise.
+
+**Colour** (cel frames, film stills):
+
+1. **Ink lines.** Lines are found first: pixels darker in L\* by more than 8 than the
+   brightest pixel within three steps on both sides, across, down or on a diagonal. Each
+   diagonal step of a one-pixel line is bridged by its darker corner pixel, so the line is
+   one 4-connected region.
+2. **Cleaning.** Two passes of a 5 × 5 bilateral filter in CIE L\*a\*b\* (binomial in
+   space; Tukey biweight in colour, 14 then 10) remove compression noise. Line pixels and
+   the rest are smoothed apart, so a line is never washed into its surroundings.
+3. **Zones and merging.** The picture is cut into quasi-flat zones: neighbours are joined
+   in order of colour distance while a zone's range stays within 4 in each of L\*, a\* and
+   b\*, so smooth shading splits into bands rather than chaining into one region. Speckles
+   go to their nearest-coloured neighbour of the same kind (line or not). Then regions
+   merge by Ward's cost: the squared error a merge adds. A region with 24 pixels or more is
+   modelled as a plane per channel, so the bands of a gradient merge back into one shaded
+   region. A line never merges with a colour region. `--detail` sets how much error a
+   merge may add (area/200 at 0.5, about twice that at 0, a third at 1).
+4. **Stacking.** Regions are drawn largest first, by area with holes filled. Each is
+   filled over its holes and grown two pixels under the regions drawn after it, so no seam
+   or gap shows between neighbours.
+5. **Outlines.** Each region's outline follows the pixel cracks. Edge midpoints are used,
+   and runs along the frame are pinned to it exactly. Corners are kept where the outline
+   turns more than about 63° at a three-step scale. Between corners, four binomial passes
+   smooth the outline. Schneider's method fits cubic Béziers within `--tolerance` pixels
+   (0.6).
+6. **Paint.** A region's paint comes from its inside pixels (not its edge pixels) in
+   sRGB. A plane is fitted to them, and its main direction is taken. When the colour
+   changes by more than three levels across the region, the region gets a
+   `<linearGradient>` along that direction. Extra stops go where a channel reaches 0 or
+   255. SVG blends gradients in sRGB, so the fitted line is drawn exactly. Otherwise the
+   region gets its mean colour.
+
+**Line art** (pencil keys, inked drawings, manga pages):
+
+1. **Ink.** The paper's level under each pixel is the brightest L\* within 6 pixels,
+   averaged over 6. Ink is anything darker than that by more than 16, plus fainter marks
+   (darker by more than 7.5) that touch it; at `--detail 1` the two thresholds are 10 and
+   5. Pinholes of up to 4 pixels inside the ink are filled, and specks under 5 pixels are
+   dropped.
+2. **Centre lines.** The ink is thinned to one-pixel centre lines: Zhang–Suen, then a
+   sweep that removes every pixel whose removal keeps its neighbours 8-connected.
+3. **Strokes.** The centre lines are cut into strokes at ends and junctions; closed loops
+   stay closed. Spurs shorter than 4.5 pixels are pruned.
+4. **Width and colour.** Every ink pixel belongs to its nearest centre-line pixel. A
+   stroke takes the colour of its centre line. Its width keeps the ink it covers:
+   darkness × area / (core darkness × length), at most the ink's own width. The result is
+   a dark core of the same weight on the page.
+5. **Output.** Strokes are smoothed and fitted like outlines (ends pinned). They are drawn
+   with round caps and joins over a rectangle of the paper's colour.
+
+**Measured** on frames from the reference clips (not in the repository). Each SVG was
+drawn back by B1U at the frame's size and compared with the frame, on this machine:
+
+| frame | mode | paths | segments | time | PSNR | mean abs error |
+|---|---|---|---|---|---|---|
+| film still, 576 × 324 (toast) | colour | 550 regions, 418 shaded | 4,347 | 129 ms | 32.1 dB | 3.3 |
+| film still, 576 × 324 (table) | colour | 682 regions, 505 shaded | 5,258 | 159 ms | 31.1 dB | 3.9 |
+| pencil key, 576 × 430 | line art | 116 strokes | 212 | 39 ms | 27.0 dB | 2.8 |
+| pencil key, 576 × 430 | line art | 331 strokes | 489 | 42 ms | 25.2 dB | 4.0 |
+| the first still at 1920 × 1080 (bicubic) | colour | 564 regions | 15,138 | 1.0 s | 35.2 dB | 2.3 |
+
+The 1080p run peaked at 169 MB. Frames of a 576 × 1024 clip took 0.32–0.42 s each
+(about 1,000–1,300 regions).
+
+**Limits:**
+
+- Soft film frames come out posterized. Glows and blur become bands of flat or linearly
+  shaded regions, and regions in low-contrast areas have lumpy outlines.
+- Faint lines go. Ink lines fainter than 8 in L\* merge into their surroundings, and
+  sketchy construction lines drop out of line art at the default detail (`--detail 1`
+  keeps more).
+- Line-art strokes have one width each, so tapering is not kept. Dense hatching (an iris
+  drawn with many lines) thins to its outline.
+- Video frames are traced one by one, so regions can change from frame to frame.
+- Transparent parts of a picture are traced over white.
 
 ## Setup
 
@@ -56,6 +147,7 @@ to the CPU.
 b1u vectorize photo.png -o photo.svg --png         # one image; --png also writes a preview
 b1u vectorize refs/ -o traced/                      # every image in a directory
 b1u vectorize clip.mp4 --every 0.5 -o shots/        # a frame every 0.5 s -> frame_00000.svg ..., frames.txt
+b1u vectorize key.png --engine native --mode line -o key.svg   # the native tracer, line art
 b1u svg photo.svg -w 3840 -o photo-4k.png           # draw an SVG at any size
 b1u animate photo.svg -d 6 --push 1.1 -o shot.avi   # one SVG with a slow push-in, with no music
 b1u animate a.svg b.svg c.svg --hold 2 --fade 0.5 -o board.gif   # cross-faded board
@@ -67,6 +159,9 @@ b1u video scene.b1v -w 1920 -h 1080 -o scene.avi
 
 `vectorize` options:
 
+- `--engine auto|native|model` chooses the tracer (above).
+- `--mode auto|color|line`, `--detail 0..1` and `--tolerance PX` steer the native tracer.
+  Images other than PNG (JPEG, WebP, BMP) reach it through ffmpeg.
 - `--max-tokens N` sets the decoding limit (30000, as upstream). An SVG cut off by the
   limit keeps its complete elements and is closed. The run reports this as "cut off at
   the token limit and closed".
@@ -584,6 +679,16 @@ setting.
     no paint and hidden, a group at opacity 0, a layer inside a layer), six of the quads'
     edge pixels on each at Chromium's values, and the bounded layers drawn in tiles at
     1600 × 1200 the same on 1 and 7 threads.
+- `bin/b1u-test` covers the native tracer:
+  - a cel (a sky ramp, a red disc with an ink ring, a green block): traced in colour mode,
+    with a handful of regions and the sky as a gradient; the same bytes twice; drawn back
+    within 30 dB; the disc, the ink ring, the block and both ends of the sky at their
+    colours;
+  - a drawing on paper (two ink strokes and a ring): traced as line art, as three strokes
+    (the ring closed), at widths near the drawn 3 and 2 pixels; ink on the line and paper
+    off it; drawn back within 24 dB; colour mode when forced;
+  - a one-pixel picture, a transparent one, an empty one (refused), and a PNG file in and
+    an SVG file out, at the picture's size, with a missing file named.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.
@@ -594,4 +699,6 @@ setting.
 - `tests/integration.sh` covers the CLI: `svg`, `render`/`video`/`animate` of scenes,
   `ffprobe` on the AVI, text with the machine's fonts (1 thread = 4 threads, and text
   reported as not drawn when there are no fonts), and patterns, markers and a symbol
-  (1 thread = 4 threads, nothing reported as not drawn).
+  (1 thread = 4 threads, nothing reported as not drawn). For the native tracer, it checks
+  the same bytes twice, the engine named, a preview drawn, an ink drawing traced as two
+  strokes, and a GIF's frames traced and rendered back.

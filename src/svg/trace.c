@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include "b1u/svg.h"
+#include "b1u/codec.h"
 #include "b1u/core.h"
 
 #include <dirent.h>
@@ -349,6 +350,65 @@ static int is_video_name(const char *p) {
 }
 
 int b1u_trace_is_video(const char *path) { return is_video_name(path); }
+
+/* an image file as RGBA8: PNG read natively; JPEG, WebP, BMP and the rest converted by ffmpeg
+ * to a temporary PNG first */
+int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, size_t errn) {
+    *rgba = NULL;
+    const char *d = strrchr(path, '.');
+    char tmp[PATH_MAX];
+    const char *src = path;
+    tmp[0] = 0;
+    if (!d || strcasecmp(d, ".png")) {
+        const char *td = getenv("TMPDIR");
+        snprintf(tmp, sizeof tmp, "%s/b1u-img-XXXXXX.png", td && *td ? td : "/tmp");
+        int fd = mkstemps(tmp, 4);
+        if (fd < 0) {
+            snprintf(err, errn, "cannot make a temporary file for %s", path);
+            return -1;
+        }
+        close(fd);
+        char *argv[] = {"ffmpeg", "-nostdin", "-v", "error", "-y", "-i", (char *)path, "-frames:v", "1", tmp, NULL};
+        int st = run(argv, NULL);
+        if (st) {
+            unlink(tmp);
+            snprintf(err, errn, st == 127 ? "ffmpeg is not installed (it reads %s)" : "ffmpeg could not read %s", path);
+            return -1;
+        }
+        src = tmp;
+    }
+    size_t n = 0;
+    uint8_t *data = b1u_read_file(src, &n);
+    int rc = data ? b1u_png_decode(data, n, rgba, w, h) : -1;
+    free(data);
+    if (tmp[0]) unlink(tmp);
+    if (rc) {
+        snprintf(err, errn, data ? "%s is not a PNG this reader can decode" : "cannot read %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+/* the native tracer on one image file, written to an SVG file */
+int b1u_ntrace_file(const char *in, const char *out, const b1u_ntrace_opts *o, b1u_ntrace_stats *st, char *err, size_t errn) {
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (b1u_image_load(in, &rgba, &w, &h, err, errn)) return -1;
+    size_t len = 0;
+    char *svg = b1u_ntrace(rgba, w, h, o, &len, st);
+    free(rgba);
+    if (!svg) {
+        snprintf(err, errn, "cannot trace %s (%dx%d)", in, w, h);
+        return -1;
+    }
+    int rc = b1u_write_file(out, svg, len);
+    free(svg);
+    if (rc) {
+        snprintf(err, errn, "cannot write %s", out);
+        return -1;
+    }
+    return 0;
+}
 
 int b1u_video_extract(const char *video, const char *dir, float every, int max_frames, char *err, size_t errn) {
     if (b1u_mkdirs(dir)) {

@@ -9,9 +9,10 @@ component lives in this repository: the virtual machine, the compilers, every co
 synthesizer, the SVG rasterizer, and the HTTP server. It is C11 that builds with only a C
 compiler, `libc`, `libm`, and pthreads.
 
-The one exception is optional: `b1u vectorize` traces pictures and video frames into SVG
-with Baidu's Unlimited-SVG model, run as a Python sidecar. B1U's own code then draws and
-animates the SVGs. See [docs/VECTOR.md](docs/VECTOR.md).
+The one exception is optional: `b1u vectorize` can trace pictures and video frames into
+SVG with Baidu's Unlimited-SVG model, run as a Python sidecar. Without the model it uses
+B1U's own tracer in C: cel frames become shaded colour regions, and line art becomes
+strokes. B1U's own code then draws and animates the SVGs. See [docs/VECTOR.md](docs/VECTOR.md).
 
 ```
 prompt ──► semantic compiler ──► scene IR (.b1s) ──► compiler ──► atom program (.b1a / .b1x)
@@ -27,7 +28,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 783 unit/property + 90 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 852 unit/property + 98 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -228,7 +229,8 @@ different world. The world can be painted, drawn, or printed with the STROKE fin
 ## Vector: traced pictures, SVG, vector scenes
 
 ```sh
-./bin/b1u vectorize ref.png -o ref.svg --png        # Unlimited-SVG redraws the picture as SVG (needs the model)
+./bin/b1u vectorize ref.png -o ref.svg --png        # the picture as SVG: Unlimited-SVG if installed, else the native tracer
+./bin/b1u vectorize key.png --engine native -o key.svg   # the native tracer: no model, same bytes on every machine
 ./bin/b1u vectorize clip.mp4 --every 0.5 -o shots/  # frames of a video, with frames.txt timing
 ./bin/b1u svg ref.svg -w 3840 -o ref-4k.png         # B1U's own rasterizer, any size
 ./bin/b1u animate scene.b1v -o scene.avi            # SVG layers, keys, camera parallax, music
@@ -439,7 +441,7 @@ Live streaming adapts resolution to hold the requested frame rate.
 - **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library. Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
 - **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
-- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process). It redraws pictures it is given; it does not generate pictures from prompts. Its weights (6.7 GB) are not part of this repository. Drawing, animating and encoding the SVGs are B1U's own code.
+- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer posterizes soft film frames into bands of flat or shaded regions, and gives each line-art stroke one width. Drawing, animating and encoding the SVGs are B1U's own code.
 - **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
 
 ## Layout
