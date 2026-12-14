@@ -258,8 +258,10 @@ whole. It is not drawn on like a pen writing, and not faded. It rides on the pai
 around it, in one piece: each point follows a similarity fitted to the nearest moving
 lines, across them more than along them, held near no turn and no change of size. So an
 eyelid drawn on one key stays on its eye, straight and its own length. Where a paired line
-is longer in one key (a strand of hair that grows), the extra part grows or shrinks with
-the move.
+is longer in one key (a strand of hair that grows), the extra part is taken the same way: it
+rides the lines round it and is in that key's half, whole. Only the parts both keys have
+carry the mesh below, so a guess at where the other key would have a part never pulls on
+the lines that are paired.
 
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its

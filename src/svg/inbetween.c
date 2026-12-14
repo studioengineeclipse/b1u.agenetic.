@@ -2625,8 +2625,10 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
     int every = (int)floor(h / step + 0.5);
     if (every < 1) every = 1;
     double eps2 = (0.3 * step) * (0.3 * step);
-    /* vertices: every few samples along each paired line, its ends always; ends that meet in
-     * both keys are one vertex (a junction) */
+    /* vertices: every few samples along the part of each paired line both keys have, its ends
+     * always; ends that meet in both keys are one vertex (a junction). The ends of a line only
+     * one key has (h0, t0) carry no vertex: where the other key would have them is a guess, so
+     * they ride the paired lines round them as a line only one key has does */
     for (int k = 0; k < nt; k++) {
         track *t = &T[k];
         if (t->kind != TK_PAIR) continue;
@@ -2639,9 +2641,11 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         if (t->closed) {
             for (int i = 0; i + m / 2 < n || i == 0; i += m) cidx[k][c++] = i;
         } else {
-            for (int i = 0; i < n - 1; i += m) cidx[k][c++] = i;
-            if (c > 1 && (n - 1) - cidx[k][c - 1] < (m + 1) / 2) c--;
-            cidx[k][c++] = n - 1;
+            int a0 = t->h0, a1 = t->t0;
+            if (a1 <= a0) a0 = 0, a1 = n - 1;
+            for (int i = a0; i < a1; i += m) cidx[k][c++] = i;
+            if (c > 1 && a1 - cidx[k][c - 1] < (m + 1) / 2) c--;
+            cidx[k][c++] = a1;
         }
         ccnt[k] = c;
         for (int j = 0; j < c; j++) {
@@ -2990,6 +2994,11 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         int j = 0;
         for (int i = 0; i < n; i++) {
             while (j + 1 < c && cidx[k][j + 1] <= i) j++;
+            if (!t->closed && t->t0 > t->h0 && (i < t->h0 || i > t->t0)) { /* an end one key has: it rides */
+                t->v0[i] = t->v1[i] = cver[k][j], t->mode[i] = 3;
+                t->ala[i] = t->bea[i] = t->alb[i] = t->beb[i] = 0;
+                continue;
+            }
             int a = cver[k][j], b;
             if (j + 1 < c) b = cver[k][j + 1];
             else b = t->closed ? cver[k][0] : a;
@@ -3032,9 +3041,10 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         double e2 = h * h;
         for (int k = 0; k < nt; k++) {
             track *t = &T[k];
-            if (t->kind == TK_PAIR) continue;
+            int ends = t->kind == TK_PAIR && t->mode && !t->closed && t->t0 > t->h0 && (t->h0 > 0 || t->t0 < t->n - 1);
+            if (t->kind == TK_PAIR && !ends) continue;
             int n = t->n;
-            t->mode = malloc((size_t)n);
+            if (!ends) t->mode = malloc((size_t)n);
             t->anc = malloc(sizeof(int) * (size_t)n * IB_K);
             t->aw = malloc(sizeof(double) * (size_t)n * IB_K);
             if (!t->mode || !t->anc || !t->aw) {
@@ -3044,6 +3054,7 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
             const grid *g = t->kind == TK_APPEAR ? &gb2 : &ga;
             const pt *ref = t->kind == TK_APPEAR ? M->vb : M->va;
             for (int i = 0; i < n; i++) {
+                if (ends && t->mode[i] != 3) continue;
                 pt q = t->kind == TK_APPEAR ? t->pb[i] : t->pa[i];
                 int m = grid_knn(g, ref, q, IB_K + 1, ki, kd);
                 double cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
@@ -3540,8 +3551,8 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         }
         sb_str(&sb, "<path d=\"");
         size_t mark = sb.n;
-        if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: shorter or longer as it goes */
-            put_range(g, &sb, g->buf, n, t->h0 * uc, (n - 1) - (n - 1 - t->t0) * uc, tol);
+        if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: in that key's half, whole */
+            put_range(g, &sb, g->buf, n, uc < 0.5 ? 0 : t->h0, uc < 0.5 ? n - 1 : t->t0, tol);
         else
             put_run(g, &sb, g->buf, n, t->closed, tol);
         if (sb.n == mark) { /* nothing drawn: take the element back */
