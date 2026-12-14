@@ -155,6 +155,8 @@ typedef struct {
     int plain_rect; /* an axis-aligned <rect> without rounded corners (Chromium frames its stroke directly);
                      * 2: text decorations, rects of M L L L Z each (Chromium fills them as rects) */
     int glyph;      /* text glyphs: coverage as a font rasterizer gives it, not Skia's path filler */
+    float vr[4];    /* Blink's visual rect for the shape (its drawable bounds), in root space */
+    int vr_ok;      /* vr is known (no rotation or skew, not text or a marker's content) */
 } shape;
 
 typedef struct {
@@ -185,6 +187,10 @@ typedef struct {
     float ftf[6];         /* filter primitive units -> root */
     float bb[4];          /* what the group can draw, in root space */
     int sh0, c0, pt0;     /* the shape, command and pattern counts when it began */
+    float lb[4];          /* the bounds Blink gives its layer (its content's visual rects), in root space */
+    int lb_ok;            /* lb is known */
+    long unk0;            /* pctx.vr_unknown when it began */
+    int vclip;            /* a nested viewport's clip (Blink: a clip node, not an effect) */
 } grp;
 
 struct b1u_svg {
@@ -240,6 +246,10 @@ typedef struct {
     int pdepth;    /* the depth of the element being drawn */
     long patterns; /* pattern contents walked (a bound) */
     float shape_ctm[6]; /* the transform of the last shape drawn (folding a group into it) */
+    int in_marker;      /* walking a marker's content */
+    long vr_unknown;    /* drawings Blink bounds that B1U does not keep (alpha 0, opacity 0) */
+    int geom;           /* the shape being added: 0 a path, polyline or polygon, 1 a line, 2 a rect,
+                         * circle or ellipse (LayoutSVGShape's geometry types) */
 } pctx;
 
 /* ------------------------------------------------------------------ numbers and colours */
@@ -1698,6 +1708,40 @@ static int push_item(pctx *X, int kind, int idx) {
     return s->nit++;
 }
 
+/* Blink's visual rect for a shape, the bounds its drawing adds to a layer: the fill's box (the
+ * path's tight bounds), or with a stroke that box grown by half the width, times the miter
+ * limit for a path with miter joins, or times sqrt 2 for square caps on a path or line
+ * (LayoutSVGShape::ApproximateStrokeBoundingBox); rounded out to whole units of the element's
+ * own space (ToEnclosingRect) and mapped to root space. Known only where that mapping keeps
+ * it a rect, and not for text or a marker's content. */
+static void shape_vr(const pctx *X, const style *st, shape *sh) {
+    const float *c = st->ctm;
+    sh->vr_ok = 0;
+    if (X->bbox_over || X->in_marker || X->in_clip || c[1] != 0 || c[2] != 0) return;
+    float b[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    cmds_bbox(X->loc, X->nloc, NULL, b);
+    if (!(b[0] <= b[2] && b[1] <= b[3])) return;
+    if (st->stroke_k != PK_NONE && st->sw > 0) {
+        /* a path of one segment, a move and a line, is a line to Blink (SkPath::isLine): caps, no joins */
+        int geom = X->geom == 0 && X->nloc == 2 && X->loc[0].op == PC_MOVE && X->loc[1].op == PC_LINE ? 1 : X->geom;
+        float d = st->sw / 2;
+        if (geom == 0 && st->join == JOIN_MITER) d *= st->miter < 1.41421356f && st->cap == CAP_SQUARE ? 1.41421356f : fmaxf(st->miter, 1);
+        else if (geom < 2 && st->cap == CAP_SQUARE) d *= 1.41421356f;
+        b[0] -= d;
+        b[1] -= d;
+        b[2] += d;
+        b[3] += d;
+    }
+    float e[4] = {floorf(b[0]), floorf(b[1]), ceilf(b[2]), ceilf(b[3])}, x0, y0, x1, y1;
+    mat_apply(c, e[0], e[1], &x0, &y0);
+    mat_apply(c, e[2], e[3], &x1, &y1);
+    sh->vr[0] = fminf(x0, x1);
+    sh->vr[1] = fminf(y0, y1);
+    sh->vr[2] = fmaxf(x0, x1);
+    sh->vr[3] = fmaxf(y0, y1);
+    sh->vr_ok = isfinite(sh->vr[0]) && isfinite(sh->vr[1]) && isfinite(sh->vr[2]) && isfinite(sh->vr[3]);
+}
+
 static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
     int plain_rect = X->plain_rect; /* read before a pattern's content is walked */
@@ -1730,7 +1774,11 @@ static void add_shape(pctx *X, const style *st) {
     sh.embolden = X->emb * sc;
     sh.glyph = X->glyph;
     if (sh.sw <= 0) sh.stroke.kind = PAINT_NONE;
-    if ((sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0)) return;
+    if (sh.fill.kind == PAINT_NONE && sh.stroke.kind == PAINT_NONE) return; /* nothing to draw: Blink records nothing */
+    /* A paint at alpha 0 is still drawn by Chromium: it bounds a layer, and a group holding it
+     * besides another drawing keeps its layer. The shape stays, drawing no ink. */
+    int ghost = (sh.fill.kind == PAINT_NONE || sh.fill_a <= 0) && (sh.stroke.kind == PAINT_NONE || sh.stroke_a <= 0);
+    shape_vr(X, st, &sh);
     sh.join = st->join;
     sh.cap = st->cap;
     sh.miter = st->miter;
@@ -1766,6 +1814,10 @@ static void add_shape(pctx *X, const style *st) {
         sh.bb[1] -= pad;
         sh.bb[2] += pad;
         sh.bb[3] += pad;
+    }
+    if (ghost) { /* it draws nothing */
+        sh.bb[0] = sh.bb[1] = 1e30f;
+        sh.bb[2] = sh.bb[3] = -1e30f;
     }
     s->sh[s->nsh] = sh;
     memcpy(X->shape_ctm, st->ctm, sizeof X->shape_ctm);
@@ -1918,6 +1970,7 @@ static int element_geometry(pctx *X, const xtag *t, const char *ln, int lnl) {
     float rw = s->vb[2], rh = s->vb[3], rd = sqrtf((rw * rw + rh * rh) * 0.5f);
     X->nloc = 0;
     X->plain_rect = 0;
+    X->geom = name_is(ln, lnl, "line") ? 1 : name_is(ln, lnl, "rect") || name_is(ln, lnl, "circle") || name_is(ln, lnl, "ellipse") ? 2 : 0;
     if (name_is(ln, lnl, "path")) {
         const xattr *d = attr(t, "d");
         if (d) parse_path(X, d->v, d->v + d->vl);
@@ -3139,6 +3192,7 @@ static int group_begin(pctx *X, style *st) {
     memset(g, 0, sizeof *g);
     g->opacity = st->op_own;
     g->fx = -1;
+    g->unk0 = X->vr_unknown;
     g->sh0 = s->nsh;
     g->c0 = s->ncmd;
     g->pt0 = s->npat;
@@ -3149,13 +3203,53 @@ static int group_begin(pctx *X, style *st) {
     return gi;
 }
 
-static void group_drop(b1u_svg *s, int gi) {
+static void group_drop(pctx *X, int gi) {
+    b1u_svg *s = X->s;
     grp *g = &s->gr[gi];
+    if (s->nit > g->start + 1) X->vr_unknown++; /* drawings Blink still bounds a layer by */
     s->nit = g->start;
     s->nsh = g->sh0;
     s->ncmd = g->c0;
     s->npat = g->pt0; /* tiles whose content was inside */
     s->ngr = gi;
+}
+
+/* the bounds Blink gives a group's layer (paint_chunks_to_cc_layer.cc): the union of its
+ * drawings' visual rects, each mapped to the layer's space without the clips between them, a
+ * nested layer's bounds added whole. Known when B1U knows every rect: not with text, markers,
+ * a nested clip path, mask or filter, or a drawing B1U dropped (alpha 0, opacity 0). */
+static void group_lb(pctx *X, grp *g, int i0, int i1) {
+    const b1u_svg *s = X->s;
+    float b[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    g->lb_ok = 0;
+    if (g->unk0 != X->vr_unknown) return;
+    for (int i = i0; i < i1; i++) {
+        const item *it = &s->it[i];
+        const float *r;
+        if (it->kind == IT_SKIP) { /* definitions, or a clip path's or mask's content */
+            i = it->idx - 1;
+            continue;
+        }
+        if (it->kind == IT_POP) continue;
+        if (it->kind == IT_PUSH) {
+            const grp *h = &s->gr[it->idx];
+            if (h->vclip) continue; /* its content counts unclipped */
+            if (!h->lb_ok) return;
+            r = h->lb;
+            i = h->end;
+        } else {
+            const shape *sh = &s->sh[it->idx];
+            if (!sh->vr_ok) return;
+            r = sh->vr;
+        }
+        b[0] = fminf(b[0], r[0]);
+        b[1] = fminf(b[1], r[1]);
+        b[2] = fmaxf(b[2], r[2]);
+        b[3] = fmaxf(b[3], r[3]);
+    }
+    if (!(b[0] <= b[2] && b[1] <= b[3])) return;
+    memcpy(g->lb, b, sizeof b);
+    g->lb_ok = 1;
 }
 
 /* after the group's content: fold it into its one shape, drop it, or close it and read its
@@ -3173,16 +3267,18 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
     O[3] = box[3];
     O[4] = box[0];
     O[5] = box[1];
-    if (g->opacity <= 0) {
-        group_drop(s, gi);
+    if (g->opacity <= 0 && (st->filter_url[0] || st->clip_url[0] || st->mask_url[0])) {
+        group_drop(X, gi);
         return;
     }
+    /* at opacity 0 and no more, Chromium still draws the layer (blending nothing): it bounds
+     * the layer around it and keeps that layer from folding */
     int fxi = st->filter_url[0] ? get_filter(X, st->filter_url) : -1;
     g = &s->gr[gi];
     if (fxi >= 0) {
         const b1u_fx *f = &s->fx[fxi];
         if ((!f->region_user || f->prim_obb) && !has_box) { /* no box for its units: not drawn */
-            group_drop(s, gi);
+            group_drop(X, gi);
             return;
         }
         g->fx = fxi;
@@ -3192,7 +3288,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
         if (f->prim_obb) b1u_mat_mul(O, st->ctm, g->ftf);
         else memcpy(g->ftf, st->ctm, sizeof g->ftf);
         if (g->freg[2] <= 0 || g->freg[3] <= 0) {
-            group_drop(s, gi);
+            group_drop(X, gi);
             return;
         }
         rect_aabb(g->freg, g->fm, bb); /* a filter draws anywhere in its region */
@@ -3203,7 +3299,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
     long moff = find_elem(X, st->mask_url, "mask", &mt, &mp);
     if (coff < 0 && moff < 0 && g->fx < 0) {
         if (s->nit == start + 1) { /* nothing inside */
-            group_drop(s, gi);
+            group_drop(X, gi);
             return;
         }
         /* Chromium folds a layer holding one draw into that draw's paint, when no clip or
@@ -3217,10 +3313,16 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
         for (int k = 0; k < 6; k++) same_tf &= X->shape_ctm[k] == st->ctm[k];
         if (j == s->nit - 1 && s->it[j].kind == IT_SHAPE && same_tf) {
             shape *sh = &s->sh[s->it[j].idx];
-            int fl = sh->fill.kind != PAINT_NONE && sh->fill_a > 0, sk = sh->stroke.kind != PAINT_NONE && sh->stroke_a > 0;
+            /* a paint is a drawing at any alpha, 0 too (Chromium keeps the layer of a fill at
+             * alpha 0 under a stroke) */
+            int fl = sh->fill.kind != PAINT_NONE, sk = sh->stroke.kind != PAINT_NONE;
             if (!(fl && sk)) { /* one paint: its alpha takes the opacity */
                 sh->fill_a *= g->opacity;
                 sh->stroke_a *= g->opacity;
+                if (!(sh->fill_a > 0) && !(sh->stroke_a > 0)) { /* folded to alpha 0: no ink */
+                    sh->bb[0] = sh->bb[1] = 1e30f;
+                    sh->bb[2] = sh->bb[3] = -1e30f;
+                }
                 if (j == start + 1) {
                     s->it[start] = s->it[start + 1];
                     s->nit = start + 1;
@@ -3232,6 +3334,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
                 return;
             }
         }
+        group_lb(X, g, start + 1, s->nit);
     }
     int end = push_item(X, IT_POP, gi);
     if (end < 0) return;
@@ -3243,7 +3346,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             int units_obb = attr_is(&ct, "clipPathUnits", "objectBoundingBox");
             if (units_obb && !has_box) {
                 X->nrefs--;
-                group_drop(s, gi);
+                group_drop(X, gi);
                 return;
             }
             style root, cs;
@@ -3261,7 +3364,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             g->clip0 = c0;
             g->clip1 = s->nit;
             if (g->clip1 == g->clip0) { /* an empty clip path clips everything away */
-                group_drop(s, gi);
+                group_drop(X, gi);
                 return;
             }
             float cb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
@@ -3273,7 +3376,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             int content_obb = attr_is(&mt, "maskContentUnits", "objectBoundingBox");
             if ((!units_user || content_obb) && !has_box) {
                 X->nrefs--;
-                group_drop(s, gi);
+                group_drop(X, gi);
                 return;
             }
             float rw = units_user ? s->vb[2] : 1, rh = units_user ? s->vb[3] : 1, reg[4], rm[6];
@@ -3285,7 +3388,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             else b1u_mat_mul(O, st->ctm, rm);
             if (reg[2] <= 0 || reg[3] <= 0) {
                 X->nrefs--;
-                group_drop(s, gi);
+                group_drop(X, gi);
                 return;
             }
             style root, ms;
@@ -3312,7 +3415,7 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             memcpy(g->mreg, reg, sizeof reg);
             memcpy(g->mm, rm, sizeof rm);
             if (g->mask1 == g->mask0) { /* an empty mask hides everything */
-                group_drop(s, gi);
+                group_drop(X, gi);
                 return;
             }
             float mb[4];
@@ -3323,7 +3426,12 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
     }
     g = &s->gr[gi];
     if (bb[0] >= bb[2] || bb[1] >= bb[3]) {
-        group_drop(s, gi);
+        if (coff < 0 && moff < 0 && g->fx < 0 && !(bb[0] <= bb[2] && bb[1] <= bb[3])) { /* drawings at alpha 0 alone */
+            g->bb[0] = g->bb[1] = 1e30f;
+            g->bb[2] = g->bb[3] = -1e30f;
+            return;
+        }
+        group_drop(X, gi);
         return;
     }
     memcpy(g->bb, bb, sizeof bb);
@@ -3378,6 +3486,7 @@ static int vclip_begin(pctx *X) {
     memset(g, 0, sizeof *g);
     g->opacity = 1;
     g->fx = -1;
+    g->vclip = 1;
     g->sh0 = s->nsh;
     g->c0 = s->ncmd;
     g->pt0 = s->npat;
@@ -3398,7 +3507,7 @@ static void vclip_end(pctx *X, int gi, const float r[4], const float ctm[6]) {
     memcpy(in, bb, sizeof in);
     rect_meet(in, rb);
     if (in[0] >= in[2] || in[1] >= in[3]) { /* nothing drawn, or nothing inside */
-        group_drop(s, gi);
+        group_drop(X, gi);
         return;
     }
     int axis = (ctm[1] == 0 && ctm[2] == 0) || (ctm[0] == 0 && ctm[3] == 0);
@@ -3651,6 +3760,7 @@ static void draw_markers(pctx *X, const style *st, int depth) {
         float sc = m->user_units ? 1 : st->sw;
         if (sc <= 0 || !ref_push(X, m->off)) continue;
         X->markers++;
+        X->vr_unknown++; /* Blink adds the marker's bounds to its path's visual rect */
         float a = m->orient_auto ? v[i].ang + (m->orient_auto == 2 && k == 0 ? 180.0f : 0.0f) : m->orient, r = a * (SVG_PI / 180.0f);
         float A[6] = {sc, 0, 0, sc, -m->ref[0] * sc, -m->ref[1] * sc}, R[6] = {cosf(r), sinf(r), -sinf(r), cosf(r), v[i].x, v[i].y}, C[6];
         b1u_mat_mul(A, R, C);
@@ -3658,7 +3768,9 @@ static void draw_markers(pctx *X, const style *st, int depth) {
         style cs = m->ms;
         b1u_mat_mul(m->V, C, cs.ctm);
         int vc = m->clip ? vclip_begin(X) : -1;
+        X->in_marker++;
         walk_children(X, m->content, &cs, depth + 1);
+        X->in_marker--;
         if (vc >= 0) {
             float vr[4] = {0, 0, m->mw, m->mh};
             vclip_end(X, vc, vr, C);
@@ -3804,6 +3916,7 @@ static int pattern_paint(pctx *X, const style *st, const char *url, const float 
         int snl = X->nloc, scl = X->caploc, scf = X->caplflag, sai = X->arc_inner, sdep = X->pdepth;
         const float *sbo = X->bbox_over;
         float semb = X->emb;
+        int sgeom = X->geom; /* the painted shape's, for its visual rect */
         X->loc = NULL;
         X->lflag = NULL;
         X->nloc = X->caploc = X->caplflag = X->arc_inner = 0;
@@ -3830,6 +3943,7 @@ static int pattern_paint(pctx *X, const style *st, const char *url, const float 
         X->pdepth = sdep;
         X->bbox_over = sbo;
         X->emb = semb;
+        X->geom = sgeom;
         X->nrefs--;
         if (X->failed || k < 0) return 1;
         s->it[k].idx = s->nit;
@@ -4519,6 +4633,7 @@ typedef struct {
     aaa_path ap;        /* a path for Skia's filler (aaa.c) */
     int no_aaa;         /* B1U_SVG_AAA=0: fill with the area rasterizer alone */
     int fxd;            /* drawing a filter's input: its layer's clip is wide open (tile_span) */
+    int lbon, lb[4];    /* drawing into an 8-bit layer with bounds: [lb0, lb2) x [lb1, lb3) on the canvas */
 } rctx;
 
 /* a pattern's tile rasterized at one scale: premultiplied 8-bit RGBA, as Skia keeps it */
@@ -5666,6 +5781,7 @@ static void hair_dashes(const hctx *H, const poly *D, int cap) {
 static void tile_span(int v, int t, int n, int pc, int *a, int *b, int *o, int *c0, int *c1);
 static void px_range(float lo, float hi, int wa, int wb, int *a, int *b);
 static void tile_mat(const float m[6], int x, int y, float mt[6]);
+static int layer_dev(const rctx *R, int *ox, int *oy, int *dx, int *dy, int c[4]);
 
 /* the bounds of a hairline path's points under m (dashes: of D, on the page, less the tile's
  * corner (ox, oy)); 0 when there are none or they are not finite */
@@ -5724,32 +5840,38 @@ static void hair_draw(rctx *R, const painter *Pn, const b1u_svg *s, const shape 
         for (int tx = pr[0]; tx < pr[2];) {
             int xa, xb, ox, cx0, cx1;
             tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
+            int lc[4] = {cx0, cy0, cx1, cy1}, lox = ox, loy = oy, dx, dy, in = layer_dev(R, &lox, &loy, &dx, &dy, lc);
+            int ly0 = lc[1], ly1 = lc[3];
+            cx0 = lc[0];
+            cx1 = lc[2];
             hctx H;
             memset(&H, 0, sizeof H);
             H.R = R;
             H.Pn = Pn;
-            H.ox = ox;
-            H.oy = oy;
+            H.ox = lox;
+            H.oy = loy;
             H.wxa = xa > R->xa ? xa : R->xa;
             H.wxb = xb < R->xb ? xb : R->xb;
             H.wya = ya > R->ya ? ya : R->ya;
             H.wyb = yb < R->yb ? yb : R->yb;
             float mt[6], tb[4];
             tile_mat(m, ox, oy, mt);
-            if (H.wxa < H.wxb && H.wya < H.wyb && hair_bounds(s, sh, mt, D, ox, oy, tb)) {
+            mt[4] -= (float)dx;
+            mt[5] -= (float)dy;
+            if (in && H.wxa < H.wxb && H.wya < H.wyb && hair_bounds(s, sh, mt, D, lox, loy, tb)) {
                 double ib[4] = {floor(tb[0]) - capout, floor(tb[1]) - capout, ceil(tb[2]) + capout, ceil(tb[3]) + capout};
-                if (ib[0] < cx1 && cx0 < ib[2] && ib[1] < cy1 && cy0 < ib[3]) { /* not quickReject */
-                    if (!(ib[0] >= cx0 && ib[1] >= cy0 && ib[2] <= cx1 && ib[3] <= cy1)) {
+                if (ib[0] < cx1 && cx0 < ib[2] && ib[1] < ly1 && ly0 < ib[3]) { /* not quickReject */
+                    if (!(ib[0] >= cx0 && ib[1] >= ly0 && ib[2] <= cx1 && ib[3] <= ly1)) {
                         H.cl[0] = cx0;
-                        H.cl[1] = cy0;
+                        H.cl[1] = ly0;
                         H.cl[2] = cx1;
-                        H.cl[3] = cy1;
+                        H.cl[3] = ly1;
                         H.clip = H.cl;
                         for (int k = 0; k < 4; k++) H.outset[k] = (float)H.cl[k] + (k < 2 ? -1.0f : 1.0f);
                         H.inset[0] = (float)cx0 + 1;
-                        H.inset[1] = (float)cy0 + 1;
+                        H.inset[1] = (float)ly0 + 1;
                         H.inset[2] = (float)cx1 - 1;
-                        H.inset[3] = (float)cy1 - 1;
+                        H.inset[3] = (float)ly1 - 1;
                         if (H.inset[0] > H.inset[2] || H.inset[1] > H.inset[3]) H.inset[0] = H.inset[1] = H.inset[2] = H.inset[3] = 0;
                     }
                     if (D) hair_dashes(&H, D, sh->cap);
@@ -5794,15 +5916,17 @@ static void tile_draw(rctx *R, const b1u_svg *s, ptile *t) {
     int rect[4] = {0, 0, t->bw, t->bh};
     float M[6] = {t->ex, 0, 0, t->ey, 0, 0};
     size_t n = (size_t)t->bw * (size_t)t->bh;
-    int cw = R->cw, chh = R->chh, tw = R->tw, th = R->th; /* the tile is the canvas its filters see */
-    R->cw = t->bw; /* and one device: Skia draws the tile's picture into one bitmap */
+    int cw = R->cw, chh = R->chh, tw = R->tw, th = R->th, lbon = R->lbon; /* the tile is the canvas its filters see */
+    R->cw = t->bw; /* and one device: Skia draws the tile's picture into one bitmap, outside any layer */
     R->chh = t->bh;
     R->tw = R->th = -1;
+    R->lbon = 0;
     float *buf = render_offscreen(R, s, r->i0, r->i1, rect, M);
     R->cw = cw;
     R->chh = chh;
     R->tw = tw;
     R->th = th;
+    R->lbon = lbon;
     t->px = buf ? malloc(n * 4) : NULL;
     if (t->px)
         for (size_t i = 0; i < n * 4; i++) {
@@ -5952,6 +6076,30 @@ static void tile_window(aaa_blitter *B, int wxa, int wxb, int wya, int wyb, int 
     B->yb = yb < wyb ? yb : wyb;
     B->ox = ox;
     B->oy = oy;
+}
+
+/* Inside an 8-bit layer with bounds, a draw goes to the layer's own device: the bounds
+ * rounded out on the canvas, met with the tile's clip c (SkCanvas::internalSaveLayer), whose
+ * corner becomes the device's (*ox, *oy, and *dx, *dy its offset from the tile's corner,
+ * which the draw's matrix loses: SkDevice::setDeviceCoordinateSystem) and whose whole extent
+ * becomes the clip. 0 when the layer misses the tile. */
+static int layer_dev(const rctx *R, int *ox, int *oy, int *dx, int *dy, int c[4]) {
+    *dx = *dy = 0;
+    if (!R->lbon) return 1;
+    int l0 = R->lb[0] - *ox, t0 = R->lb[1] - *oy, l1 = R->lb[2] - *ox, t1 = R->lb[3] - *oy;
+    if (l0 < c[0]) l0 = c[0];
+    if (t0 < c[1]) t0 = c[1];
+    if (l1 > c[2]) l1 = c[2];
+    if (t1 > c[3]) t1 = c[3];
+    if (l0 >= l1 || t0 >= t1) return 0;
+    *dx = l0;
+    *dy = t0;
+    *ox += l0;
+    *oy += t0;
+    c[0] = c[1] = 0;
+    c[2] = l1 - l0;
+    c[3] = t1 - t0;
+    return 1;
 }
 
 /* a matrix into the device of the tile whose corner is (x, y) */
@@ -6144,13 +6292,15 @@ static int aaa_fill_poly(const rctx *R, aaa_path *P, const poly *Q, aaa_blitter 
         for (int tx = r[0]; tx < r[2];) {
             int xa, xb, ox, cx0, cx1;
             tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
-            int clip[4] = {cx0, cy0, cx1, cy1};
-            tile_window(B, xa0, xb0, ya0, yb0, xa, xb, ya, yb, ox, oy);
-            aaa_poly_path(P, Q, ox, oy);
-            int rc = aaa_fill_path(P, 0, clip, B);
-            tile_window(B, xa0, xb0, ya0, yb0, INT_MIN, INT_MAX, INT_MIN, INT_MAX, 0, 0);
-            if (rc && first) return -1;
-            first = 0;
+            int clip[4] = {cx0, cy0, cx1, cy1}, lox = ox, loy = oy, dx, dy;
+            if (layer_dev(R, &lox, &loy, &dx, &dy, clip)) {
+                tile_window(B, xa0, xb0, ya0, yb0, xa, xb, ya, yb, lox, loy);
+                aaa_poly_path(P, Q, lox, loy);
+                int rc = aaa_fill_path(P, 0, clip, B);
+                tile_window(B, xa0, xb0, ya0, yb0, INT_MIN, INT_MAX, INT_MIN, INT_MAX, 0, 0);
+                if (rc && first) return -1;
+                first = 0;
+            }
             if (xb >= r[2]) break;
             tx = xb;
         }
@@ -6195,11 +6345,15 @@ static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const sh
         for (int tx = pr[0]; tx < pr[2];) {
             int xa, xb, ox, cx0, cx1;
             tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
-            int clip[4] = {cx0, cy0, cx1, cy1}, done = 0;
+            int clip[4] = {cx0, cy0, cx1, cy1}, done = 0, lox = ox, loy = oy, dx, dy;
             float mt[6], r[4];
             tile_mat(m, ox, oy, mt);
-            tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, ox, oy);
-            if (rect && plain_dev_rect(s, sh, mt, r) && fits_in_fixed(r)) {
+            if (!layer_dev(R, &lox, &loy, &dx, &dy, clip)) done = 1; /* the layer misses this tile */
+            mt[4] -= (float)dx;
+            mt[5] -= (float)dy;
+            tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, lox, loy);
+            if (done) {
+            } else if (rect && plain_dev_rect(s, sh, mt, r) && fits_in_fixed(r)) {
                 aaa_fill_rect(r[0], r[1], r[2], r[3], clip, &B);
                 done = 1;
             } else if (decor) {
@@ -6216,8 +6370,8 @@ static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const sh
             if (!done) {
                 aaa_shape_path(P, s, sh, mt);
                 if (aaa_fill_path(P, sh->evenodd, clip, &B) && first) return -1;
+                first = 0;
             }
-            first = 0;
             if (xb >= pr[2]) break;
             tx = xb;
         }
@@ -6228,6 +6382,7 @@ static int aaa_fill_shape(const rctx *R, aaa_path *P, const b1u_svg *s, const sh
 }
 
 static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target *T, const float m[6], float opacity) {
+    if (!(sh->bb[0] <= sh->bb[2] && sh->bb[1] <= sh->bb[3])) return; /* a drawing at alpha 0: no ink */
     float msc = mat_scale(m);
     { /* skip shapes outside the target */
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -6311,14 +6466,18 @@ static void draw_shape(rctx *R, const b1u_svg *s, const shape *sh, const target 
                             int xa, xb, ox, cx0, cx1;
                             tile_span(tx, R->tw, R->cw, !R->fxd, &xa, &xb, &ox, &cx0, &cx1);
                             float mt[6], t[4];
+                            int clip[4] = {cx0, cy0, cx1, cy1}, lox = ox, loy = oy, dx, dy;
                             tile_mat(m, ox, oy, mt);
-                            plain_dev_rect(s, sh, mt, t);
-                            float bb[4] = {t[0] - sx / 2, t[1] - sy / 2, t[2] + sx / 2, t[3] + sy / 2};
-                            if (!step) ok = fits_in_fixed(bb);
-                            else {
-                                int clip[4] = {cx0, cy0, cx1, cy1};
-                                tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, ox, oy);
-                                aaa_frame_rect(t[0], t[1], t[2], t[3], sx, sy, clip, &B);
+                            if (layer_dev(R, &lox, &loy, &dx, &dy, clip)) {
+                                mt[4] -= (float)dx;
+                                mt[5] -= (float)dy;
+                                plain_dev_rect(s, sh, mt, t);
+                                float bb[4] = {t[0] - sx / 2, t[1] - sy / 2, t[2] + sx / 2, t[3] + sy / 2};
+                                if (!step) ok = fits_in_fixed(bb);
+                                else {
+                                    tile_window(&B, wxa, wxb, wya, wyb, xa, xb, ya, yb, lox, loy);
+                                    aaa_frame_rect(t[0], t[1], t[2], t[3], sx, sy, clip, &B);
+                                }
                             }
                             if (xb >= pr[2]) break;
                             tx = xb;
@@ -6468,6 +6627,7 @@ static float *render_offscreen(rctx *R, const b1u_svg *s, int i0, int i1, const 
 
 /* one group: its content offscreen, then its filter, clip path, mask and opacity */
 static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T, const float m[6], float opacity) {
+    if (!(g->opacity > 0) || !(g->bb[0] <= g->bb[2] && g->bb[1] <= g->bb[3])) return 0; /* no ink */
     float ob[4];
     float r4[4] = {g->bb[0], g->bb[1], g->bb[2] - g->bb[0], g->bb[3] - g->bb[1]};
     rect_aabb(r4, m, ob);
@@ -6485,7 +6645,35 @@ static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T
          * (saveLayerAlpha), its alpha rounded to 8 bits half up */
         unsigned a8 = skia_u8(g->opacity * opacity);
         if (!a8) return 0;
+        int lbon = R->lbon, lb0[4];
+        memcpy(lb0, R->lb, sizeof lb0);
+        if (g->lb_ok && m[1] == 0 && m[2] == 0) {
+            /* the bounds Blink gives the layer, mapped to the canvas and rounded out
+             * (skif's paramToLayer(...).roundOut()), met with any layer it is inside */
+            float x0 = m[0] * g->lb[0] + m[4], x1 = m[0] * g->lb[2] + m[4], y0 = m[3] * g->lb[1] + m[5], y1 = m[3] * g->lb[3] + m[5];
+            float q[4] = {fminf(x0, x1), fminf(y0, y1), fmaxf(x0, x1), fmaxf(y0, y1)};
+            int L[4];
+            for (int k = 0; k < 4; k++) {
+                float v = k < 2 ? floorf(q[k]) : ceilf(q[k]);
+                L[k] = v < -(float)(1 << 28) ? -(1 << 28) : v > (float)(1 << 28) ? (1 << 28) : (int)v;
+            }
+            if (lbon) {
+                if (L[0] < lb0[0]) L[0] = lb0[0];
+                if (L[1] < lb0[1]) L[1] = lb0[1];
+                if (L[2] > lb0[2]) L[2] = lb0[2];
+                if (L[3] > lb0[3]) L[3] = lb0[3];
+            }
+            for (int k = 0; k < 2; k++) {
+                if (out[k] < L[k]) out[k] = L[k];
+                if (out[k + 2] > L[k + 2]) out[k + 2] = L[k + 2];
+            }
+            if (out[0] >= out[2] || out[1] >= out[3]) return 0;
+            R->lbon = 1;
+            memcpy(R->lb, L, sizeof L);
+        }
         uint8_t *lb = render_offscreen8(R, s, g->start + 1, g->end, out, m);
+        R->lbon = lbon;
+        memcpy(R->lb, lb0, sizeof lb0);
         if (!lb) return -1;
         composite_p8(T, lb, out, a8);
         free(lb);
@@ -6520,9 +6708,12 @@ static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T
         }
         if (cr[0] >= cr[2] || cr[1] >= cr[3] || out[0] >= out[2] || out[1] >= out[3]) return 0;
     }
+    int lbon = R->lbon;
+    R->lbon &= !f; /* a filter reads beyond the layer's bounds: B1U keeps none around one */
     R->fxd += f != NULL;
     float *buf = render_offscreen(R, s, g->start + 1, g->end, cr, m);
     R->fxd -= f != NULL;
+    R->lbon = lbon;
     if (!buf) return -1;
     if (f) {
         size_t n = (size_t)(cr[2] - cr[0]) * (size_t)(cr[3] - cr[1]);

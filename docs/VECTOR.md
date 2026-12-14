@@ -255,6 +255,22 @@ build them:
   comes between the opacity and the draw: the group keeps its layer when, inside it, the
   shape has a transform of its own, sits in a transformed group, or is drawn by a `<use>`
   with x or y or inside a nested `<svg>`.
+- Each such layer is as big as Blink bounds it (`paint_chunks_to_cc_layer.cc`): the union
+  of its drawings' visual rects, a nested layer's bounds included and the clip of a nested
+  `<svg>` left out. A shape's visual rect is its box (the path's tight bounds) grown by half
+  the stroke width, times the miter limit for a path with miter joins (a square cap with a
+  limit under √2 gives √2), or √2 for square caps on a path or a line; a `<rect>`, circle or
+  ellipse grows by half the width alone, and a path of one segment, a move and a line, is a
+  line (`SkPath::isLine`). The rect is rounded out in the shape's own space, before its
+  transform; Skia rounds the union out on the canvas and makes the layer that big, inside
+  the tile's clip. A path whose control points reach past the layer is cut at its extremes
+  against the layer's edge (Skia's edge clipper), which moves its edge pixels. B1U knows
+  these rects for fills and strokes but not for text or markers; a group holding those, or
+  a clip path, mask or filter, keeps the old layer, as wide as the tile.
+- A paint at alpha 0 is still a drawing to Chromium, and a group at opacity 0 still a layer
+  that blends nothing: each counts toward the bounds of the layer it is in, and keeps a
+  group that also holds another drawing from folding. B1U keeps them as drawings that put
+  down no ink. A fill of `none`, a hidden shape and a shape of no size are not drawn at all.
 
 **Threads and exactness.** The bytes do not depend on the thread count, filters
 included. A blur reads rows beyond its band, so each band draws that margin of rows too.
@@ -383,11 +399,17 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
   colour fills, matches Chromium exactly, pixel for pixel; with the layers in float, 131,400
   of its pixels were off. A sheet of eight groups, one holding another (circles, thin
   strokes, a rect with a stroke, a gradient, a quad, 0.999, black and white), matches
-  exactly but for two of them. A gradient in a layer is 1 of 255 off at 1,165 pixels, as
-  B1U blends gradients in float. A black quad at 0.45 is off at 107 pixels, by up to 11 of
-  255. Most likely Chromium bounds the layer by what is drawn in it, and Skia's edge
-  clipper then cuts the quad's curve at those bounds; that is an inference (the same quad
-  drawn without the layer matches exactly). A 520 × 120 sheet of shapes crossing the page's
+  exactly but for one of them: a gradient in a layer is 1 of 255 off at 1,165 pixels, as
+  B1U blends gradients in float. The quad at 0.45 there was off at 107 pixels, by up to 12
+  of 255, until the layers were bounded as Blink bounds them; Chromium confirms the cause,
+  as widening the layer with a faint rect changes exactly those pixels. 34 sheets of that
+  quad, with lines, paths, rects, a scaled rect, square caps, miter limits 4 and 4.2,
+  invisible and hidden rects and groups at opacity 0 setting the layer's right edge just
+  short of or just past the quad's control point, match Chromium on the quad pixel for
+  pixel, but for a quad inside a nested `<svg>` that clips (1 off at 72 pixels: B1U draws
+  that clip in float). Two rows of groups, a rect at 0.5 beside a rect at alpha 0, of no
+  paint, hidden, of no width, in a group at opacity 0, or a shape with one paint at alpha
+  0, give Chromium's 126 or 127 in all 12. A 520 × 120 sheet of shapes crossing the page's
   edge, at a group opacity of 0.999, matches exactly; it was 1 off at 212 pixels.
 - Filters are where B1U is furthest from Chromium now. Chromium draws a filter's input tile
   by tile, each into an 8-bit layer whose bounds are the tile's clip mapped back through
@@ -553,8 +575,15 @@ setting.
   - layers: group opacity at 0.6, 0.5 inside 0.7, 0.999 and 0.3, with the ink of each
     channel and eleven pixels at Chromium's values, black at 0.5 at Chromium's 126, a
     pattern-filled rect whose opacity folds into its paint (243 112 112 inside the stars,
-    where a layer would give 243 111 111), and ten arrangements of one shape at 0.5, folded
-    or not as Chromium folds them (transforms, `<use>`, a nested `<svg>`).
+    where a layer would give 243 111 111), ten arrangements of one shape at 0.5, folded
+    or not as Chromium folds them (transforms, `<use>`, a nested `<svg>`), and twelve with
+    drawings at alpha 0 beside them, at Chromium's 126 or 127;
+  - layer bounds: fourteen sheets of two quads at 0.45 whose layer ends short of or past
+    the quads' control points (lines, paths of one segment and of two, square caps, miter
+    limits, a `<rect>`'s stroke, a rect rounded out before its scale, rects at alpha 0, of
+    no paint and hidden, a group at opacity 0, a layer inside a layer), six of the quads'
+    edge pixels on each at Chromium's values, and the bounded layers drawn in tiles at
+    1600 × 1200 the same on 1 and 7 threads.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.

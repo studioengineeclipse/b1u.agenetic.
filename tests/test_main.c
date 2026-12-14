@@ -3080,6 +3080,151 @@ static void test_svg_layers(void) {
         CHECK(!bad, "opacity folds into the paint only where Chromium folds it (%d of 10 differ)", bad);
         free(px);
     }
+    /* A paint at alpha 0 is still a drawing to Chromium, and a group at opacity 0 still a layer:
+     * beside a rect each keeps the group's layer (126), where a fill of none, a hidden rect or
+     * one of no width does not (127). Chromium's values, at x = 15 + 30 i. */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='20'>"
+                  "<g opacity='0.5'><rect x='5' y='5' width='20' height='10'/><rect x='5' y='5' width='20' height='10' fill-opacity='0'/></g>"
+                  "<g opacity='0.5'><rect x='35' y='5' width='20' height='10'/><rect x='35' y='5' width='20' height='10' fill='none'/></g>"
+                  "<g opacity='0.5'><rect x='65' y='5' width='20' height='10'/><rect x='65' y='5' width='20' height='10' visibility='hidden'/></g>"
+                  "<g opacity='0.5'><rect x='95' y='5' width='20' height='10'/><g opacity='0'><rect x='95' y='5' width='20' height='10'/></g></g>"
+                  "<g opacity='0.5'><rect x='125' y='5' width='20' height='10'/>"
+                  "<rect x='125' y='5' width='20' height='10' fill='#fff' fill-opacity='0' stroke='#000' stroke-opacity='0'/></g>"
+                  "<g opacity='0.5'><rect x='155' y='5' width='20' height='10'/><rect x='155' y='5' width='0' height='10'/></g></svg>",
+                  200, 20);
+    if (px) {
+        static const int want[6] = {126, 127, 127, 126, 126, 127};
+        int bad = 0;
+        for (int i = 0; i < 6; i++) {
+            int v = svg_px(px, 200, 30 * i + 15, 10)[0];
+            if (v != want[i]) {
+                if (!bad) fprintf(stderr, "  group %d: %d, Chromium %d\n", i, v, want[i]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "drawings at alpha 0 keep a layer as in Chromium (%d of 6 differ)", bad);
+        free(px);
+    }
+    /* One shape whose fill or stroke is at alpha 0 draws twice, so its group keeps a layer
+     * (126); a fill of none or a stroke of no width leaves one draw, folded (127). Chromium's
+     * values, on the stroke (x = 6 + 30 i) and inside (x = 15 + 30 i). */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='30'>"
+                  "<g opacity='0.5'><rect x='5' y='5' width='20' height='20' fill-opacity='0' stroke='#000' stroke-width='6'/></g>"
+                  "<g opacity='0.5'><rect x='35' y='5' width='20' height='20' stroke='#000' stroke-opacity='0' stroke-width='6'/></g>"
+                  "<g opacity='0.5'><rect x='65' y='5' width='20' height='20' fill='none' stroke='#000' stroke-width='6'/></g>"
+                  "<g opacity='0.5'><rect x='95' y='5' width='20' height='20' stroke='#000' stroke-width='0'/></g>"
+                  "<g opacity='0.5'><rect x='125' y='5' width='20' height='20' fill='#000' fill-opacity='0'/></g>"
+                  "<rect x='155' y='5' width='20' height='20' fill-opacity='0' stroke='#000' stroke-width='6' opacity='0.5'/></svg>",
+                  200, 30);
+    if (px) {
+        static const int edge[6] = {126, 126, 127, 127, 255, 126}, in[6] = {255, 126, 255, 127, 255, 255};
+        int bad = 0;
+        for (int i = 0; i < 6; i++) {
+            int e = svg_px(px, 200, 30 * i + 6, 15)[0], v = svg_px(px, 200, 30 * i + 15, 15)[0];
+            if (e != edge[i] || v != in[i]) {
+                if (!bad) fprintf(stderr, "  rect %d: stroke %d inside %d, Chromium %d %d\n", i, e, v, edge[i], in[i]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "a paint at alpha 0 still counts as a draw for the fold (%d of 6 differ)", bad);
+        free(px);
+    }
+}
+
+/* A layer's bounds as Blink sets them (paint_chunks_to_cc_layer.cc): the union of its drawings'
+ * visual rects, each the shape's box (its tight bounds) grown by half the stroke width, times
+ * the miter limit on a path with miter joins or sqrt 2 for square caps on a path or line, and
+ * rounded out in the shape's own space; Skia rounds the union out on the canvas and makes the
+ * layer that big. Two quads in a group at 0.45 bulge right to x = 371.3 with a control point at
+ * 380.6, and reach up to y = 119.1 with a control point at 110.4: unless the layer reaches past
+ * both, Skia cuts the quads at their extremes against its edge (SkEdgeClipper), which moves
+ * their edge pixels by up to 12. A faint rect at the start of the group widens the layer up and
+ * left; what follows it decides the right edge. Chromium's pixels on the quads' edge: */
+static void test_svg_layer_bounds(void) {
+    section("svg layers: each layer as big as Blink bounds it");
+    static const struct {
+        int x, y, cut, whole;
+    } qe[] = {{367, 150, 223, 235}, {336, 122, 238, 249}, {351, 130, 148, 159}, {325, 120, 185, 176}, {363, 142, 223, 215}, {346, 127, 144, 152}};
+    static const struct {
+        const char *what, *pre, *post;
+        int cut;
+    } sh[] = {
+        {"the quads alone", "", "", 1},
+        {"a path of one segment is a line: butt caps add half the width (376)", "F", "<path d='M360 230 L360 280' stroke='#246' stroke-width='32'/>", 1},
+        {"a path of one segment with square caps: sqrt 2 (383)", "F", "<path d='M360 230 L360 280' stroke='#246' stroke-width='32' stroke-linecap='square'/>", 0},
+        {"<line> with square caps (383)", "F", "<line x1='360' y1='240' x2='360' y2='280' stroke='#246' stroke-width='32' stroke-linecap='square'/>", 0},
+        {"a path with miter joins, limit 4 (380)", "F", "<path d='M340 230 L360 250 L340 270' stroke='#246' stroke-width='10' fill='none'/>", 1},
+        {"a path with miter joins, limit 4.2 (381)", "F",
+         "<path d='M340 230 L360 250 L340 270' stroke='#246' stroke-width='10' fill='none' stroke-miterlimit='4.2'/>", 0},
+        {"a <rect>'s stroke adds half its width, square caps or not (380)", "F",
+         "<rect x='300' y='235' width='60' height='30' stroke='#246' stroke-width='40' fill='#9ab' stroke-linecap='square'/>", 1},
+        {"rounded out in the rect's own space, before its scale (385)", "F", "<rect x='54.1' y='35' width='0.1' height='0.1' transform='scale(7)' fill='#246'/>", 0},
+        {"a rect at fill opacity 0 counts (380)", "", "<rect x='370' y='280' width='10' height='10' fill='#246' fill-opacity='0'/>", 1},
+        {"a rect at fill opacity 0 counts (390)", "F", "<rect x='370' y='280' width='20' height='10' fill='#246' fill-opacity='0'/>", 0},
+        {"a group at opacity 0 counts (390)", "F", "<g opacity='0'><rect x='370' y='280' width='20' height='10' fill='#246'/></g>", 0},
+        {"a rect with no paint does not (390)", "F", "<rect x='370' y='280' width='20' height='10' fill='none'/>", 1},
+        {"a hidden rect does not (390)", "F", "<rect x='370' y='280' width='20' height='10' fill='#246' visibility='hidden'/>", 1},
+        {"a layer inside bounds its own content", "", "<rect x='385' y='280' width='10' height='10' fill='#246'/>", -1},
+    };
+    const char *quads = "<path d='M290.3 120.2 Q380.6 110.4 370.2 190.7 L300.4 200.3 Z' fill='#000'/>"
+                        "<path d='M310.4 140.3 Q350.2 130.2 360.6 180.4 Z' fill='#f0e010'/>";
+    const char *faint = "<rect x='280' y='100' width='95' height='120' fill='#fff' fill-opacity='0.004'/>";
+    int nsh = (int)(sizeof sh / sizeof sh[0]), wrong = 0;
+    char svg[2048];
+    for (int i = 0; i < nsh; i++) {
+        if (sh[i].cut < 0) /* the quads in a layer of their own, inside one widened by a rect */
+            snprintf(svg, sizeof svg, "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300'><g opacity='0.45'><g opacity='0.8'>%s</g>%s</g></svg>", quads,
+                     sh[i].post);
+        else
+            snprintf(svg, sizeof svg, "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300'><g opacity='0.45'>%s%s%s</g></svg>", sh[i].pre[0] ? faint : "",
+                     quads, sh[i].post);
+        uint8_t *px = svg_draw(svg, 400, 300);
+        if (!px) {
+            wrong++;
+            continue;
+        }
+        int bad = 0;
+        for (int k = 0; k < 6 && sh[i].cut >= 0; k++) {
+            int v = svg_px(px, 400, qe[k].x, qe[k].y)[0], want = sh[i].cut ? qe[k].cut : qe[k].whole;
+            if (v != want) {
+                if (!bad) fprintf(stderr, "  %s: %d at %d,%d, Chromium %d\n", sh[i].what, v, qe[k].x, qe[k].y, want);
+                bad++;
+            }
+        }
+        if (sh[i].cut < 0) { /* Chromium: the inner layer's quads cut by its own bounds, at 0.8 inside 0.45 (unbounded: 239 179 192 250 224 173) */
+            static const struct {
+                int x, y, v;
+            } nl[] = {{367, 150, 230}, {351, 130, 170}, {325, 120, 199}, {336, 122, 242}, {363, 142, 230}, {346, 127, 166}};
+            for (int k = 0; k < 6; k++)
+                if (svg_px(px, 400, nl[k].x, nl[k].y)[0] != nl[k].v) {
+                    if (!bad) fprintf(stderr, "  %s: %d at %d,%d, Chromium %d\n", sh[i].what, svg_px(px, 400, nl[k].x, nl[k].y)[0], nl[k].x, nl[k].y, nl[k].v);
+                    bad++;
+                }
+        }
+        wrong += bad > 0;
+        free(px);
+    }
+    CHECK(!wrong, "layer bounds as Blink's: %d of %d sheets differ", wrong, nsh);
+    /* bounded layers drawn in tiles and bands: the same on 1 thread as on 7 */
+    snprintf(svg, sizeof svg, "<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300'><g opacity='0.45'>%s%s<g opacity='0.7'>%s</g></g></svg>", faint, quads,
+             "<rect x='54.1' y='35' width='0.1' height='0.1' transform='scale(7)' fill='#246'/>");
+    b1u_svg *s = svg_of(svg);
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 1600, 1200, 0, m);
+        uint8_t *a = malloc(1600 * 1200 * 3), *b = malloc(1600 * 1200 * 3);
+        memset(a, 255, 1600 * 1200 * 3);
+        memset(b, 255, 1600 * 1200 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 1600, 1200, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 1600, 1200, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 1600 * 1200 * 3), "bounded layers: 7 threads draw what 1 thread draws");
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
 }
 
 /* ------------------------------------------------------------------ svg structure */
@@ -3585,6 +3730,7 @@ int main(void) {
     test_svg_blend();
     test_svg_hair_edges();
     test_svg_layers();
+    test_svg_layer_bounds();
     test_svg_text();
     test_vscene();
     test_game();
