@@ -2526,6 +2526,10 @@ typedef struct {
     pt *vwant;    /* per vertex: scratch, the shift its spiral asks for */
     double h;     /* the vertex spacing */
     int *ln0, *ln1; /* per vertex: its neighbours along its line (-1: none; ln0 -2: a junction) */
+    int *vn0, *vn; /* per vertex: the vertices of its part round it (CSR), for placing it */
+    double *vnw;  /* their weights: a Gaussian of the distance in the first key */
+    pt *vcorr;    /* per vertex: scratch, the shift the vertices round it ask for */
+    double *vom;  /* per vertex: scratch, its weight in that consensus */
 } motion;
 
 static void motion_free(motion *M) {
@@ -2533,7 +2537,7 @@ static void motion_free(motion *M) {
     free(M->li), free(M->lj), free(M->lw), free(M->lphi), free(M->lrho), free(M->la), free(M->lbeta);
     free(M->red), free(M->perm), free(M->first), free(M->off), free(M->env), free(M->bx), free(M->by), free(M->wx), free(M->wy), free(M->x);
     free(M->vsim), free(M->vth), free(M->vsc), free(M->vres), free(M->vw), free(M->cd), free(M->cw), free(M->cs), free(M->vwant);
-    free(M->ln0), free(M->ln1);
+    free(M->ln0), free(M->ln1), free(M->vn0), free(M->vn), free(M->vnw), free(M->vcorr), free(M->vom);
     memset(M, 0, sizeof *M);
 }
 
@@ -2608,6 +2612,59 @@ typedef struct {
 static int cmp_dnode(const void *x, const void *y) {
     const dnode *a = x, *b = y;
     return a->deg != b->deg ? a->deg - b->deg : a->i - b->i;
+}
+
+/* how wide the neighbourhood is whose spirals place a vertex: the Gaussian's width, in vertex
+ * spacings */
+#define IB_SHIFT_W 3.0
+
+/* each vertex's neighbours in its part, within three widths sg of it in the first key, with their
+ * Gaussian weights */
+static int motion_nbrs(motion *M, double sg) {
+    int nv = M->nv;
+    M->vcorr = malloc(sizeof(pt) * (size_t)(nv + 1));
+    M->vom = malloc(sizeof(double) * (size_t)(nv + 1));
+    M->vn0 = malloc(sizeof(int) * (size_t)(nv + 1));
+    if (!M->vcorr || !M->vom || !M->vn0) return -1;
+    grid gv;
+    if (grid_build(&gv, M->va, nv, sg)) {
+        grid_free(&gv);
+        return -1;
+    }
+    double r2 = 9 * sg * sg;
+    for (int pass = 0; pass < 2; pass++) {
+        int k = 0;
+        for (int i = 0; i < nv; i++) {
+            M->vn0[i] = k;
+            int cx = grid_cell(&gv, M->va[i].x, gv.x0, gv.gw), cy = grid_cell(&gv, M->va[i].y, gv.y0, gv.gh);
+            for (int yy = cy - 3; yy <= cy + 3; yy++) {
+                if (yy < 0 || yy >= gv.gh) continue;
+                for (int xx = cx - 3; xx <= cx + 3; xx++) {
+                    if (xx < 0 || xx >= gv.gw) continue;
+                    int cell = yy * gv.gw + xx;
+                    for (int c = gv.start[cell]; c < gv.start[cell + 1]; c++) {
+                        int j = gv.idx[c];
+                        if (M->comp[j] != M->comp[i]) continue;
+                        double d = pd2(M->va[i], M->va[j]);
+                        if (d > r2) continue;
+                        if (pass) M->vn[k] = j, M->vnw[k] = ib_exp(-d / (2 * sg * sg));
+                        k++;
+                    }
+                }
+            }
+        }
+        M->vn0[nv] = k;
+        if (!pass) {
+            M->vn = malloc(sizeof(int) * (size_t)(k + 1));
+            M->vnw = malloc(sizeof(double) * (size_t)(k + 1));
+            if (!M->vn || !M->vnw) {
+                grid_free(&gv);
+                return -1;
+            }
+        }
+    }
+    grid_free(&gv);
+    return 0;
 }
 
 /* vertices along the paired lines, links along them and to near neighbours, the parts, and the
@@ -2753,7 +2810,27 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
     M->held = calloc((size_t)nv + 1, 1);
     if (!M->held) goto done;
     double hold2 = (0.6 * step) * (0.6 * step);
+    /* still with something still beside it (a still line, a pivot on one): a vertex of a moving
+     * part that happens to land where it was, with nothing still near it, must not hold the whole
+     * part in place */
     for (int i = 0; i < nv; i++) M->held[i] = pd2(M->va[i], M->vb[i]) <= hold2;
+    {
+        double near2 = (1.5 * h) * (1.5 * h);
+        for (int i = 0; i < nv; i++) {
+            if (!(M->held[i] & 1)) continue;
+            int a0 = M->ln0[i], a1 = M->ln1[i];
+            if ((a0 >= 0 && (M->held[a0] & 1)) || (a1 >= 0 && (M->held[a1] & 1))) {
+                M->held[i] |= 2;
+                continue;
+            }
+            for (int j = 0; j < nv; j++)
+                if (j != i && (M->held[j] & 1) && pd2(M->va[i], M->va[j]) <= near2) {
+                    M->held[i] |= 2;
+                    break;
+                }
+        }
+        for (int i = 0; i < nv; i++) M->held[i] = (M->held[i] & 2) != 0;
+    }
     for (int c = 0; c < nc; c++) M->pin[c] = -1;
     for (int i = 0; i < nv; i++)
         if (M->held[i]) M->pin[M->comp[i]] = -2;
@@ -3070,6 +3147,7 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         }
         grid_free(&ga), grid_free(&gb2);
     }
+    if (motion_nbrs(M, IB_SHIFT_W * h)) goto done;
     rc = 0;
 done:
     for (int k = 0; k < nt; k++) free(cidx ? cidx[k] : NULL), free(cver ? cver[k] : NULL);
@@ -3150,7 +3228,7 @@ static void motion_eval(motion *M, double u, int arcs, pt shift) {
     }
     /* the shift of each part: the average of what its vertices want, reweighted a few times so the
      * consensus wins over pieces that disagree (a circle paired by its start point slides where it
-     * should turn) */
+     * should turn); it places a vertex where nothing round it counts */
     for (int it = 0; it < 8; it++) {
         for (int c = 0; c < M->ncomp; c++) M->cw[c] = 0, M->cs[c] = 0;
         if (it > 0) { /* the spread: the mean distance from the current shift */
@@ -3175,8 +3253,45 @@ static void motion_eval(motion *M, double u, int arcs, pt shift) {
         }
         for (int c = 0; c < M->ncomp; c++) M->cd[c] = pmul(acc[c], M->cw[c] > 0 ? 1.0 / M->cw[c] : 0);
     }
-    for (int c = 0; c < M->ncomp; c++) M->cd[c] = M->pin[c] >= 0 ? padd(M->cd[c], shift) : P(0, 0);
-    for (int i = 0; i < nv; i++) M->x[i] = padd(M->x[i], M->cd[M->comp[i]]);
+    /* and each vertex's own shift: what the vertices round it want, weighted by nearness and
+     * reweighted the same way against that local consensus. One shift for a whole part let the
+     * solve's slow drift through a large part (a head linked from crown to chin) put the crown
+     * off where both keys have it; the shift that varies smoothly over the part keeps each region
+     * on its own spirals while the links keep the lines' shapes. */
+    {
+        for (int i = 0; i < nv; i++) M->vom[i] = M->vw[i];
+        for (int it = 0; it < 8; it++) {
+            for (int i = 0; i < nv; i++) {
+                int c = M->comp[i];
+                double sw = 0, sx = 0, sy = 0;
+                for (int e = M->vn0[i]; e < M->vn0[i + 1]; e++) {
+                    int j = M->vn[e];
+                    double w = M->vnw[e] * M->vom[j];
+                    sw += w, sx += w * M->vwant[j].x, sy += w * M->vwant[j].y;
+                }
+                M->vcorr[i] = sw > 1e-12 ? P(sx / sw, sy / sw) : M->pin[c] >= 0 ? M->cd[c] : P(0, 0);
+            }
+            if (it == 7) break;
+            for (int c = 0; c < M->ncomp; c++) M->cs[c] = 0, M->cw[c] = 0;
+            for (int i = 0; i < nv; i++) {
+                int c = M->comp[i];
+                M->cs[c] += sqrt(pd2(M->vwant[i], M->vcorr[i]));
+                M->cw[c] += 1;
+            }
+            for (int c = 0; c < M->ncomp; c++) M->cs[c] = M->cs[c] / (M->cw[c] > 0 ? M->cw[c] : 1) + 0.01 * M->h;
+            for (int i = 0; i < nv; i++) {
+                int c = M->comp[i];
+                double r = sqrt(pd2(M->vwant[i], M->vcorr[i])) / M->cs[c];
+                M->vom[i] = M->vw[i] / (1 + r * r);
+            }
+        }
+    }
+    /* a part placed by its held vertices keeps them where they are */
+    for (int i = 0; i < nv; i++) {
+        int c = M->comp[i];
+        if (M->pin[c] >= 0) M->x[i] = padd(M->x[i], padd(M->vcorr[i], shift));
+        else if (!M->held[i]) M->x[i] = padd(M->x[i], M->vcorr[i]);
+    }
 }
 
 /* a sample of a track at u */

@@ -270,12 +270,16 @@ rotation and stretches by its share of its change of length, fitted by least squ
 - a part that turns swings on an arc about its pivot, and keeps its length and its volume. A
   straight average cuts the corner and shrinks it; `--straight` shows that, for comparison;
 - vertices that do not move between the keys are held exactly, so a still line stays still
-  and what turns about it keeps its pivot;
+  and what turns about it keeps its pivot. A vertex holds only with something still beside
+  it (a still line, a pivot on one): one point of a moving part that happens to land where
+  it was does not hold the part in place;
 - a link between parts that slide past each other (a feature moving over a still outline)
   does not turn: it runs straight from one key to the other, so the moving part does not
   swing about the still one;
-- a part held by no still line is placed where its pieces' own spirals put it, by a
-  reweighted consensus;
+- each region of a part is placed where the spirals of the pieces round it put it, by a
+  consensus weighted by nearness (three vertex spacings wide) and reweighted against
+  pieces that disagree. So the fit's slow drift through a large part (a head linked from
+  crown to chin) does not move a region off where both keys put it;
 - a closed line that looks the same turned (a circle, an eye, a wheel) is started so that
   it turns with the lines around it, and does not pull against them.
 
