@@ -507,11 +507,14 @@ typedef struct {
     int n;
     int *s0, *sn; /* per subpath: first sample and count (0 when left out) */
     unsigned char *closed;
+    int *per; /* per subpath: the samples once round a ring (a closed line, or an open one that
+               * ends within three samples of where it starts, as traced line art draws a
+               * ring), else 0 */
     int nsub;
 } sset;
 
 static void sset_free(sset *s) {
-    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed);
+    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per);
     memset(s, 0, sizeof *s);
 }
 
@@ -521,7 +524,8 @@ static int sset_build(sset *S, const drawing *d, const unsigned char *use, doubl
     S->s0 = calloc((size_t)d->nsp + 1, sizeof(int));
     S->sn = calloc((size_t)d->nsp + 1, sizeof(int));
     S->closed = calloc((size_t)d->nsp + 1, 1);
-    if (!S->s0 || !S->sn || !S->closed) return -1;
+    S->per = calloc((size_t)d->nsp + 1, sizeof(int));
+    if (!S->s0 || !S->sn || !S->closed || !S->per) return -1;
     for (int i = 0; i < d->nsp; i++) S->closed[i] = (unsigned char)d->sp[i].closed;
     int total = 0;
     for (int i = 0; i < d->nsp; i++) {
@@ -553,6 +557,8 @@ static int sset_build(sset *S, const drawing *d, const unsigned char *use, doubl
             S->t[o + k] = pnorm(psub(S->p[o + b], S->p[o + a]));
             S->sub[o + k] = i;
         }
+        if (q->closed) S->per[i] = m;
+        else if (m >= 8 && pd2(S->p[o], S->p[o + m - 1]) <= 9 * step * step) S->per[i] = m - 1;
     }
     return 0;
 }
@@ -1652,7 +1658,7 @@ static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, un
                 k++;
                 continue;
             }
-            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bn = SB->sn[sbj], bcl = SB->closed[sbj];
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bcl = SB->per[sbj] > 0, bn = bcl ? SB->per[sbj] : SB->sn[sbj];
             /* the run: from k while the kept samples stay on sbj, gaps of two or fewer bridged */
             int last = k;
             for (int e = k + 1; e < cnt; e++) {
@@ -1697,6 +1703,140 @@ static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, un
     return 0;
 }
 
+/* the runs of each line of A kept only where they go along their line of B in one order. Of the
+ * runs on one line of B, the ones that follow each other along it the way they follow each other
+ * along A, one way round, the most samples in all, are kept: a line paired piece by piece with
+ * pieces of another taken in a jumbled order, some forwards and some back, would cross itself
+ * between the keys. A run of eight or more samples of A that gets under a quarter as far along
+ * B from its first to its last (a stretch of line squashed to a point, or folded back on
+ * itself) goes too. */
+typedef struct {
+    int q0, q1, b, n;
+    double s, e;
+} orun;
+
+static int order_runs(const sset *SA, const sset *SB, const int *snap, unsigned char *mt) {
+    int cap = 0;
+    orun *ru = NULL;
+    double *val = NULL, *a = NULL, *z = NULL;
+    int *prv = NULL, *idx = NULL, *chain = NULL;
+    unsigned char *keep = NULL;
+    int rc = -1;
+    for (int sa = 0; sa < SA->nsub; sa++) {
+        int cnt = SA->sn[sa], o = SA->s0[sa], cl = SA->per[sa] > 0;
+        if (cnt < 2) continue;
+        /* a closed line is read from the start of its longest gap, or else from a change of partner */
+        int st = 0;
+        if (cl) {
+            int bl = 0, bs = -1;
+            for (int k = 0; k < cnt; k++) {
+                if (mt[o + k] || !mt[o + (k + cnt - 1) % cnt]) continue;
+                int l = 0;
+                while (l < cnt && !mt[o + (k + l) % cnt]) l++;
+                if (l > bl) bl = l, bs = k;
+            }
+            if (bs < 0)
+                for (int k = 0; k < cnt && bs < 0; k++) {
+                    int kp = (k + cnt - 1) % cnt;
+                    if (mt[o + k] && (!mt[o + kp] || SB->sub[snap[o + k]] != SB->sub[snap[o + kp]])) bs = k;
+                }
+            if (bs < 0) continue; /* kept all round, on one line: one run */
+            st = bs;
+        }
+        int nr = 0;
+        for (int q = 0; q < cnt;) {
+            int k = (st + q) % cnt;
+            if (!mt[o + k]) {
+                q++;
+                continue;
+            }
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bcl = SB->per[sbj] > 0, bn = bcl ? SB->per[sbj] : SB->sn[sbj];
+            int lq = q, n = 1;
+            double s = snap[o + k] - bo, prev = s;
+            for (int e = q + 1; e < cnt; e++) {
+                int ke = (st + e) % cnt;
+                if (mt[o + ke] && SB->sub[snap[o + ke]] == sbj) {
+                    double v = snap[o + ke] - bo;
+                    if (bcl) {
+                        while (v - prev > bn / 2.0) v -= bn;
+                        while (prev - v > bn / 2.0) v += bn;
+                    }
+                    prev = v, lq = e, n++;
+                } else if (mt[o + ke] || e - lq > 2)
+                    break;
+            }
+            if (nr == cap) {
+                int nc = cap ? 2 * cap : 32;
+                void *p1 = realloc(ru, sizeof(orun) * (size_t)nc), *p2;
+                if (!p1) goto done;
+                ru = p1;
+                p2 = realloc(val, sizeof(double) * 3 * (size_t)nc);
+                if (!p2) goto done;
+                val = p2;
+                p1 = realloc(prv, sizeof(int) * 3 * (size_t)nc);
+                if (!p1) goto done;
+                prv = p1;
+                p2 = realloc(keep, (size_t)nc);
+                if (!p2) goto done;
+                keep = p2;
+                cap = nc;
+                a = val + cap, z = val + 2 * cap, idx = prv + cap, chain = prv + 2 * cap;
+            }
+            ru[nr].q0 = q, ru[nr].q1 = lq, ru[nr].b = sbj, ru[nr].n = n, ru[nr].s = s, ru[nr].e = prev;
+            nr++;
+            q = lq + 1;
+        }
+        for (int r = 0; r < nr; r++) keep[r] = 0;
+        for (int r = 0; r < nr; r++) {
+            int sbj = ru[r].b, done_b = 0;
+            for (int r2 = 0; r2 < r; r2++)
+                if (ru[r2].b == sbj) done_b = 1;
+            if (done_b) continue;
+            int m = 0;
+            for (int r2 = r; r2 < nr; r2++)
+                if (ru[r2].b == sbj) idx[m++] = r2;
+            int bcl = SB->per[sbj] > 0, bn = bcl ? SB->per[sbj] : SB->sn[sbj];
+            double tol = 3, bestv = -1;
+            int bestm = 0;
+            for (int dir = 1; dir >= -1; dir -= 2)
+                for (int f = 0; f < m; f++) {
+                    const orun *F = &ru[idx[f]];
+                    if (dir * (F->e - F->s) < -2) continue;
+                    for (int t = f; t < m; t++) {
+                        const orun *T = &ru[idx[t]];
+                        double d0 = dir * (T->s - F->s);
+                        if (bcl) d0 -= bn * floor(d0 / bn);
+                        a[t] = d0, z[t] = d0 + dir * (T->e - T->s);
+                        val[t] = -1, prv[t] = -1;
+                        if (dir * (T->e - T->s) < -2 || (bcl && z[t] > bn + tol)) continue;
+                        if (t == f) {
+                            val[t] = T->n;
+                            continue;
+                        }
+                        for (int p = f; p < t; p++)
+                            if (val[p] >= 0 && a[t] >= z[p] - tol && a[t] >= a[p] && val[p] + T->n > val[t]) val[t] = val[p] + T->n, prv[t] = p;
+                    }
+                    for (int t = f; t < m; t++)
+                        if (val[t] > bestv) {
+                            bestv = val[t], bestm = 0;
+                            for (int p = t; p >= 0; p = prv[p]) chain[bestm++] = idx[p];
+                        }
+                }
+            for (int c = 0; c < bestm; c++) keep[chain[c]] = 1;
+        }
+        for (int r = 0; r < nr; r++) {
+            int len = ru[r].q1 - ru[r].q0;
+            if (len >= 7 && fabs(ru[r].e - ru[r].s) + 1 < 0.25 * len) keep[r] = 0;
+            if (keep[r]) continue;
+            for (int q = ru[r].q0; q <= ru[r].q1; q++) mt[o + (st + q) % cnt] = 0;
+        }
+    }
+    rc = 0;
+done:
+    free(ru), free(val), free(prv), free(keep);
+    return rc;
+}
+
 /* every run of A's kept samples on one line of B (gaps of two or fewer bridged), its places along
  * B smoothed by a local straight-line fit over a Gaussian of 2 hs samples (hs: the line spacing in
  * samples), kept in order; a closed line paired round the whole of a closed line goes evenly round */
@@ -1704,9 +1844,10 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
     double sg = 2 * hs;
     int R = (int)ceil(3 * sg);
     double *sv = malloc(sizeof(double) * (size_t)(SA->n + 1)), *sm = malloc(sizeof(double) * (size_t)(SA->n + 1));
-    double *gw = malloc(sizeof(double) * (size_t)(R + 1));
-    if (!sv || !sm || !gw) {
-        free(sv), free(sm), free(gw);
+    double *gw = malloc(sizeof(double) * (size_t)(R + 1)), *bv = malloc(sizeof(double) * (size_t)(SA->n + 1));
+    int *bc = malloc(sizeof(int) * (size_t)(SA->n + 1));
+    if (!sv || !sm || !gw || !bv || !bc) {
+        free(sv), free(sm), free(gw), free(bv), free(bc);
         return -1;
     }
     for (int d = 0; d <= R; d++) gw[d] = ib_exp(-(double)d * d / (2 * sg * sg));
@@ -1717,7 +1858,7 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
                 k++;
                 continue;
             }
-            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bn = SB->sn[sbj], bcl = SB->closed[sbj];
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bcl = SB->per[sbj] > 0, bn = bcl ? SB->per[sbj] : SB->sn[sbj];
             int last = k;
             for (int e = k + 1; e < cnt; e++) {
                 if (mt[o + e] && SB->sub[snap[o + e]] == sbj) last = e;
@@ -1750,9 +1891,9 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
             /* round the whole loop (a closed line of A paired all round a closed line of B): evenly
              * round it, from where the pairing puts it on average, as a ring or an eye that moves
              * or opens is paired; its points do not slide round it */
-            int loop = SA->closed[sa] && bcl && L == cnt && fabs(fabs(tot) - bn) < 0.25 * bn + 2;
+            int loop = SA->per[sa] > 0 && bcl && L == cnt && fabs(fabs(tot) - bn) < 0.25 * bn + 2;
             if (loop) {
-                double rate = dir * (double)bn / L, off = 0;
+                double rate = dir * (double)bn / SA->per[sa], off = 0;
                 for (int e = 0; e < L; e++) off += sv[e] - e * rate;
                 off /= L;
                 for (int e = 0; e < L; e++) {
@@ -1775,8 +1916,18 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
                 double den = s0 * s2 - s1 * s1;
                 sm[e] = den > 1e-12 ? (t0 * s2 - s1 * t1) / den : t0 / s0;
             }
-            for (int e = 1; e < L; e++)
-                if ((sm[e] - sm[e - 1]) * dir < 0) sm[e] = sm[e - 1];
+            /* kept in order: the nearest places that go one way (pooled where they turn back), so
+             * a run that folds back is pressed flat where it folds, not held at its first place */
+            int nb = 0;
+            for (int e = 0; e < L; e++) {
+                bv[nb] = dir * sm[e], bc[nb] = 1, nb++;
+                while (nb > 1 && bv[nb - 2] > bv[nb - 1]) {
+                    bv[nb - 2] = (bv[nb - 2] * bc[nb - 2] + bv[nb - 1] * bc[nb - 1]) / (bc[nb - 2] + bc[nb - 1]);
+                    bc[nb - 2] += bc[nb - 1], nb--;
+                }
+            }
+            for (int b = 0, e = 0; b < nb; b++)
+                for (int c = 0; c < bc[b]; c++) sm[e++] = dir * bv[b];
             for (int e = 0; e < L; e++) {
                 int j = (int)floor(sm[e] + 0.5);
                 if (bcl) j = ((j % bn) + bn) % bn;
@@ -1786,7 +1937,7 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
             k = last + 1;
         }
     }
-    free(sv), free(sm), free(gw);
+    free(sv), free(sm), free(gw), free(bv), free(bc);
     return 0;
 }
 
@@ -1929,7 +2080,9 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * dynamic programming, B's index moving on by 0, 1 or 2 samples for each sample of A (one
      * way along the line, the run's), within a band about the first snaps, the partners as near
      * as they can be to where the field put the samples. A partner the field pulled back along
-     * the line (so the line would fold over itself between the keys) is laid in its place. */
+     * the line (so the line would fold over itself between the keys) is laid in its place. Only
+     * the runs that go along their line of B in one order are kept, before and after. */
+    if (order_runs(&SA, &SB, snap, mt)) goto done;
     if (align_runs(&SA, &SB, y, snap, mt, step)) goto done;
     /* each kept run grown along its line of B, sample by sample, while the next sample of A,
      * carried by the run's own motion (the similarity of its last few samples), lands within
@@ -1945,7 +2098,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         }
         double r2 = 0.25 * rsnap * rsnap;
         for (int sa = 0; sa < SA.nsub; sa++) {
-            int cnt = SA.sn[sa], o = SA.s0[sa], cl = SA.closed[sa];
+            int cnt = SA.sn[sa], o = SA.s0[sa], cl = SA.per[sa] > 0;
             if (cnt < 2) continue;
             for (int dir = -1; dir <= 1; dir += 2)
                 for (int k = 0; k < cnt; k++) {
@@ -1966,14 +2119,18 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                     if (q < 2) continue;
                     simil S = procrustes(qa, qb, NULL, q, 0.5, 2);
                     double sm = sqrt(S.lr * S.lr + S.li * S.li);
-                    int jp = snap[o + k], bo = SB.s0[sbj], bn = SB.sn[sbj], bcl = SB.closed[sbj];
-                    /* the way the run goes along B's line: from its last two samples */
-                    int kb = k - dir;
-                    if (cl) kb = (kb + cnt) % cnt;
-                    if (kb < 0 || kb >= cnt || !mt[o + kb] || SB.sub[snap[o + kb]] != sbj) continue;
-                    int db = jp - snap[o + kb];
-                    if (bcl && db > bn / 2) db -= bn;
-                    if (bcl && db < -bn / 2) db += bn;
+                    int jp = snap[o + k], bo = SB.s0[sbj], bcl = SB.per[sbj] > 0, bn = bcl ? SB.per[sbj] : SB.sn[sbj];
+                    /* the way the run goes along B's line: over its last K samples (one step can
+                     * go either way where the pairing stood still) */
+                    int db = 0;
+                    for (int z = 0, i = k, prevb = jp; z < q - 1; z++) {
+                        i -= dir;
+                        if (cl) i = (i + cnt) % cnt;
+                        int d1 = prevb - snap[o + i];
+                        if (bcl && d1 > bn / 2) d1 -= bn;
+                        if (bcl && d1 < -bn / 2) d1 += bn;
+                        db += d1, prevb = snap[o + i];
+                    }
                     if (db == 0) continue;
                     int bdir = db > 0 ? 1 : -1;
                     for (int i = nx, steps = 0; !mt[o + i] && steps < cnt; steps++) {
@@ -2002,6 +2159,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * pairing does not slide to and fro along a line that only moved (a ring's points bunched on
      * one side and spread on the other, by the pull of a line near it), while a line that
      * stretches more in one part than another keeps that */
+    if (order_runs(&SA, &SB, snap, mt)) goto done;
     if (evenout_runs(&SA, &SB, snap, mt, h / step)) goto done;
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {

@@ -242,11 +242,16 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
 
 Each line of the first key is then paired with the line of the second it lands on, a run
 of points at a time. A line keeps to one partner: points that land on a neighbouring line
-(the top of an eye on the lid above it) are moved onto the line most of it lands on. Each
-run is re-aligned in order along both lines, so it neither folds back nor lags. Then it is
-grown from its ends along the same line, while the next points keep to the run's own move.
-Last, the points are spread evenly along each run, and all the way round a closed line
-paired whole, so a line does not stretch in one place and bunch up in another.
+(the top of an eye on the lid above it) are moved onto the line most of it lands on. The
+runs must follow each other along the partner in the order they follow each other along the
+line, one way round: of the runs on one partner, the in-order set with the most points is
+kept, and a run squashed to a point or folded back on itself is dropped. A line paired
+piece by piece in a jumbled order would cross itself on the way. Each run is re-aligned in
+order along both lines, so it neither folds back nor lags. Then it is grown from its ends
+along the same line, the way the run goes, while the next points keep to the run's own
+move. Last, the points are spread evenly along each run, and all the way round a closed line
+paired whole, so a line does not stretch in one place and bunch up in another. A traced line
+that ends where it starts (line art draws a ring as an open stroke) is taken as a ring.
 
 A line or tone that only one key has is in the drawings of that key's half of the move,
 whole. It is not drawn on like a pen writing, and not faded. It rides on the paired lines
