@@ -3855,6 +3855,351 @@ static void test_ntrace(void) {
     free(img), free(px);
 }
 
+/* ---- the in-betweener */
+
+/* a stroked shape's curve, sampled: its centre (by length), mean radius about it, the spread of
+ * that radius, its length and its ends */
+typedef struct {
+    double cx, cy, r, rmin, rmax, len, x0, y0, x1, y1;
+    int closed;
+} ib_meas;
+
+static void ib_measure(const b1u_svg_shape *sh, ib_meas *m) {
+    memset(m, 0, sizeof *m);
+    double px = 0, py = 0, fx = 0, fy = 0, sx = 0, sy = 0, L = 0;
+    static double xs[200000], ys[200000], ws[200000];
+    int n = 0;
+    for (int c = 0; c < sh->ncmd; c++) {
+        const b1u_path_cmd *k = &sh->cmd[c];
+        if (k->op == B1U_PATH_MOVE) {
+            px = fx = k->p[0], py = fy = k->p[1];
+            if (c == 0) m->x0 = px, m->y0 = py;
+            continue;
+        }
+        double ox = px, oy = py; /* the segment's start */
+        for (int i = 1; i <= 32 && n < 200000; i++) {
+            double t = i / 32.0, qx, qy;
+            if (k->op == B1U_PATH_CUBIC) {
+                double a = (1 - t) * (1 - t) * (1 - t), b = 3 * t * (1 - t) * (1 - t), cc = 3 * t * t * (1 - t), d = t * t * t;
+                qx = a * ox + b * k->p[0] + cc * k->p[2] + d * k->p[4], qy = a * oy + b * k->p[1] + cc * k->p[3] + d * k->p[5];
+            } else {
+                double ex = k->op == B1U_PATH_LINE ? k->p[0] : fx, ey = k->op == B1U_PATH_LINE ? k->p[1] : fy;
+                qx = ox + (ex - ox) * t, qy = oy + (ey - oy) * t;
+            }
+            double w = hypot(qx - px, qy - py);
+            xs[n] = (qx + px) / 2, ys[n] = (qy + py) / 2, ws[n++] = w;
+            sx += w * (qx + px) / 2, sy += w * (qy + py) / 2, L += w;
+            px = qx, py = qy;
+        }
+        if (k->op == B1U_PATH_CLOSE) m->closed = 1;
+    }
+    m->x1 = px, m->y1 = py, m->len = L;
+    if (L <= 0) return;
+    m->cx = sx / L, m->cy = sy / L;
+    double rs = 0;
+    m->rmin = 1e9;
+    for (int i = 0; i < n; i++) {
+        double r = hypot(xs[i] - m->cx, ys[i] - m->cy);
+        rs += r * ws[i];
+        if (ws[i] > 0) m->rmin = fmin(m->rmin, r), m->rmax = fmax(m->rmax, r);
+    }
+    m->r = rs / L;
+}
+
+/* the stroked shapes of an SVG text, measured, in drawing order (up to max) */
+static int ib_shapes(const char *svg, size_t n, ib_meas *out, int max) {
+    char err[256];
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    int ns = 0, k = 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns && k < max; i++)
+        if (sh[i].stroke) ib_measure(&sh[i], &out[k++]);
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return k;
+}
+
+static char *ib_read(const char *path, size_t *n) {
+    uint8_t *t = b1u_read_file(path, n);
+    return (char *)t;
+}
+
+/* a circle as four cubics, started at its right */
+static void ib_circle(char *o, size_t cap, double cx, double cy, double r, const char *paint) {
+    double k = 0.5522847498 * r;
+    size_t L = strlen(o);
+    snprintf(o + L, cap - L,
+             "<path d=\"M%.3f %.3f C%.3f %.3f %.3f %.3f %.3f %.3f C%.3f %.3f %.3f %.3f %.3f %.3f C%.3f %.3f %.3f %.3f %.3f %.3f "
+             "C%.3f %.3f %.3f %.3f %.3f %.3fZ\" %s/>\n",
+             cx + r, cy, cx + r, cy + k, cx + k, cy + r, cx, cy + r, cx - k, cy + r, cx - r, cy + k, cx - r, cy, cx - r, cy - k, cx - k, cy - r,
+             cx, cy - r, cx + k, cy - r, cx + r, cy - k, cx + r, cy, paint);
+}
+
+/* a pendulum key: a ceiling bar, a rod from the pivot (200, 60), a ring bob 200 below at `deg` */
+static char *ib_pendulum(double deg) {
+    char *o = calloc(1, 4096);
+    double a = deg * M_PI / 180, s = sin(a), c = cos(a), bx = 200 + 200 * s, by = 60 + 200 * c;
+    snprintf(o, 4096,
+             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"360\" viewBox=\"0 0 480 360\">\n"
+             "<rect width=\"480\" height=\"360\" fill=\"#ffffff\"/>\n"
+             "<path d=\"M150 60 L250 60\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/>\n"
+             "<path d=\"M200 60 L%.3f %.3f\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/>\n",
+             bx - 20 * s, by - 20 * c);
+    ib_circle(o, 4096, bx, by, 20, "fill=\"none\" stroke=\"#000\" stroke-width=\"3\"");
+    strcat(o, "</svg>\n");
+    return o;
+}
+
+/* a ball (a filled, outlined circle) at x, y */
+static char *ib_ball(double x, double y) {
+    char *o = calloc(1, 4096);
+    snprintf(o, 4096, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"360\" viewBox=\"0 0 480 360\">\n"
+                      "<rect width=\"480\" height=\"360\" fill=\"#ffffff\"/>\n");
+    ib_circle(o, 4096, x, y, 18, "fill=\"#e04030\" stroke=\"#000\" stroke-width=\"2\"");
+    strcat(o, "</svg>\n");
+    return o;
+}
+
+static double ib_dist(const ib_meas *m) { return hypot(m->cx - 200, m->cy - 60); }
+static double ib_angle(const ib_meas *m) { return atan2(m->cx - 200, m->cy - 60) * 180 / M_PI; }
+
+static void test_inbetween(void) {
+    section("in-betweener: key drawings to in-betweens on arcs, with slow in and slow out");
+    char err[512];
+    b1u_ib_opts o;
+    b1u_ib_defaults(&o);
+    CHECK(o.on == 2 && o.ease == B1U_IB_SLOW_BOTH && o.arcs == 1 && fabsf(o.fps - 24) < 1e-6f, "defaults: on twos, both cushions, arcs");
+    /* two keys of a pendulum, 0 and 80 degrees: the bob swings on its arc about the pivot, the
+     * ceiling and the pivot stay put, the ring stays round */
+    char *A = ib_pendulum(0), *B = ib_pendulum(80);
+    size_t na = strlen(A), nb = strlen(B), len = 0;
+    b1u_ib_stats st;
+    double us[5] = {0, 0.25, 0.5, 0.75, 1};
+    double worst_r = 0, worst_still = 0, worst_round = 0, worst_ang = 0;
+    int ok = 1;
+    for (int q = 0; q < 5; q++) {
+        char *svg = b1u_ib_pair(A, na, B, nb, &o, (float)us[q], &len, &st, err, sizeof err);
+        ib_meas m[4];
+        if (!svg || ib_shapes(svg, len, m, 4) != 3) {
+            ok = 0;
+            free(svg);
+            break;
+        }
+        worst_r = fmax(worst_r, fabs(ib_dist(&m[2]) - 200));
+        worst_ang = fmax(worst_ang, fabs(ib_angle(&m[2]) - 80 * us[q]));
+        worst_still = fmax(worst_still, fmax(fabs(m[0].y0 - 60), fabs(m[0].y1 - 60)));
+        worst_still = fmax(worst_still, fmax(fabs(fmin(m[0].x0, m[0].x1) - 150), fabs(fmax(m[0].x0, m[0].x1) - 250)));
+        worst_still = fmax(worst_still, hypot(m[1].x0 - 200, m[1].y0 - 60));
+        worst_round = fmax(worst_round, m[2].rmax - m[2].rmin);
+        if (q == 2) {
+            char *again = b1u_ib_pair(A, na, B, nb, &o, 0.5f, &len, NULL, err, sizeof err);
+            size_t l2 = again ? strlen(again) : 0;
+            CHECK(again && l2 == strlen(svg) && !memcmp(again, svg, l2), "the same keys give the same bytes");
+            free(again);
+            CHECK(st.paired == 3 && st.by_order == 1 && st.appearing == 0 && st.vanishing == 0 && st.vertices > 10,
+                  "paired by structure: %d lines, %d vertices", st.paired, st.vertices);
+        }
+        free(svg);
+    }
+    CHECK(ok, "in-betweens made: %s", err);
+    CHECK(worst_r < 1.0, "the bob keeps its distance from the pivot (an arc): off by %.3f at worst", worst_r);
+    CHECK(worst_ang < 1.0, "and turns evenly with u: %.3f degrees off at worst", worst_ang);
+    CHECK(worst_still < 0.02, "the ceiling and the pivot stay where they are: %.4f", worst_still);
+    CHECK(worst_round < 0.5, "the ring stays round: radius spread %.3f", worst_round);
+    {
+        b1u_ib_opts so = o;
+        so.arcs = 0;
+        char *svg = b1u_ib_pair(A, na, B, nb, &so, 0.5f, &len, NULL, err, sizeof err);
+        ib_meas m[4];
+        int k = svg ? ib_shapes(svg, len, m, 4) : 0;
+        CHECK(k == 3 && ib_dist(&m[2]) < 160, "straight lines (--straight) cut the corner: the bob %.1f from the pivot", k == 3 ? ib_dist(&m[2]) : 0);
+        free(svg);
+    }
+    {
+        char *svg = b1u_ib_pair(A, na, B, nb, &o, 1.0f, &len, NULL, err, sizeof err);
+        ib_meas m[4];
+        int k = svg ? ib_shapes(svg, len, m, 4) : 0;
+        CHECK(k == 3 && fabs(ib_angle(&m[2]) - 80) < 0.05 && fabs(ib_dist(&m[2]) - 200) < 0.05, "u = 1 is the second key");
+        free(svg);
+        char *bad = b1u_ib_pair(A, na, "hello", 5, &o, 0.5f, &len, NULL, err, sizeof err);
+        CHECK(!bad && err[0], "a broken key is refused: %s", err);
+        free(bad);
+    }
+    /* a line one key has: drawn on from where it meets the drawing */
+    {
+        const char *K1 = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\">"
+                         "<path d=\"M20 100 L180 100\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/></svg>";
+        const char *K2 = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\">"
+                         "<path d=\"M20 100 L180 100\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/>"
+                         "<path d=\"M100 100 L100 30\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/></svg>";
+        double lens[3] = {0, 0, 0};
+        int ns[3] = {0, 0, 0};
+        float uu[3] = {0.05f, 0.5f, 0.98f};
+        for (int q = 0; q < 3; q++) {
+            char *svg = b1u_ib_pair(K1, strlen(K1), K2, strlen(K2), &o, uu[q], &len, &st, err, sizeof err);
+            ib_meas m[4];
+            ns[q] = svg ? ib_shapes(svg, len, m, 4) : 0;
+            if (ns[q] == 2) lens[q] = m[1].len;
+            if (q == 1 && ns[q] == 2)
+                CHECK(hypot(m[1].x0 - 100, m[1].y0 - 100) < 1.0, "it grows from where it meets the line: starts at (%.2f, %.2f)", m[1].x0, m[1].y0);
+            free(svg);
+        }
+        CHECK(st.appearing == 1 && st.paired == 1, "one line paired, one drawn on: %d, %d", st.paired, st.appearing);
+        CHECK(ns[0] == 1 && ns[1] == 2 && ns[2] == 2, "not there at first, then there: %d %d %d lines", ns[0], ns[1], ns[2]);
+        CHECK(lens[1] > 20 && lens[1] < 50 && lens[2] > 68, "drawn on as it goes: %.1f half way, %.1f at the end (of 70)", lens[1], lens[2]);
+    }
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/b1u-ib-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (!mkdtemp(dir)) {
+        CHECK(0, "mkdtemp %s", dir);
+        free(A), free(B);
+        return;
+    }
+    /* three keys: -60, 0 (a breakdown), +60, on ones over 24 frames */
+    {
+        char kp[3][600];
+        double degs[3] = {-60, 0, 60};
+        for (int i = 0; i < 3; i++) {
+            snprintf(kp[i], sizeof kp[i], "%s/key%d.svg", dir, i + 1);
+            char *k = ib_pendulum(degs[i]);
+            b1u_write_file(kp[i], k, strlen(k));
+            free(k);
+        }
+        b1u_ib_key keys[3] = {{kp[0], 0, 0}, {kp[1], 12, 1}, {kp[2], 24, 0}};
+        b1u_ib_opts so = o;
+        so.on = 1;
+        char out[600];
+        snprintf(out, sizeof out, "%s/seq", dir);
+        int rc = b1u_inbetween(keys, 3, &so, out, &st, err, sizeof err);
+        CHECK(!rc && st.drawings == 25 && st.frames == 25, "25 drawings on ones: %s (%d)", err, st.drawings);
+        double ang[25], dist[25];
+        int got = 0;
+        for (int f = 0; f <= 24 && !rc; f++) {
+            char p[700];
+            snprintf(p, sizeof p, "%s/ib_%05d.svg", out, f);
+            size_t n = 0;
+            char *t = ib_read(p, &n);
+            ib_meas m[4];
+            if (t && ib_shapes(t, n, m, 4) == 3) ang[f] = ib_angle(&m[2]), dist[f] = ib_dist(&m[2]), got++;
+            if (f == 0 || f == 12) {
+                size_t kn = 0;
+                char *k = ib_read(kp[f / 12], &kn);
+                CHECK(t && k && kn == n && !memcmp(k, t, n), "frame %d is key %d as drawn", f, f / 12 + 1);
+                free(k);
+            }
+            free(t);
+        }
+        CHECK(got == 25, "every frame read back: %d", got);
+        if (got == 25) {
+            double dmax = 0;
+            for (int f = 0; f <= 24; f++) dmax = fmax(dmax, fabs(dist[f] - 200));
+            CHECK(dmax < 1.5, "the whole swing keeps the arc: %.3f off at worst", dmax);
+            double s01 = ang[1] - ang[0], s1011 = ang[11] - ang[10], s1112 = ang[12] - ang[11], s1213 = ang[13] - ang[12], s2324 = ang[24] - ang[23];
+            CHECK(s01 > 0 && s01 < s1011 / 4, "slow out of the first key: %.2f then %.2f degrees a frame", s01, s1011);
+            CHECK(s1112 > 0.8 * s1011 && s1213 > 0.8 * s1112, "no cushion at the breakdown: %.2f, %.2f, %.2f", s1011, s1112, s1213);
+            CHECK(s2324 > 0 && s2324 < s1213 / 4, "slow into the last key: %.2f against %.2f", s2324, s1213);
+            int mono = 1;
+            for (int f = 1; f <= 24; f++) mono &= ang[f] > ang[f - 1];
+            CHECK(mono, "always on its way: no frame goes back");
+        }
+        char man[700];
+        snprintf(man, sizeof man, "%s/frames.txt", out);
+        size_t mn = 0;
+        char *mt = ib_read(man, &mn);
+        int lines = 0;
+        for (size_t i = 0; mt && i < mn; i++) lines += mt[i] == '\n';
+        CHECK(mt && strstr(mt, "\nfade 0\n") && strstr(mt, "0.5000 ib_00012.svg") && lines == 27, "frames.txt: cut, not faded, with the times (%d lines)",
+              lines);
+        free(mt);
+        /* the vector scene plays it: a layer of the directory */
+        char sc[1024];
+        snprintf(sc, sizeof sc, "size 240 180\nlayer a \"%s\"\n", out);
+        b1u_vscene *v = b1u_vscene_parse(sc, NULL, err, sizeof err);
+        b1u_vscene_info vi;
+        if (v) b1u_vscene_stats(v, &vi);
+        CHECK(v && vi.svgs == 25, "the vector scene reads the in-betweens: %s", v ? "" : err);
+        b1u_vscene_free(v);
+        b1u_ib_key bad[2] = {{kp[0], 10, 0}, {kp[1], 10, 0}};
+        CHECK(b1u_inbetween(bad, 2, &so, out, &st, err, sizeof err) && strstr(err, "frame"), "keys must go forward in time: %s", err);
+        CHECK(b1u_inbetween(bad, 1, &so, out, &st, err, sizeof err) && err[0], "one key is not enough: %s", err);
+    }
+    /* overshoot and anticipation, on a ball that only moves across */
+    {
+        char kp[2][600];
+        for (int i = 0; i < 2; i++) {
+            snprintf(kp[i], sizeof kp[i], "%s/ball%d.svg", dir, i + 1);
+            char *k = ib_ball(100 + 200 * i, 180);
+            b1u_write_file(kp[i], k, strlen(k));
+            free(k);
+        }
+        b1u_ib_key keys[2] = {{kp[0], 0, 0}, {kp[1], 24, 0}};
+        b1u_ib_opts so = o;
+        so.on = 1;
+        so.overshoot = 0.1f;
+        so.anticipation = 0.1f;
+        char out[600];
+        snprintf(out, sizeof out, "%s/ball", dir);
+        int rc = b1u_inbetween(keys, 2, &so, out, &st, err, sizeof err);
+        double xmin = 1e9, xmax = -1e9, x23 = 0;
+        int rounded = 1;
+        for (int f = 1; f < 24 && !rc; f++) {
+            char p[700];
+            snprintf(p, sizeof p, "%s/ib_%05d.svg", out, f);
+            size_t n = 0;
+            char *t = ib_read(p, &n);
+            ib_meas m[2];
+            if (t && ib_shapes(t, n, m, 2) == 1) {
+                xmin = fmin(xmin, m[0].cx), xmax = fmax(xmax, m[0].cx);
+                if (f == 23) x23 = m[0].cx;
+                rounded &= m[0].rmax - m[0].rmin < 0.6;
+            }
+            free(t);
+        }
+        CHECK(!rc && xmin < 100 - 10, "anticipation backs off first: as far as x = %.1f (key at 100)", xmin);
+        CHECK(xmax > 300 + 10 && x23 < xmax && x23 > 300, "overshoot passes the key (x = %.1f, key at 300) and settles (%.1f)", xmax, x23);
+        CHECK(rounded, "the ball keeps its shape");
+    }
+    /* keys from pictures: traced, then in-betweened by geometry */
+    {
+        uint8_t *rgba = malloc(480 * 360 * 4);
+        char *svg[2] = {NULL, NULL};
+        size_t sl[2] = {0, 0};
+        double degs[2] = {0, 50};
+        for (int i = 0; i < 2 && rgba; i++) {
+            char *k = ib_pendulum(degs[i]);
+            b1u_svg *s = b1u_svg_parse(k, strlen(k), err, sizeof err);
+            free(k);
+            uint8_t *rgb = malloc(480 * 360 * 3);
+            float m[6] = {1, 0, 0, 1, 0, 0};
+            memset(rgb, 255, 480 * 360 * 3);
+            if (s && rgb) b1u_svg_render(s, rgb, 480, 360, m, 1);
+            for (int p = 0; p < 480 * 360; p++) rgba[4 * p] = rgb[3 * p], rgba[4 * p + 1] = rgb[3 * p + 1], rgba[4 * p + 2] = rgb[3 * p + 2], rgba[4 * p + 3] = 255;
+            b1u_svg_free(s);
+            free(rgb);
+            b1u_ntrace_opts no;
+            b1u_ntrace_defaults(&no);
+            no.mode = B1U_NTRACE_LINE;
+            svg[i] = b1u_ntrace(rgba, 480, 360, &no, &sl[i], NULL);
+        }
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        char *mid = svg[0] && svg[1] ? b1u_ib_pair(svg[0], sl[0], svg[1], sl[1], &so, 0.5f, &len, &st, err, sizeof err) : NULL;
+        ib_meas m[16];
+        int k = mid ? ib_shapes(mid, len, m, 16) : 0;
+        /* the bob: the shape farthest from the pivot */
+        int bi = -1;
+        for (int i = 0; i < k; i++)
+            if (bi < 0 || ib_dist(&m[i]) > ib_dist(&m[bi])) bi = i;
+        CHECK(mid && st.by_order == 0 && st.paired >= 3, "traced keys paired by geometry: %d lines (%s)", st.paired, err);
+        CHECK(bi >= 0 && fabs(ib_dist(&m[bi]) - 200) < 4 && fabs(ib_angle(&m[bi]) - 25) < 2.5, "and the bob swings on its arc: %.1f from the pivot at %.1f degrees",
+              bi >= 0 ? ib_dist(&m[bi]) : 0, bi >= 0 ? ib_angle(&m[bi]) : 0);
+        free(mid), free(svg[0]), free(svg[1]), free(rgba);
+    }
+    rm_tree(dir);
+    free(A), free(B);
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     use_test_font();
@@ -3894,6 +4239,7 @@ int main(void) {
     test_svg_text();
     test_vscene();
     test_ntrace();
+    test_inbetween();
     test_game();
     test_synth();
     test_ffi();

@@ -40,6 +40,7 @@ typedef struct {
     float base[P_N];
     vtrack tr[P_N];
     float depth, start, end, hold, fade;
+    int fade_set;     /* fade= given on the layer line (a manifest's fade line then does not apply) */
     float sway_amp, sway_rate, sway_rot, sway_phase;
     int first, count; /* the layer's SVGs in v->svg (a sequence when count > 1) */
     float *times;     /* when each SVG of the layer starts */
@@ -197,8 +198,8 @@ static int add_svg(b1u_vscene *v, const char *path, char *err, size_t errn) {
 
 static int cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-/* a layer's SVGs: one file, or a directory (frames.txt with times, else every *.svg in
- * name order, each shown for `hold` seconds) */
+/* a layer's SVGs: one file, or a directory (frames.txt with times and optionally a "fade s"
+ * line, else every *.svg in name order, each shown for `hold` seconds) */
 static int load_layer_svgs(b1u_vscene *v, vlayer *l, const char *path, char *err, size_t errn) {
     l->first = v->nsvg;
     l->count = 0;
@@ -217,6 +218,10 @@ static int load_layer_svgs(b1u_vscene *v, vlayer *l, const char *path, char *err
         while (fgets(line, sizeof line, f)) {
             float t;
             char name[PATH_MAX];
+            if (!strncmp(line, "fade", 4) && (line[4] == ' ' || line[4] == '\t')) { /* how the drawings change: fade 0 cuts */
+                if (sscanf(line + 4, "%f", &t) == 1 && t >= 0 && !l->fade_set) l->fade = t;
+                continue;
+            }
             if (line[0] == '#' || sscanf(line, "%f %4095s", &t, name) != 2) continue;
             char full[PATH_MAX * 2 + 2];
             snprintf(full, sizeof full, "%s/%s", path, name);
@@ -294,7 +299,7 @@ static int set_layer_prop(vlayer *l, const char *k, const char *val, char *err, 
     else if (!strcmp(k, "start")) l->start = f;
     else if (!strcmp(k, "end")) l->end = f;
     else if (!strcmp(k, "hold")) l->hold = f;
-    else if (!strcmp(k, "fade")) l->fade = f;
+    else if (!strcmp(k, "fade")) l->fade = f, l->fade_set = 1;
     else if (!strcmp(k, "loop")) l->loop = f != 0;
     else if (!strcmp(k, "flip")) l->flip = f != 0;
     else {

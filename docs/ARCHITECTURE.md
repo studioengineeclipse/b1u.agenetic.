@@ -25,6 +25,8 @@
    - `svgfx.c` runs filter primitives on those buffers. Blurs are three box passes on exact integer sums; everything else is per pixel, so results do not depend on where a buffer starts.
    - `vscene.c` animates SVG layers from a `.b1v` scene (eased keys, sway, camera with per-layer depth, traced sequences with cross-fades). It exports through the engine's own codecs, with music from the audio engine.
    - `trace.c` runs the Unlimited-SVG sidecar (`tools/usvg/vectorize.py`, PyTorch). One process takes a batch, cached by content hash, and every result is read back with `svg.c`. This is the only machine-learning component, and it is optional.
+   - `ntrace.c` is the native tracer: pictures and video frames to SVG in C, as colour regions or as line-art strokes. `vgeom.c` holds the curve fitting it shares with the in-betweener.
+   - `inbetween.c` makes the drawings between key drawings: it pairs the keys' lines (ids, drawing order, or registration of piece-wise similarities turned about the joints), moves them as rigidly as the keys allow over a mesh solved by least squares (envelope Cholesky), holds what does not move, carries parts along circle splines through three or more keys, and spaces the drawings with slow in and slow out, anticipation and overshoot. Only + − × ÷ and square roots, with its own series for turns: the same keys give the same bytes everywhere.
 
 ## Determinism contract
 

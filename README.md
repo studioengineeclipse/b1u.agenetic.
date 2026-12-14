@@ -28,7 +28,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 852 unit/property + 98 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 885 unit/property + 107 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -233,6 +233,7 @@ different world. The world can be painted, drawn, or printed with the STROKE fin
 ./bin/b1u vectorize key.png --engine native -o key.svg   # the native tracer: no model, same bytes on every machine
 ./bin/b1u vectorize clip.mp4 --every 0.5 -o shots/  # frames of a video, with frames.txt timing
 ./bin/b1u svg ref.svg -w 3840 -o ref-4k.png         # B1U's own rasterizer, any size
+./bin/b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swing.gif   # the drawings between keys
 ./bin/b1u animate scene.b1v -o scene.avi            # SVG layers, keys, camera parallax, music
 ./bin/b1u video shots/ -o retrace.avi               # render/video take .b1v, .svg and traced dirs too
 ```
@@ -257,6 +258,14 @@ decorations, and synthetic bold and italic. With the same fonts it matches Chrom
 mean error of 0.05–0.85 of 255 on its text sheets, and 3.0 on a page of small text, where
 Chromium hints the glyphs and B1U does not. Not yet: `textPath`, right-to-left text,
 complex scripts and colour emoji.
+
+**In-betweens.** `b1u inbetween` draws the frames between key drawings, the way an
+animator's in-betweens are drawn. It pairs the lines of the keys and moves them as rigidly
+as the keys allow, so a part that turns swings on an arc about its pivot and keeps its
+volume. Lines that do not move stay exactly still. Three or more keys carry the motion
+along a circle spline through them, so a breakdown bends the path. The spacing has slow
+out and slow in, anticipation and overshoot, on ones, twos or threes. Keys are SVGs, or
+pictures of pencil keys traced as line art. See [docs/VECTOR.md](docs/VECTOR.md).
 
 **Scenes.** A `.b1v` scene animates SVG layers into video: eased keys, an idle sway, and a
 camera with per-layer depth for parallax. Sequence layers play traced frames, with
@@ -455,7 +464,7 @@ src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
-src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing
+src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing, native tracer, in-betweener
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio

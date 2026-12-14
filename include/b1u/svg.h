@@ -66,6 +66,34 @@ void b1u_mat_mul(const float a[6], const float b[6], float r[6]);
 int b1u_mat_inv(const float a[6], float r[6]);
 
 
+/* ---- the drawing as data, for tools that edit or animate drawings (the in-betweener): every
+ * shape the image draws, in document order, its outline in root user space with its paint.
+ * Clip paths, masks, and the insides of markers and patterns are left out; group opacity is
+ * folded into the colours, and a gradient or pattern paint becomes one mean colour. */
+#define B1U_PATH_MOVE 0
+#define B1U_PATH_LINE 1
+#define B1U_PATH_CUBIC 2
+#define B1U_PATH_CLOSE 3
+typedef struct {
+    int op;     /* B1U_PATH_* */
+    float p[6]; /* MOVE, LINE: the point (p[0], p[1]); CUBIC: two control points, then the end */
+} b1u_path_cmd;
+
+typedef struct {
+    b1u_path_cmd *cmd;
+    int ncmd;
+    int fill, stroke;                   /* 0 none, 1 a colour, 2 a gradient or pattern (its mean colour) */
+    float fill_rgba[4], stroke_rgba[4]; /* 0..1, straight alpha, every opacity applied */
+    float stroke_width;                 /* root user units */
+    int cap, join;                      /* cap: 0 butt, 1 round, 2 square; join: 0 miter, 1 round, 2 bevel */
+    int evenodd;                        /* the fill rule */
+    char id[64];                        /* the element's id, or "" */
+} b1u_svg_shape;
+
+/* the shapes (n of them), or NULL when there are none; free with b1u_svg_shapes_free */
+b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n);
+void b1u_svg_shapes_free(b1u_svg_shape *sh, int n);
+
 /* ---- tracing: images and video frames into SVG (Unlimited-SVG through the Python
  * sidecar tools/usvg/vectorize.py; src/svg/trace.c). The model redraws an existing
  * picture as SVG; it does not make pictures from text. */
@@ -130,6 +158,70 @@ char *b1u_ntrace(const uint8_t *rgba, int w, int h, const b1u_ntrace_opts *o, si
 int b1u_ntrace_file(const char *in, const char *out, const b1u_ntrace_opts *o, b1u_ntrace_stats *st, char *err, size_t errn);
 /* an image file as RGBA8 (caller frees): PNG natively, other formats through ffmpeg */
 int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, size_t errn);
+
+/* ---- the in-betweener (src/svg/inbetween.c): the drawings between key drawings, made as an
+ * animator's in-betweens are. The keys' lines are paired (by element id, by drawing order when
+ * the keys have the same structure, else by registering one drawing onto the other), and the
+ * in-betweens move them as rigidly as the keys allow: a part that turns between the keys swings
+ * on an arc about its pivot instead of sliding along the straight line between its positions
+ * (as-rigid-as-possible interpolation over a mesh of the drawing), and a run of three or more
+ * keys carries the drawing along a circle spline through them, so a breakdown bends the path.
+ * The spacing follows the timing chart: slow out of a key, slow into the next, even through a
+ * breakdown; anticipation backs off before the first move and overshoot passes the last key and
+ * settles. Lines that do not move between the keys stay exactly where they are (and what turns
+ * about them keeps its pivot); a closed line that looks the same turned (a circle, an eye) turns
+ * with the lines around it. Lines found in only one key are drawn on (or off) from where they
+ * meet the drawing.
+ * Deterministic: the same keys give the same SVG bytes on every machine. */
+#define B1U_IB_EVEN 0
+#define B1U_IB_SLOW_OUT 1  /* leave each key slowly */
+#define B1U_IB_SLOW_IN 2   /* arrive at each key slowly */
+#define B1U_IB_SLOW_BOTH 3 /* both: the usual chart */
+
+#define B1U_IB_MATCH_AUTO 0  /* ids, then the drawing order when the keys have the same structure, else geometry */
+#define B1U_IB_MATCH_ORDER 1 /* shape i with shape i (the keys must have the same structure) */
+#define B1U_IB_MATCH_SHAPE 2 /* geometry only: register the drawings and pair the lines that land on each other */
+
+typedef struct {
+    float fps;          /* frames per second (24) */
+    int on;             /* a new drawing every `on` frames: 1 ones, 2 twos (the default), 3 threes */
+    int ease;           /* the spacing between keys: B1U_IB_* (SLOW_BOTH) */
+    float ease_power;   /* how strong the cushions are (2; 1 is even) */
+    float anticipation; /* back by this fraction of the first move before it starts (0) */
+    float overshoot;    /* past the last key by this fraction of the last move, then settle (0) */
+    int match;          /* B1U_IB_MATCH_* */
+    int arcs;           /* 1: parts move on arcs (the default); 0: straight lines, for comparison */
+    float tolerance;    /* curve fit tolerance of the written paths, in drawing units (0.1) */
+} b1u_ib_opts;
+
+typedef struct {
+    const char *path; /* the key's SVG */
+    int frame;        /* its frame on the timeline (frames start at 0) */
+    int breakdown;    /* 1: a breakdown: the motion passes through it without cushions */
+} b1u_ib_key;
+
+typedef struct {
+    int drawings;     /* SVGs written, the keys included */
+    int frames;       /* frames on the timeline */
+    int paired;       /* lines paired between keys (over all gaps) */
+    int appearing;    /* lines drawn on */
+    int vanishing;    /* lines drawn off */
+    int vertices;     /* the motion meshes' vertices and the links between them (over all gaps) */
+    int links;
+    int by_order;     /* gaps whose keys were paired by structure (the rest by ids or geometry) */
+    double ms;
+} b1u_ib_stats;
+
+void b1u_ib_defaults(b1u_ib_opts *o);
+
+/* the in-betweens of n keys (frames increasing): dir/ib_00000.svg ... one per drawing (the keys
+ * copied as they are) and dir/frames.txt with the time of each. Returns 0 on success. */
+int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const char *dir, b1u_ib_stats *st, char *err, size_t errn);
+
+/* one in-between of two keys (SVG texts) at position u (0: the first key, 1: the second; outside
+ * 0..1 the motion carries on): the SVG text (the caller frees), or NULL with err */
+char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, const b1u_ib_opts *o, float u, size_t *len,
+                  b1u_ib_stats *st, char *err, size_t errn);
 
 #ifdef __cplusplus
 }

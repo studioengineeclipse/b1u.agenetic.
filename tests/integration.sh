@@ -293,6 +293,36 @@ if command -v ffprobe >/dev/null 2>&1; then
     if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/scene.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: vector AVI = MJPEG + PCM"; else bad "ffprobe vector AVI"; fi
 fi
 
+echo "[in-betweens: key drawings to the drawings between them]"
+cat > "$OUT/key1.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180"><rect width="240" height="180" fill="#ffffff"/>
+<path d="M80 20 L160 20" fill="none" stroke="#222" stroke-width="2"/><path d="M120 20 L120 120" fill="none" stroke="#222" stroke-width="2"/>
+<circle cx="120" cy="132" r="12" fill="#e04030" stroke="#222" stroke-width="2"/></svg>
+SVG
+cat > "$OUT/key2.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180"><rect width="240" height="180" fill="#ffffff"/>
+<path d="M80 20 L160 20" fill="none" stroke="#222" stroke-width="2"/><path d="M120 20 L206.6 70" fill="none" stroke="#222" stroke-width="2"/>
+<circle cx="217" cy="76" r="12" fill="#e04030" stroke="#222" stroke-width="2"/></svg>
+SVG
+run "in-between two keys on twos" "$B" inbetween "$OUT/key1.svg" "$OUT/key2.svg" -o "$OUT/ib" --at 0,12 --png
+n=$(ls "$OUT/ib"/ib_*.svg 2>/dev/null | wc -l)
+if [ "$n" -eq 7 ] && grep -q "^fade 0$" "$OUT/ib/frames.txt" && [ -s "$OUT/ib/ib_00006.png" ] && cmp -s "$OUT/key1.svg" "$OUT/ib/ib_00000.svg"; then
+    ok "7 drawings (the keys as drawn), cut not faded, previews drawn"
+else bad "in-between output: $n SVGs"; fi
+run "the same again" "$B" inbetween "$OUT/key1.svg" "$OUT/key2.svg" -o "$OUT/ib2" --at 0,12
+same=1
+for f in "$OUT/ib"/ib_*.svg; do cmp -s "$f" "$OUT/ib2/$(basename "$f")" || same=0; done
+if [ "$same" -eq 1 ]; then ok "in-betweens: same bytes twice"; else bad "in-betweens differ between runs"; fi
+sed 's/fill="#e04030"/fill="none"/' "$OUT/key1.svg" > "$OUT/line1.svg"
+sed 's/fill="#e04030"/fill="none"/' "$OUT/key2.svg" > "$OUT/line2.svg"
+run "pencil keys as pictures" "$B" svg "$OUT/line1.svg" -o "$OUT/key1.png"
+run "pencil keys as pictures (2)" "$B" svg "$OUT/line2.svg" -o "$OUT/key2.png"
+run "in-between traced keys into a GIF" "$B" inbetween "$OUT/key1.png" "$OUT/key2.png" -o "$OUT/ibp" --at 0,8 --on 1 --video "$OUT/ibp.gif"
+if [ -s "$OUT/ibp.gif" ] && grep -q "native tracer" "$OUT/ibp/keys/key_01.svg" && [ "$(ls "$OUT/ibp"/ib_*.svg | wc -l)" -eq 9 ]; then
+    ok "traced keys: labelled by the tracer, 9 drawings, a GIF"
+else bad "traced-key in-betweens"; fi
+if "$B" inbetween "$OUT/key1.svg" -o "$OUT/ib3" >/dev/null 2>&1; then bad "one key accepted"; else ok "one key is refused"; fi
+
 echo "[independent validation of B1U-written files]"
 if command -v ffprobe >/dev/null 2>&1; then
     if ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$OUT/city.avi" | tr '\n' ' ' | grep -q "mjpeg pcm_s16le"; then ok "ffprobe: AVI = MJPEG + PCM"; else bad "ffprobe AVI"; fi

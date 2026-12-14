@@ -10,6 +10,8 @@ sequences) and exported as video with the engine's music.
 image / video ──► b1u vectorize ──┬─► Unlimited-SVG (Python sidecar) ──► .svg (+ cache)
                                   └─► native tracer (C, no model) ─────► .svg
                                                                           │
+key drawings (.svg, or pencil keys traced) ──► b1u inbetween ──► in-betweens + frames.txt
+                                                                          │
 .b1v scene (layers, keys, camera) ─────────────────────────────────────► vector scene
                                                                           │
                PNG / GIF / AVI (MJPEG + music) / Y4M ◄── native SVG rasterizer (C)
@@ -183,6 +185,100 @@ image is never traced twice.
 (127, 127, 127), as upstream does. The sidecar narrows the SVG's viewBox to the image's
 own area and sets its width and height to the image's size. The SVG therefore lines up
 with the source picture, and the grey border falls outside the view.
+
+## In-betweens (`b1u inbetween`)
+
+An animator draws the keys and the breakdowns; the in-betweens are the drawings between
+them. `b1u inbetween` makes the in-betweens from key drawings. A key is an SVG, or a picture
+of a pencil or ink drawing, which the native tracer first traces as line art.
+
+```sh
+b1u inbetween k1.svg k2.svg -o ib/ --at 0,12 --png             # two keys 12 frames apart, on twos
+b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swing.gif
+b1u inbetween a.svg b.svg -o ib/ --on 1 --ease out --overshoot 0.1   # leave slowly, pass the key, settle
+b1u animate ib/ -o shot.avi                                     # play it back: cut, not cross-faded
+```
+
+**Pairing the lines.** The keys' lines are paired in one of three ways:
+
+- by element id, where the keys share ids;
+- by drawing order, where the keys are built the same way (one key edited from the other),
+  unless the pairs then lie far apart;
+- otherwise by geometry. The first key is registered onto the second in three steps:
+  - a similarity for the whole drawing, kept only if it fits better than no move;
+  - a similarity for each piece of line. Placing starts from what has not moved. Each
+    piece joined to a placed one is turned about the point where they meet, by the turn
+    that lays it best on the other key (searched all round), and then fitted with its
+    neighbours. So an arm finds its new angle about its shoulder however far it swung.
+  - a smooth displacement field, refined coarse to fine.
+
+A line that lands nowhere is drawn off. A part of the other key that no line reaches is drawn
+on, growing from where it meets the drawing.
+
+**Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
+and to their nearest neighbours. Between the keys, each link turns by its share of its
+rotation and stretches by its share of its change of length, fitted by least squares. So:
+
+- a part that turns swings on an arc about its pivot, and keeps its length and its volume. A
+  straight average cuts the corner and shrinks it; `--straight` shows that, for comparison;
+- vertices that do not move between the keys are held exactly, so a still line stays still
+  and what turns about it keeps its pivot;
+- a part held by no still line is placed where its pieces' own spirals put it, by a
+  reweighted consensus;
+- a closed line that looks the same turned (a circle, an eye, a wheel) is started so that
+  it turns with the lines around it, and does not pull against them.
+
+**Arcs through the keys.** With three or more keys, a part held by no still line follows a
+circle spline through the keys' centres, so a breakdown bends its path.
+
+**Timing.** The spacing follows the timing chart:
+
+- `--ease both|out|in|even` and `--ease-power` set the cushions: slow out of a key, slow
+  into the next;
+- `--breakdown i` names a key the motion passes through at speed, with no cushion;
+- `--anticipate a` backs off by a fraction `a` of the first move before it starts;
+- `--overshoot o` passes the last key by a fraction `o`, then settles back;
+- `--on 1|2|3` draws on ones, twos (the default) or threes, at `--fps` (24);
+- `--at f1,f2,...` puts the keys on frames; else they are `--every` frames apart (12).
+
+**Output.**
+
+- `ib_00000.svg` and so on: one file per drawing, named by its frame. The keys are copied
+  as drawn.
+- `frames.txt`: each drawing's time, and `fade 0`, so that a vector scene cuts between the
+  drawings rather than cross-fading them. `--fade` on `animate` overrides it.
+- `--png` draws each drawing; `--video out.gif|.avi|.y4m` renders the sequence.
+- Paint is blended between the keys. The paper stays where it is.
+- `--tolerance` sets how closely the written curves follow the moved lines (0.1 drawing
+  units).
+
+It is deterministic. It uses only + − × ÷ and square roots, with its own series for
+turns, so the same keys give the same bytes on every machine.
+
+**Measured** (the unit tests):
+
+- A pendulum swung from 0° to 80° by two keys:
+  - the bob stays 200 ± 0.3 from the pivot and turns evenly;
+  - the ceiling and the pivot stay within 0.02;
+  - the ring stays round.
+  - With straight lines instead, the bob is 153 from the pivot halfway.
+- A swing over three keys (−60°, 0° as a breakdown, +60°), on ones:
+  - it keeps its arc within 1.5;
+  - it slows out of the first key and into the last;
+  - it passes the breakdown at speed.
+- The same pendulum drawn as pictures and traced pairs by geometry and swings on its arc.
+
+**Limits.**
+
+- Keys from pictures are traced as line art, which is how keys are drawn. Colour is not
+  carried: in-between the line art, then colour it. Keys traced as colour regions
+  (`--mode color`) in-between poorly, because thin lines break into fragments.
+- Geometry pairing follows a drawing that moves, turns, or bends at its joints. It cannot
+  tell which lines match when the keys differ by more than their placement, such as a
+  head turned from front to profile, or lines that split or merge. Such lines are drawn
+  off and on. Give the keys matching ids, or draw a breakdown between them.
+- The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
+  paper.
 
 ## Vector scenes (`.b1v`)
 
@@ -689,6 +785,24 @@ setting.
     off it; drawn back within 24 dB; colour mode when forced;
   - a one-pixel picture, a transparent one, an empty one (refused), and a PNG file in and
     an SVG file out, at the picture's size, with a missing file named.
+- `bin/b1u-test` covers the in-betweener:
+  - a pendulum swung from 0° to 80°:
+    - the bob keeps its distance from the pivot (an arc) and turns evenly with u;
+    - the ceiling and the pivot stay put, and the ring stays round;
+    - the same bytes twice, and u = 1 is the second key;
+    - straight lines (`--straight`) cut the corner;
+    - a broken key is refused;
+  - a line only the second key has is drawn on from where it meets the drawing;
+  - three keys over 24 frames on ones, the middle one a breakdown:
+    - 25 drawings, the keys as drawn;
+    - the arc kept, slow out of the first key and into the last, and no cushion at the
+      breakdown;
+    - no frame going back;
+    - `frames.txt` cut, not faded, and read by a vector scene;
+    - keys out of order and a lone key are refused;
+  - a ball with anticipation and overshoot: it backs off, passes the key and settles, and
+    keeps its shape;
+  - pictures of the pendulum traced as line art, paired by geometry, swing on the arc.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.
@@ -701,4 +815,8 @@ setting.
   reported as not drawn when there are no fonts), and patterns, markers and a symbol
   (1 thread = 4 threads, nothing reported as not drawn). For the native tracer, it checks
   the same bytes twice, the engine named, a preview drawn, an ink drawing traced as two
-  strokes, and a GIF's frames traced and rendered back.
+  strokes, and a GIF's frames traced and rendered back. For `inbetween`, it checks:
+  - seven drawings on twos, with the keys as drawn and previews;
+  - the same bytes twice;
+  - pencil keys given as pictures, traced and labelled, in-betweened into a GIF;
+  - a lone key refused.

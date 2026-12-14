@@ -157,6 +157,7 @@ typedef struct {
     int glyph;      /* text glyphs: coverage as a font rasterizer gives it, not Skia's path filler */
     float vr[4];    /* Blink's visual rect for the shape (its drawable bounds), in root space */
     int vr_ok;      /* vr is known (no rotation or skew, not text or a marker's content) */
+    int id1;        /* 1 + the offset of the element's id in b1u_svg.idpool, or 0 */
 } shape;
 
 typedef struct {
@@ -212,6 +213,8 @@ struct b1u_svg {
     int par_al, par_sl; /* the root's preserveAspectRatio */
     patr *pat;
     int npat, cappat;
+    char *idpool; /* the ids of shapes' elements, each ending in a NUL */
+    int nidpool, capidpool;
 };
 
 /* parsing context (not kept) */
@@ -248,6 +251,8 @@ typedef struct {
     float shape_ctm[6]; /* the transform of the last shape drawn (folding a group into it) */
     int in_marker;      /* walking a marker's content */
     long vr_unknown;    /* drawings Blink bounds that B1U does not keep (alpha 0, opacity 0) */
+    const char *shape_id; /* the id of the element whose shape is being added (shape_idl bytes) */
+    int shape_idl;
     int geom;           /* the shape being added: 0 a path, polyline or polygon, 1 a line, 2 a rect,
                          * circle or ellipse (LayoutSVGShape's geometry types) */
 } pctx;
@@ -1789,6 +1794,17 @@ static void add_shape(pctx *X, const style *st) {
     if (grow((void **)&s->cmd, &s->capcmd, s->ncmd + X->nloc, sizeof(pcmd)) || grow((void **)&s->sh, &s->capsh, s->nsh + 1, sizeof(shape))) {
         X->failed = 1;
         return;
+    }
+    if (X->shape_id && !X->in_clip && !X->in_marker && X->shape_idl > 0 && X->shape_idl < 256) {
+        int L = X->shape_idl;
+        if (grow((void **)&s->idpool, &s->capidpool, s->nidpool + L + 1, 1)) {
+            X->failed = 1;
+            return;
+        }
+        memcpy(s->idpool + s->nidpool, X->shape_id, (size_t)L);
+        s->idpool[s->nidpool + L] = 0;
+        sh.id1 = s->nidpool + 1;
+        s->nidpool += L + 1;
     }
     sh.c0 = s->ncmd;
     sh.nc = X->nloc;
@@ -4091,7 +4107,11 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
                 st.dash_off *= k;
             }
         }
+        const xattr *ida = attr(t, "id");
+        X->shape_id = ida ? ida->v : NULL;
+        X->shape_idl = ida ? ida->vl : 0;
         add_shape(X, &st);
+        X->shape_id = NULL;
         if (!X->in_clip && (st.mk[0][0] || st.mk[1][0] || st.mk[2][0]) &&
             (name_is(ln, lnl, "path") || name_is(ln, lnl, "line") || name_is(ln, lnl, "polyline") || name_is(ln, lnl, "polygon")))
             draw_markers(X, &st, depth);
@@ -4474,6 +4494,7 @@ void b1u_svg_free(b1u_svg *s) {
     for (int i = 0; i < s->nfx; i++) free(s->fx[i].p);
     free(s->fx);
     free(s->pat);
+    free(s->idpool);
     free(s);
 }
 
@@ -4488,6 +4509,97 @@ void b1u_svg_stats(const b1u_svg *s, b1u_svg_info *info) {
     memcpy(info->viewbox, s->vb, sizeof info->viewbox);
     info->width = s->width;
     info->height = s->height;
+}
+
+/* a paint as one colour: a gradient's mean over its stops, a pattern mid grey */
+static int paint_mean(const b1u_svg *s, const paint *p, float a, float out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (p->kind == PAINT_NONE) return 0;
+    int kind = 1;
+    if (p->kind == PAINT_COLOR) memcpy(out, p->c, 4 * sizeof(float));
+    else {
+        kind = 2;
+        const grad *g = p->kind == PAINT_GRAD && p->grad >= 0 && p->grad < s->ng ? &s->g[p->grad] : NULL;
+        if (!g || g->nstop < 1) out[0] = out[1] = out[2] = 0.5f, out[3] = 1;
+        else {
+            /* the colour averaged over offsets 0..1: the first stop's before it, the last's after */
+            double acc[4] = {0, 0, 0, 0}, prev = 0;
+            for (int k = 0; k < 4; k++) acc[k] += g->stops[0].c[k] * (double)fmaxf(g->stops[0].off, 0);
+            prev = fmaxf(g->stops[0].off, 0);
+            for (int i = 1; i < g->nstop; i++) {
+                double o = fminf(fmaxf(g->stops[i].off, (float)prev), 1), w = o - prev;
+                for (int k = 0; k < 4; k++) acc[k] += (g->stops[i - 1].c[k] + g->stops[i].c[k]) * 0.5 * w;
+                prev = o;
+            }
+            for (int k = 0; k < 4; k++) acc[k] += g->stops[g->nstop - 1].c[k] * (1 - prev);
+            for (int k = 0; k < 4; k++) out[k] = (float)acc[k];
+        }
+    }
+    out[3] *= a;
+    return kind;
+}
+
+b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
+    *n = 0;
+    if (!s || !s->nsh) return NULL;
+    b1u_svg_shape *out = calloc((size_t)s->nsh, sizeof *out);
+    if (!out) return NULL;
+    float opst[64];
+    int dep = 0, k = 0;
+    opst[0] = 1;
+    for (int i = 0; i < s->nit; i++) {
+        const item *it = &s->it[i];
+        if (it->kind == IT_SKIP) {
+            i = it->idx - 1;
+            continue;
+        }
+        if (it->kind == IT_PUSH) {
+            float o = s->gr[it->idx].opacity;
+            if (dep + 1 < 64) {
+                opst[dep + 1] = opst[dep] * o;
+                dep++;
+            }
+            continue;
+        }
+        if (it->kind == IT_POP) {
+            if (dep > 0) dep--;
+            continue;
+        }
+        const shape *sh = &s->sh[it->idx];
+        b1u_svg_shape *o = &out[k];
+        o->fill = paint_mean(s, &sh->fill, sh->fill_a * opst[dep], o->fill_rgba);
+        o->stroke = paint_mean(s, &sh->stroke, sh->stroke_a * opst[dep], o->stroke_rgba);
+        if (!o->fill && !o->stroke) continue;
+        o->cmd = malloc(sizeof(b1u_path_cmd) * (size_t)(sh->nc ? sh->nc : 1));
+        if (!o->cmd) {
+            b1u_svg_shapes_free(out, k);
+            return NULL;
+        }
+        for (int c = 0; c < sh->nc; c++) {
+            const pcmd *pc = &s->cmd[sh->c0 + c];
+            o->cmd[c].op = pc->op; /* PC_* and B1U_PATH_* agree */
+            memcpy(o->cmd[c].p, pc->p, sizeof pc->p);
+        }
+        o->ncmd = sh->nc;
+        o->stroke_width = sh->stroke.kind != PAINT_NONE ? sh->sw : 0;
+        o->cap = sh->cap;
+        o->join = sh->join;
+        o->evenodd = sh->evenodd;
+        if (sh->id1) snprintf(o->id, sizeof o->id, "%s", s->idpool + sh->id1 - 1);
+        k++;
+    }
+    *n = k;
+    if (!k) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+void b1u_svg_shapes_free(b1u_svg_shape *sh, int n) {
+    if (!sh) return;
+    for (int i = 0; i < n; i++) free(sh[i].cmd);
+    free(sh);
 }
 
 void b1u_svg_fit(const b1u_svg *s, int w, int h, int slice, float m[6]) {

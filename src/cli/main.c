@@ -69,6 +69,9 @@ static void usage(void) {
             "                                                     trace pictures into SVG with Unlimited-SVG (docs/VECTOR.md)\n"
             "  animate scene.b1v | a.svg [b.svg ...] | dir  [-o out.avi|.gif|.y4m|dir/prefix] [-d s] [--fps N] [--hold s] [--fade s]\n"
             "          [--push zoom] [--audio \"prompt\"]       vector scenes and traced clips to video (render/video take them too)\n"
+            "  inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24] [--on 2] [--ease both|in|out|even] [--breakdown i]\n"
+            "          [--anticipate a] [--overshoot o] [--straight] [--png] [--video out.gif]\n"
+            "                                                     the drawings between key drawings: arcs, slow in and out\n"
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
             "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
@@ -1185,6 +1188,7 @@ static int cmd_animate(int argc, char **argv, int still) {
     const char *out = NULL, *ins[512], *audio = NULL, *bg = "#000000", *fit = "meet";
     int nin = 0, w = 0, h = 0, with_audio = 1;
     float fps = 0, dur = 0, t = 0, hold = 2, fade = 0.5f, push = 1.08f;
+    int fade_given = 0;
     unsigned long long seed = 1;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -1195,7 +1199,7 @@ static int cmd_animate(int argc, char **argv, int still) {
         else if (!strcmp(a, "-d") && i + 1 < argc) dur = num("-d", argv[++i], 0.05f, 36000);
         else if (!strcmp(a, "-t") && i + 1 < argc) t = num("-t", argv[++i], 0, 36000);
         else if (!strcmp(a, "--hold") && i + 1 < argc) hold = num("--hold", argv[++i], 0.04f, 3600);
-        else if (!strcmp(a, "--fade") && i + 1 < argc) fade = num("--fade", argv[++i], 0, 60);
+        else if (!strcmp(a, "--fade") && i + 1 < argc) fade = num("--fade", argv[++i], 0, 60), fade_given = 1;
         else if (!strcmp(a, "--push") && i + 1 < argc) push = num("--push", argv[++i], 0.1f, 10);
         else if (!strcmp(a, "--fit") && i + 1 < argc) fit = argv[++i];
         else if (!strcmp(a, "--audio") && i + 1 < argc) audio = argv[++i];
@@ -1254,7 +1258,16 @@ static int cmd_animate(int argc, char **argv, int still) {
         if (audio) { snprintf(line, sizeof line, "audio \"%s\"\n", audio); b1u_buf_put(&sc, line, strlen(line)); }
         struct stat st;
         if (nin == 1 && !stat(ins[0], &st) && S_ISDIR(st.st_mode)) {
-            snprintf(line, sizeof line, "layer seq \"%s\" fit=%s hold=%g fade=%g\n", ins[0], fit, (double)hold, (double)fade);
+            /* a manifest that says how its drawings change (in-betweens: cut, not faded) keeps that
+             * unless --fade is given */
+            char man[4096], ml[256];
+            int has_fade = 0;
+            snprintf(man, sizeof man, "%s/frames.txt", ins[0]);
+            FILE *mf = fopen(man, "r");
+            while (mf && !has_fade && fgets(ml, sizeof ml, mf)) has_fade = !strncmp(ml, "fade", 4) && (ml[4] == ' ' || ml[4] == '\t');
+            if (mf) fclose(mf);
+            if (has_fade && !fade_given) snprintf(line, sizeof line, "layer seq \"%s\" fit=%s hold=%g\n", ins[0], fit, (double)hold);
+            else snprintf(line, sizeof line, "layer seq \"%s\" fit=%s hold=%g fade=%g\n", ins[0], fit, (double)hold, (double)fade);
             b1u_buf_put(&sc, line, strlen(line));
         } else if (nin == 1) {
             float d = dur > 0 ? dur : 6;
@@ -1309,6 +1322,204 @@ static int cmd_animate(int argc, char **argv, int still) {
     }
     b1u_vscene_free(v);
     return rc ? 1 : 0;
+}
+
+/* an SVG file drawn to a PNG of its own size, on white */
+static int svg_png(const char *in, const char *out, char *err, size_t errn) {
+    b1u_svg *s = b1u_svg_load(in, err, errn);
+    if (!s) return -1;
+    b1u_svg_info inf;
+    b1u_svg_stats(s, &inf);
+    int w = (int)(inf.width + 0.5f), h = (int)(inf.height + 0.5f);
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) {
+        snprintf(err, errn, "%s: %dx%d cannot be drawn", in, w, h);
+        b1u_svg_free(s);
+        return -1;
+    }
+    uint8_t *px = malloc((size_t)w * h * 3);
+    if (!px) {
+        b1u_svg_free(s);
+        return -1;
+    }
+    memset(px, 255, (size_t)w * h * 3);
+    float m[6];
+    b1u_svg_fit(s, w, h, 0, m);
+    int rc = b1u_svg_render(s, px, w, h, m, 1);
+    if (!rc) {
+        b1u_buf pb;
+        b1u_buf_init(&pb);
+        b1u_png_encode(px, w, h, 3, 6, NULL, 0, &pb);
+        rc = b1u_write_file(out, pb.data, pb.len);
+        b1u_buf_free(&pb);
+        if (rc) snprintf(err, errn, "cannot write %s", out);
+    }
+    free(px);
+    b1u_svg_free(s);
+    return rc;
+}
+
+/* a list of whole numbers: "0,12,24" */
+static int int_list(const char *flag, const char *v, int *out, int max) {
+    int n = 0;
+    const char *p = v;
+    while (*p) {
+        char *end;
+        long x = strtol(p, &end, 10);
+        if (end == p || n >= max || x < 0 || x > 1000000) {
+            fprintf(stderr, "b1u: %s expects whole numbers separated by commas, got '%s'\n", flag, v);
+            exit(2);
+        }
+        out[n++] = (int)x;
+        p = *end == ',' ? end + 1 : end;
+        if (*end && *end != ',') {
+            fprintf(stderr, "b1u: %s expects whole numbers separated by commas, got '%s'\n", flag, v);
+            exit(2);
+        }
+    }
+    return n;
+}
+
+/* b1u inbetween key.svg|key.png key.svg|key.png [...] -o dir: the drawings between key drawings
+ * (docs/VECTOR.md, "In-betweens") */
+static int cmd_inbetween(int argc, char **argv) {
+    b1u_ib_opts o;
+    b1u_ib_defaults(&o);
+    b1u_ntrace_opts no;
+    b1u_ntrace_defaults(&no);
+    no.mode = B1U_NTRACE_LINE; /* keys are line art: the lines in-between, colour comes after */
+    const char *out = NULL, *ins[256], *video = NULL;
+    int nin = 0, png = 0, every = 12, at[256], nat = -1, bd[256], nbd = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "--at") && i + 1 < argc) nat = int_list("--at", argv[++i], at, 256);
+        else if (!strcmp(a, "--every") && i + 1 < argc) every = (int)num("--every", argv[++i], 1, 100000);
+        else if (!strcmp(a, "--on") && i + 1 < argc) o.on = (int)num("--on", argv[++i], 1, 24);
+        else if (!strcmp(a, "--fps") && i + 1 < argc) o.fps = num("--fps", argv[++i], 1, 240);
+        else if (!strcmp(a, "--ease") && i + 1 < argc) {
+            const char *e = argv[++i];
+            if (!strcmp(e, "both")) o.ease = B1U_IB_SLOW_BOTH;
+            else if (!strcmp(e, "in")) o.ease = B1U_IB_SLOW_IN;
+            else if (!strcmp(e, "out")) o.ease = B1U_IB_SLOW_OUT;
+            else if (!strcmp(e, "even")) o.ease = B1U_IB_EVEN;
+            else {
+                fprintf(stderr, "b1u inbetween: --ease is both, in, out or even\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--ease-power") && i + 1 < argc) o.ease_power = num("--ease-power", argv[++i], 1, 8);
+        else if (!strcmp(a, "--breakdown") && i + 1 < argc) nbd = int_list("--breakdown", argv[++i], bd, 256);
+        else if (!strcmp(a, "--anticipate") && i + 1 < argc) o.anticipation = num("--anticipate", argv[++i], 0, 1);
+        else if (!strcmp(a, "--overshoot") && i + 1 < argc) o.overshoot = num("--overshoot", argv[++i], 0, 1);
+        else if (!strcmp(a, "--match") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "auto")) o.match = B1U_IB_MATCH_AUTO;
+            else if (!strcmp(m, "order")) o.match = B1U_IB_MATCH_ORDER;
+            else if (!strcmp(m, "shape")) o.match = B1U_IB_MATCH_SHAPE;
+            else {
+                fprintf(stderr, "b1u inbetween: --match is auto, order or shape\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--straight")) o.arcs = 0;
+        else if (!strcmp(a, "--tolerance") && i + 1 < argc) o.tolerance = num("--tolerance", argv[++i], 0.01f, 10);
+        else if (!strcmp(a, "--mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "auto")) no.mode = B1U_NTRACE_AUTO;
+            else if (!strcmp(m, "color") || !strcmp(m, "colour")) no.mode = B1U_NTRACE_COLOR;
+            else if (!strcmp(m, "line")) no.mode = B1U_NTRACE_LINE;
+            else {
+                fprintf(stderr, "b1u inbetween: --mode is auto, color or line\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--png")) png = 1;
+        else if (!strcmp(a, "--video") && i + 1 < argc) video = argv[++i];
+        else if (a[0] == '-' && a[1]) {
+            fprintf(stderr, "b1u inbetween: unknown option %s\n", a);
+            return 2;
+        } else if (nin < 256) ins[nin++] = a;
+    }
+    if (nin < 2 || !out) {
+        fprintf(stderr, "b1u inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24 | --every 12] [--on 1|2|3] [--fps 24]\n"
+                        "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--anticipate 0.15] [--overshoot 0.1]\n"
+                        "              [--match auto|order|shape] [--straight] [--tolerance 0.1] [--mode line|color|auto]\n"
+                        "              [--png] [--video out.gif|.avi|.y4m]\n"
+                        "  keys are SVGs, or pictures traced natively first (as line art: pencil and ink keys; colour is not carried);\n"
+                        "  --at puts key i on frame at[i], else every --every frames;\n"
+                        "  --breakdown names the keys (1 is the first) the motion passes through without cushions\n");
+        return 2;
+    }
+    if (nat >= 0 && nat != nin) {
+        fprintf(stderr, "b1u inbetween: --at gives %d frames for %d keys\n", nat, nin);
+        return 2;
+    }
+    if (b1u_mkdirs(out)) {
+        fprintf(stderr, "b1u: cannot create %s\n", out);
+        return 1;
+    }
+    b1u_ib_key keys[256];
+    char traced[256][4096];
+    char err[1024];
+    for (int i = 0; i < nin; i++) {
+        keys[i].frame = nat >= 0 ? at[i] : i * every;
+        keys[i].breakdown = 0;
+        keys[i].path = ins[i];
+        if (!ends_with_ci(ins[i], ".svg")) { /* a picture: traced natively first */
+            char kd[4096];
+            snprintf(kd, sizeof kd, "%s/keys", out);
+            if (b1u_mkdirs(kd)) {
+                fprintf(stderr, "b1u: cannot create %s\n", kd);
+                return 1;
+            }
+            snprintf(traced[i], sizeof traced[i], "%s/key_%02d.svg", kd, i + 1);
+            b1u_ntrace_stats ts;
+            if (b1u_ntrace_file(ins[i], traced[i], &no, &ts, err, sizeof err)) {
+                fprintf(stderr, "b1u: %s\n", err);
+                return 1;
+            }
+            fprintf(stderr, "  key %d: %s traced by the native tracer (%s mode, %d paths) -> %s\n", i + 1, ins[i],
+                    ts.mode == B1U_NTRACE_LINE ? "line" : "colour", ts.paths, traced[i]);
+            keys[i].path = traced[i];
+        }
+    }
+    for (int k = 0; k < nbd; k++) {
+        if (bd[k] < 1 || bd[k] > nin) {
+            fprintf(stderr, "b1u inbetween: --breakdown %d: the keys are 1 to %d\n", bd[k], nin);
+            return 2;
+        }
+        keys[bd[k] - 1].breakdown = 1;
+    }
+    b1u_ib_stats st;
+    if (b1u_inbetween(keys, nin, &o, out, &st, err, sizeof err)) {
+        fprintf(stderr, "b1u: %s\n", err);
+        return 1;
+    }
+    static const char *ON[4] = {"", "ones", "twos", "threes"};
+    fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: %d lines paired, %d drawn on, %d drawn off; %s; %.1f ms\n", nin,
+            st.drawings, o.on <= 3 ? ON[o.on] : "longer holds", st.frames, (double)o.fps, st.paired, st.appearing, st.vanishing,
+            o.arcs ? "on arcs" : "straight", st.ms);
+    fprintf(stderr, "  wrote %s/ib_*.svg and %s/frames.txt\n", out, out);
+    if (png) {
+        int k = 0;
+        for (int f = keys[0].frame; f <= keys[nin - 1].frame; f++) {
+            char sp[4096], pp[4096];
+            snprintf(sp, sizeof sp, "%s/ib_%05d.svg", out, f);
+            struct stat sst;
+            if (stat(sp, &sst)) continue;
+            snprintf(pp, sizeof pp, "%s/ib_%05d.png", out, f);
+            if (svg_png(sp, pp, err, sizeof err)) {
+                fprintf(stderr, "b1u: %s\n", err);
+                return 1;
+            }
+            k++;
+        }
+        fprintf(stderr, "  drew %d PNGs\n", k);
+    }
+    if (video) {
+        char fps[32];
+        snprintf(fps, sizeof fps, "%g", (double)o.fps);
+        char *args[] = {(char *)out, "-o", (char *)video, "--fps", fps, "--no-audio"};
+        return cmd_animate(6, args, 0);
+    }
+    return 0;
 }
 
 /* b1u svg in.svg [-o out.png] [-w W] [-h H] [--scale s] [--slice] [--bg #rrggbb|none] [--info] */
@@ -1407,6 +1618,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "svg")) return cmd_svg(argc - 2, argv + 2);
     if (!strcmp(cmd, "vectorize")) return cmd_vectorize(argc - 2, argv + 2);
     if (!strcmp(cmd, "animate")) return cmd_animate(argc - 2, argv + 2, 0);
+    if (!strcmp(cmd, "inbetween")) return cmd_inbetween(argc - 2, argv + 2);
     /* render and video take a vector scene, an SVG or a traced directory as well as a prompt */
     if ((!strcmp(cmd, "render") || !strcmp(cmd, "video")) && argc > 2 && is_vector_input(argv[2]))
         return cmd_animate(argc - 2, argv + 2, !strcmp(cmd, "render"));
