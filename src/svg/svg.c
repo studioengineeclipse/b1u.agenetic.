@@ -239,6 +239,7 @@ typedef struct {
     int plain_rect; /* the geometry in loc is a <rect> without rounded corners (2: decoration rects) */
     int pdepth;    /* the depth of the element being drawn */
     long patterns; /* pattern contents walked (a bound) */
+    float shape_ctm[6]; /* the transform of the last shape drawn (folding a group into it) */
 } pctx;
 
 /* ------------------------------------------------------------------ numbers and colours */
@@ -1767,6 +1768,7 @@ static void add_shape(pctx *X, const style *st) {
         sh.bb[3] += pad;
     }
     s->sh[s->nsh] = sh;
+    memcpy(X->shape_ctm, st->ctm, sizeof X->shape_ctm);
     if (push_item(X, IT_SHAPE, s->nsh) < 0) return;
     s->nsh++;
 }
@@ -3204,15 +3206,29 @@ static void group_end(pctx *X, int gi, const style *st, int depth) {
             group_drop(s, gi);
             return;
         }
-        if (s->nit == start + 2 && s->it[start + 1].kind == IT_SHAPE) {
-            shape *sh = &s->sh[s->it[start + 1].idx];
+        /* Chromium folds a layer holding one draw into that draw's paint, when no clip or
+         * transform comes between them: the shape is the group's last item, after only the
+         * content of its pattern paints (blocks of definitions, never empty; an empty block
+         * is a nested viewport's clip found to cut nothing), and it was drawn in the group's
+         * own transform */
+        int j = start + 1;
+        while (j < s->nit && s->it[j].kind == IT_SKIP && s->it[j].idx > j + 1) j = s->it[j].idx;
+        int same_tf = 1;
+        for (int k = 0; k < 6; k++) same_tf &= X->shape_ctm[k] == st->ctm[k];
+        if (j == s->nit - 1 && s->it[j].kind == IT_SHAPE && same_tf) {
+            shape *sh = &s->sh[s->it[j].idx];
             int fl = sh->fill.kind != PAINT_NONE && sh->fill_a > 0, sk = sh->stroke.kind != PAINT_NONE && sh->stroke_a > 0;
-            if (!(fl && sk)) { /* one paint: its alpha takes the opacity, exactly as a group would */
+            if (!(fl && sk)) { /* one paint: its alpha takes the opacity */
                 sh->fill_a *= g->opacity;
                 sh->stroke_a *= g->opacity;
-                s->it[start] = s->it[start + 1];
-                s->nit = start + 1;
-                s->ngr = gi;
+                if (j == start + 1) {
+                    s->it[start] = s->it[start + 1];
+                    s->nit = start + 1;
+                    s->ngr = gi;
+                } else { /* the definitions keep their places: the group becomes a no-op */
+                    s->it[start].kind = IT_SKIP;
+                    s->it[start].idx = start + 1;
+                }
                 return;
             }
         }
@@ -4526,14 +4542,18 @@ typedef struct tcache {
 /* how far beyond the canvas a filter reads (a bound on its buffers) */
 #define FX_OUTSIDE 256
 
-/* where drawing goes: the canvas (8-bit RGB, or RGBA with straight alpha) or an offscreen
- * buffer of premultiplied float RGBA whose top left pixel is (x0, y0) */
+/* where drawing goes: the canvas (8-bit RGB, or RGBA with straight alpha), an offscreen
+ * buffer of premultiplied float RGBA whose top left pixel is (x0, y0), or (p8) a layer of
+ * premultiplied 8-bit RGBA over that rectangle, as Skia keeps a saveLayer */
 typedef struct {
     uint8_t *u8;
     int ch, W;
     float *f;
     int x0, y0, x1, y1;
+    uint8_t *p8;
 } target;
+
+static uint8_t *target_p8(const target *T, int x, int y) { return T->p8 + ((size_t)(y - T->y0) * (size_t)(T->x1 - T->x0) + (size_t)(x - T->x0)) * 4; }
 
 static void edge_add(rctx *R, float x0, float y0, float x1, float y1) {
     if (y0 == y1) return;
@@ -4719,6 +4739,14 @@ static void composite_row(const painter *Pn, int y, int x0, int x1, const float 
             float *d = T->f + ((size_t)(y - T->y0) * (size_t)(T->x1 - T->x0) + (size_t)(x - T->x0)) * 4;
             for (int i = 0; i < 3; i++) d[i] = c[i] * a + d[i] * (1 - a);
             d[3] = a + d[3] * (1 - a);
+            continue;
+        }
+        if (T->p8) { /* premultiplied: source over in float, stored rounded */
+            uint8_t *d = target_p8(T, x, y);
+            for (int i = 0; i < 4; i++) {
+                float v = (float)d[i] + ((i < 3 ? c[i] : 1.0f) * 255.0f - (float)d[i]) * a;
+                d[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5f));
+            }
             continue;
         }
         uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * (size_t)T->ch;
@@ -5958,40 +5986,43 @@ static unsigned skia_u8(float v) { /* clamp, scale in float, round half up */
 
 static void solid_blit(const painter *Pn, int y, int x, int n, const uint8_t *a, int kind) {
     const float *c = Pn->pt->c;
-    unsigned A = Pn->hair_a ? (unsigned)(Pn->hair_a - 1) : skia_u8(c[3] * Pn->amul), pm[3];
+    unsigned A = Pn->hair_a ? (unsigned)(Pn->hair_a - 1) : skia_u8(c[3] * Pn->amul), pm[4];
     if (!A) return; /* SkARGB32_Blitter draws nothing at alpha 0 */
     for (int i = 0; i < 3; i++) {
         pm[i] = skia_u8(c[i]);
         if (A != 255) pm[i] = skia_mul_div255_round(pm[i], A);
     }
+    pm[3] = A;
     int black = A == 255 && !pm[0] && !pm[1] && !pm[2];
     const target *T = Pn->T;
-    uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * 3;
-    for (int k = 0; k < n; k++, d += 3) {
+    int nc = T->p8 ? 4 : 3; /* a layer's alpha is blended by the same rule as its colour */
+    uint8_t *d = T->p8 ? target_p8(T, x, y) : T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * 3;
+    for (int k = 0; k < n; k++, d += nc) {
         unsigned v = a[k];
         if (kind == AAA_RUN) {
             if (!v) continue;
             unsigned sc = v + 1, sa = (A * sc) >> 8, inv = 256 - sa;
-            for (int i = 0; i < 3; i++) d[i] = (uint8_t)(((pm[i] * sc) >> 8) + ((d[i] * inv) >> 8));
+            for (int i = 0; i < nc; i++) d[i] = (uint8_t)(((pm[i] * sc) >> 8) + ((d[i] * inv) >> 8));
         } else if (kind == AAA_PAIR) {
-            if (black) {
+            if (black) { /* SkARGB32_Black_Blitter::blitAntiH2: alpha a + d (256 - a) / 256 */
                 for (int i = 0; i < 3; i++) d[i] = (uint8_t)((d[i] * (256 - v)) >> 8);
+                if (nc == 4) d[3] = (uint8_t)(v + ((d[3] * (256 - v)) >> 8));
             } else if (A == 255) {
                 unsigned sc = v + (v >> 7);
-                for (int i = 0; i < 3; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * (256 - sc)) >> 8);
+                for (int i = 0; i < nc; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * (256 - sc)) >> 8);
             } else {
                 unsigned sc = v + 1, prod = 0xFFFF - A * sc, dsc = (prod + (prod >> 8)) >> 8;
-                for (int i = 0; i < 3; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * dsc) >> 8);
+                for (int i = 0; i < nc; i++) d[i] = (uint8_t)((pm[i] * sc + d[i] * dsc) >> 8);
             }
         } else {
             unsigned la = (A * v + A) >> 8;
-            for (int i = 0; i < 3; i++) d[i] = (uint8_t)(((pm[i] * v + pm[i]) >> 8) + ((d[i] * (255 - la) + d[i]) >> 8));
+            for (int i = 0; i < nc; i++) d[i] = (uint8_t)(((pm[i] * v + pm[i]) >> 8) + ((d[i] * (255 - la) + d[i]) >> 8));
         }
     }
 }
 
 /* a solid colour onto the 8-bit RGB page: blended by solid_blit */
-static int solid_u8(const painter *Pn) { return Pn->pt->kind == PAINT_COLOR && Pn->T->u8 && Pn->T->ch == 3 && !Pn->T->f; }
+static int solid_u8(const painter *Pn) { return Pn->pt->kind == PAINT_COLOR && !Pn->T->f && (Pn->T->p8 || (Pn->T->u8 && Pn->T->ch == 3)); }
 
 /* aaa.c's 8-bit coverage, blended by the painter */
 static void aaa_blit(void *ctx, int y, int x, int n, const uint8_t *a, int kind) {
@@ -6341,6 +6372,14 @@ static void composite_buf(const target *T, const float *buf, const int r[4], flo
                 for (int i = 0; i < 4; i++) d[i] = sp[i] * op + d[i] * (1 - a);
                 continue;
             }
+            if (T->p8) {
+                uint8_t *d = target_p8(T, x, y);
+                for (int i = 0; i < 4; i++) {
+                    float v = (float)d[i] * (1 - a) + sp[i] * op * 255.0f;
+                    d[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5f));
+                }
+                continue;
+            }
             uint8_t *d = T->u8 + ((size_t)y * (size_t)T->W + (size_t)x) * (size_t)T->ch;
             if (T->ch == 3) {
                 for (int i = 0; i < 3; i++) {
@@ -6357,6 +6396,53 @@ static void composite_buf(const target *T, const float *buf, const int r[4], flo
                 d[3] = (uint8_t)(va > 255 ? 255 : (int)(va + 0.5f));
             }
         }
+}
+
+/* an 8-bit layer drawn back onto the canvas or the layer below at alpha a8, as Skia draws a
+ * saveLayer back (a sprite of N32 onto N32): source over, d = s + d (256 - sa) / 256, saturated,
+ * when a8 is 255 (S32A_Opaque_BlitRow32's SSE2 form), else SkBlendARGB32 (S32A_Blend_BlitRow32):
+ * d = (s (a8 + 1) + d k) / 256, k = SkAlphaMulInv256(sa, a8 + 1). Each product is truncated. */
+static void composite_p8(const target *T, const uint8_t *buf, const int r[4], unsigned a8) {
+    int bw = r[2] - r[0], nc = T->p8 ? 4 : 3;
+    unsigned ss = a8 + 1;
+    for (int y = r[1]; y < r[3]; y++) {
+        const uint8_t *sp = buf + (size_t)(y - r[1]) * (size_t)bw * 4;
+        uint8_t *d = T->p8 ? target_p8(T, r[0], y) : T->u8 + ((size_t)y * (size_t)T->W + (size_t)r[0]) * 3;
+        for (int x = r[0]; x < r[2]; x++, sp += 4, d += nc) {
+            unsigned sa = sp[3];
+            if (!sa && !sp[0] && !sp[1] && !sp[2]) continue;
+            if (a8 == 255) {
+                for (int i = 0; i < nc; i++) {
+                    unsigned v = sp[i] + ((d[i] * (256 - sa)) >> 8);
+                    d[i] = (uint8_t)(v > 255 ? 255 : v);
+                }
+            } else {
+                unsigned prod = 0xFFFF - sa * ss, ds = (prod + (prod >> 8)) >> 8;
+                for (int i = 0; i < nc; i++) d[i] = (uint8_t)((sp[i] * ss + d[i] * ds) >> 8);
+            }
+        }
+    }
+}
+
+/* render items into a new 8-bit layer over rectangle r; NULL when out of memory */
+static uint8_t *render_offscreen8(rctx *R, const b1u_svg *s, int i0, int i1, const int r[4], const float m[6]) {
+    size_t n = (size_t)(r[2] - r[0]) * (size_t)(r[3] - r[1]);
+    uint8_t *buf = calloc(n * 4, 1);
+    if (!buf) return NULL;
+    int sxa = R->xa, sxb = R->xb, sya = R->ya, syb = R->yb;
+    target T = {NULL, 0, 0, NULL, r[0], r[1], r[2], r[3], buf};
+    int rc = rctx_cols(R, r[0], r[2]);
+    R->ya = r[1];
+    R->yb = r[3];
+    if (!rc) rc = render_items(R, s, i0, i1, &T, m, 1);
+    R->ya = sya;
+    R->yb = syb;
+    if (rctx_cols(R, sxa, sxb)) rc = -1;
+    if (rc) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
 }
 
 /* render items into a new buffer over rectangle r; NULL when out of memory */
@@ -6394,6 +6480,17 @@ static int render_group(rctx *R, const b1u_svg *s, const grp *g, const target *T
     int cr[4];
     memcpy(cr, out, sizeof cr);
     const b1u_fx *f = g->fx >= 0 ? &s->fx[g->fx] : NULL;
+    if (!f && g->clip1 <= g->clip0 && !g->has_mask && (T->p8 || (T->u8 && T->ch == 3 && !T->f))) {
+        /* group opacity alone, onto 8-bit pixels: an 8-bit layer, as Chromium keeps it
+         * (saveLayerAlpha), its alpha rounded to 8 bits half up */
+        unsigned a8 = skia_u8(g->opacity * opacity);
+        if (!a8) return 0;
+        uint8_t *lb = render_offscreen8(R, s, g->start + 1, g->end, out, m);
+        if (!lb) return -1;
+        composite_p8(T, lb, out, a8);
+        free(lb);
+        return 0;
+    }
     b1u_fxrun run;
     if (f) {
         float M[6], fr[4];

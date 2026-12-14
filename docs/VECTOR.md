@@ -242,8 +242,19 @@ build them:
   the pairs at curved edges (`SkFastFourByteInterp` when opaque, `SkBlendARGB32` when
   not), and the coverage mask Skia fills for a shape up to 32 pixels wide. A shape cut by
   a tile's left or right edge has its pairs blended as runs, as Skia's clip blitter splits
-  them. Thin strokes in a solid colour are blended the same way (below). Gradients, layers
-  (group opacity, clips, masks, filters) and RGBA output keep B1U's float blend.
+  them. Thin strokes in a solid colour are blended the same way (below), and so are solid
+  colours in a group opacity's layer (next). Gradients, patterns, the layers of clips,
+  masks and filters, and RGBA output keep B1U's float blend.
+- Group opacity draws into a layer of 8-bit premultiplied pixels, as Skia's `saveLayer`
+  keeps it, when neither the group nor a group around it has a clip path, mask or filter,
+  and the page is 8-bit RGB. The layer is blended back with the group's alpha rounded to 8
+  bits half up, by `SkBlendARGB32`, or at an alpha of 255 (an opacity of 0.999, say) by a
+  plain source-over. A group of one shape with one paint (a fill or a stroke, not both)
+  needs no layer: its opacity goes into the shape's paint, a pattern's as well, as Chromium
+  folds a layer that holds a single draw. Chromium folds only when no clip or transform
+  comes between the opacity and the draw: the group keeps its layer when, inside it, the
+  shape has a transform of its own, sits in a transformed group, or is drawn by a `<use>`
+  with x or y or inside a nested `<svg>`.
 
 **Threads and exactness.** The bytes do not depend on the thread count, filters
 included. A blur reads rows beyond its band, so each band draws that margin of rows too.
@@ -306,16 +317,16 @@ sheets and one sheet of thin strokes drawn at five scales:
 | shapes | 0.18 | 0.000% |
 | paths and arcs | 0.22 | 0.000% |
 | gradients | 0.10 | 0.000% |
-| transforms, CSS, use, symbol | 0.13 | 0.000% |
+| transforms, CSS, use, symbol | 0.02 | 0.000% |
 | strokes and dashes | 0.21 | 0.030% |
-| group opacity | 0.40 | 0.000% |
+| group opacity | 0.07 | 0.000% |
 | clip paths | 0.05 | 0.000% |
 | masks | 0.09 | 0.000% |
 | blurs and a drop shadow | 0.06 | 0.000% |
 | colour filters, morphology, turbulence | 0.60 | 0.078% |
 | all of it nested, rotated, tiled, displaced | 0.71 | 0.456% |
 | viewports, preserveAspectRatio, symbols | 0.03 | 0.000% |
-| markers | 0.15 | 0.001% |
+| markers | 0.12 | 0.001% |
 | patterns | 0.04 | 0.000% |
 | patterns: chains, fallbacks, masks, filters, text | 0.05 | 0.000% |
 | thin strokes at 0.45×, 0.6×, 0.8×, 1× | 0.05, 0.06, 0.04, 0.03 | 0.012% or less |
@@ -368,13 +379,22 @@ gradients 0.21, strokes 0.42, opacity 0.46, blurs 0.18 and patterns 0.19.
   page's edge (1,972 of its pixels were off), 0.04 with B1U's float blend, 0.10 before
   the tiles, and 0.31 on the area rasterizer. Fills and thin strokes crossing the page's
   right and bottom edges, on a page of one tile and on the last of two, match exactly.
-- Layers are where B1U is furthest from Chromium now. Chromium draws a filter's input tile
+- Group opacity: a sheet of 128 groups at sixteen opacities from 0.1 to 0.95, each with two
+  colour fills, matches Chromium exactly, pixel for pixel; with the layers in float, 131,400
+  of its pixels were off. A sheet of eight groups, one holding another (circles, thin
+  strokes, a rect with a stroke, a gradient, a quad, 0.999, black and white), matches
+  exactly but for two of them. A gradient in a layer is 1 of 255 off at 1,165 pixels, as
+  B1U blends gradients in float. A black quad at 0.45 is off at 107 pixels, by up to 11 of
+  255. Most likely Chromium bounds the layer by what is drawn in it, and Skia's edge
+  clipper then cuts the quad's curve at those bounds; that is an inference (the same quad
+  drawn without the layer matches exactly). A 520 × 120 sheet of shapes crossing the page's
+  edge, at a group opacity of 0.999, matches exactly; it was 1 off at 212 pixels.
+- Filters are where B1U is furthest from Chromium now. Chromium draws a filter's input tile
   by tile, each into an 8-bit layer whose bounds are the tile's clip mapped back through
-  the filter, and keeps group opacity in an 8-bit layer too. B1U draws a filter's input
-  once and keeps layers in floats. On a 520 × 120 sheet of shapes crossing the page's edge,
-  an `feOffset` of zero leaves Chromium's pixels as they were drawn plain, to within 1 of
-  255, while B1U's differ from Chromium's at 301 pixels, by up to 20 of 255 at the edge;
-  with a group opacity of 0.999 they differ by 1 at 212 pixels.
+  the filter. B1U draws a filter's input once and keeps it, and the layers of clips and
+  masks, in floats. On the 520 × 120 sheet, an `feOffset` of zero leaves Chromium's pixels
+  as they were drawn plain, to within 1 of 255, while B1U's differ from Chromium's at 301
+  pixels, by up to 20 of 255 at the edge.
 - Colours: a sheet of opaque, translucent and overlapping colour fills (curved shapes,
   shapes small enough for Skia's coverage mask, a rect, and two shapes across a tile's
   edge) matches Chromium exactly, pixel for pixel. B1U's float blend was 1 of 255 off at
@@ -529,7 +549,12 @@ setting.
     blended as runs and as pairs, circles), lines across a tile's edge, and strokes and
     fills across the page's right and bottom edges, with the ink of each channel and
     thirteen pixels at Chromium's values; and caps, none on a closed path or rounded rect,
-    square ones on an open path, with the ink and six pixels at Chromium's values.
+    square ones on an open path, with the ink and six pixels at Chromium's values;
+  - layers: group opacity at 0.6, 0.5 inside 0.7, 0.999 and 0.3, with the ink of each
+    channel and eleven pixels at Chromium's values, black at 0.5 at Chromium's 126, a
+    pattern-filled rect whose opacity folds into its paint (243 112 112 inside the stars,
+    where a layer would give 243 111 111), and ten arrangements of one shape at 0.5, folded
+    or not as Chromium folds them (transforms, `<use>`, a nested `<svg>`).
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights.

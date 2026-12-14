@@ -2,6 +2,7 @@
  * B1U unit + property tests. Run: ./bin/b1u-test
  */
 #include <complex.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -2951,6 +2952,136 @@ static void test_svg_hair_edges(void) {
     }
 }
 
+static void test_svg_layers(void) {
+    section("svg layers: group opacity in 8-bit premultiplied layers, as Skia's saveLayer keeps them");
+    /* Groups at part opacity, each with two shapes, so each draws into a layer of its own: two
+     * circles at 0.6 (one at fill opacity 0.7 as well), a group at 0.5 inside one at 0.7, a
+     * group at 0.999 (its alpha rounds to 255, a plain source-over), and black and white at 0.3.
+     * Skia keeps a layer as 8-bit premultiplied pixels and blends it back with the group's alpha
+     * rounded to 8 bits. The ink of each channel and the pixels are Chromium's own, measured from
+     * its rendering of this SVG; with the layers kept in float, 5,754 pixels come out wrong. */
+    const char *svg = "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='80'>"
+                      "<g opacity='0.6'><circle cx='30.3' cy='30.7' r='22.2' fill='#d02a40'/>"
+                      "<circle cx='50.6' cy='40.2' r='20.2' fill='#2050e0' fill-opacity='0.7'/></g>"
+                      "<g opacity='0.7'><g opacity='0.5'><ellipse cx='110.4' cy='30.3' rx='25.2' ry='18.7' fill='#70c618'/>"
+                      "<rect x='95.2' y='35.6' width='30.3' height='25.4' fill='#000'/></g>"
+                      "<rect x='120.3' y='20.6' width='30.2' height='30.7' fill='#806020'/></g>"
+                      "<g opacity='0.999'><circle cx='175.2' cy='30.3' r='18.4' fill='#2050e0'/>"
+                      "<circle cx='195.5' cy='35.6' r='15.2' fill='#d02a40'/></g>"
+                      "<g opacity='0.3'><circle cx='200.3' cy='60.4' r='15.6' fill='#000'/>"
+                      "<circle cx='220.6' cy='55.3' r='12.4' fill='#fff' fill-opacity='0.8'/></g></svg>";
+    static const long ink[3] = {615539, 779955, 644558};
+    static const struct {
+        const char *what;
+        int x, y;
+        uint8_t c[3];
+    } pt[] = {{"circle at 0.6", 20, 20, {226, 126, 140}},
+              {"two circles overlapping at 0.6", 40, 35, {152, 142, 207}},
+              {"circle at fill opacity 0.7 in 0.6", 60, 45, {160, 181, 241}},
+              {"circle's edge at 0.6", 30, 8, {241, 194, 200}},
+              {"ellipse at 0.5 in 0.7", 105, 25, {204, 234, 173}},
+              {"black over the ellipse at 0.5 in 0.7", 110, 45, {165, 165, 165}},
+              {"rect over the inner group at 0.7", 122, 40, {165, 143, 98}},
+              {"circle over circle at 0.999", 190, 35, {208, 42, 64}},
+              {"circle's edge at 0.999", 176, 12, {52, 95, 226}},
+              {"black at 0.3", 195, 60, {177, 177, 177}},
+              {"white over black at 0.3", 208, 58, {202, 202, 202}}};
+    uint8_t *px = svg_draw(svg, 240, 80);
+    if (px) {
+        long got[3] = {0, 0, 0};
+        for (size_t i = 0; i < (size_t)240 * 80 * 3; i++) got[i % 3] += 255 - px[i];
+        CHECK(got[0] == ink[0] && got[1] == ink[1] && got[2] == ink[2], "layers: ink per channel %ld %ld %ld, Chromium %ld %ld %ld", got[0], got[1], got[2],
+              ink[0], ink[1], ink[2]);
+        int bad = 0;
+        for (int i = 0; i < (int)(sizeof pt / sizeof pt[0]); i++) {
+            const uint8_t *p = svg_px(px, 240, pt[i].x, pt[i].y);
+            if (memcmp(p, pt[i].c, 3)) {
+                if (!bad) fprintf(stderr, "  %s at %d,%d: %d %d %d, Chromium %d %d %d\n", pt[i].what, pt[i].x, pt[i].y, p[0], p[1], p[2], pt[i].c[0], pt[i].c[1], pt[i].c[2]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "group opacity as Chromium blends its layers (%d of %d differ)", bad, (int)(sizeof pt / sizeof pt[0]));
+        free(px);
+    }
+    b1u_svg *s = svg_of(svg); /* at 480 x 160 the page is drawn in bands, each with its own layers */
+    if (s) {
+        float m[6];
+        b1u_svg_fit(s, 480, 160, 0, m);
+        uint8_t *a = malloc(480 * 160 * 3), *b = malloc(480 * 160 * 3);
+        memset(a, 255, 480 * 160 * 3);
+        memset(b, 255, 480 * 160 * 3);
+        setenv("B1U_SVG_THREADS", "1", 1);
+        b1u_svg_render(s, a, 480, 160, m, 1);
+        setenv("B1U_SVG_THREADS", "7", 1);
+        b1u_svg_render(s, b, 480, 160, m, 1);
+        unsetenv("B1U_SVG_THREADS");
+        CHECK(!memcmp(a, b, 480 * 160 * 3), "layers: 7 threads draw what 1 thread draws");
+        free(a);
+        free(b);
+        b1u_svg_free(s);
+    }
+    /* One shape at part opacity needs no layer: Chromium folds the opacity into the shape's own
+     * paint, a pattern's as well. Inside the stars Chromium draws 243 112 112; a layer blended
+     * back would give 243 111 111. */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='80' height='50'><defs>"
+                  "<pattern id='p' width='30' height='30' patternUnits='userSpaceOnUse'><use href='#s' transform='scale(0.5)'/></pattern>"
+                  "<path id='s' d='M30,2 L37,22 L58,22 L41,35 L48,56 L30,43 L12,56 L19,35 L2,22 L23,22 Z' fill='#e33'/></defs>"
+                  "<rect x='5' y='5' width='70' height='40' fill='url(#p)' opacity='0.7'/></svg>",
+                  80, 50);
+    if (px) {
+        static const int sp[][2] = {{15, 16}, {45, 16}, {16, 20}, {45, 40}, {15, 40}};
+        int bad = 0;
+        for (int i = 0; i < 5; i++) {
+            const uint8_t *p = svg_px(px, 80, sp[i][0], sp[i][1]);
+            if (p[0] != 243 || p[1] != 112 || p[2] != 112) {
+                if (!bad) fprintf(stderr, "  inside a star at %d,%d: %d %d %d, Chromium 243 112 112\n", sp[i][0], sp[i][1], p[0], p[1], p[2]);
+                bad++;
+            }
+        }
+        CHECK(!bad, "a pattern-filled shape's opacity folds into its paint (%d of 5 differ)", bad);
+        free(px);
+    }
+    /* Chromium folds only when no clip or transform comes between the opacity and the draw.
+     * Black at 0.5 is 127 folded and 126 through a layer; these are Chromium's values. */
+    px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='300' height='20'><defs><rect id='r' y='5' width='20' height='10'/></defs>"
+                  "<g opacity='0.5'><rect x='5' y='5' width='20' height='10'/></g>"
+                  "<g opacity='0.5'><rect x='30' y='5' width='20' height='10' transform='translate(5)'/></g>"
+                  "<g opacity='0.5' transform='translate(5)'><rect x='60' y='5' width='20' height='10'/></g>"
+                  "<rect x='90' y='5' width='20' height='10' transform='translate(5)' opacity='0.5'/>"
+                  "<use href='#r' x='125' opacity='0.5'/>"
+                  "<g opacity='0.5'><use href='#r' x='155'/></g>"
+                  "<g opacity='0.5' transform='translate(185)'><svg><rect y='5' width='20' height='10'/></svg></g>"
+                  "<g opacity='0.5'><g><rect x='215' y='5' width='20' height='10'/></g></g>"
+                  "<g opacity='0.5'><rect x='245' y='5' width='20' height='10' transform='translate(0)'/></g>"
+                  "<g opacity='0.5'><g transform='translate(5)'><rect x='270' y='5' width='20' height='10'/></g></g></svg>",
+                  300, 20);
+    if (px) {
+        static const struct {
+            const char *what;
+            int v;
+        } fc[] = {{"a rect alone in a group", 127},
+                  {"a rect with a transform of its own, in a group", 126},
+                  {"a rect in a transformed group", 127},
+                  {"a rect with its own opacity and transform", 127},
+                  {"a <use> with x and opacity", 127},
+                  {"a <use> with x, in a group", 126},
+                  {"a nested <svg> (a clip), in a group", 126},
+                  {"a rect in a plain group, in a group", 127},
+                  {"a rect with an identity transform, in a group", 127},
+                  {"a rect in a transformed group, in a group", 126}};
+        int bad = 0;
+        for (int i = 0; i < 10; i++) {
+            int v = svg_px(px, 300, 30 * i + 15, 10)[0];
+            if (v != fc[i].v) {
+                if (!bad) fprintf(stderr, "  %s: %d, Chromium %d\n", fc[i].what, v, fc[i].v);
+                bad++;
+            }
+        }
+        CHECK(!bad, "opacity folds into the paint only where Chromium folds it (%d of 10 differ)", bad);
+        free(px);
+    }
+}
+
 /* ------------------------------------------------------------------ svg structure */
 #define SV(w, h, body) "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='" #w "' height='" #h "'>" body "</svg>"
 static int svg_k(const uint8_t *px, int w, int x, int y) { return svg_px(px, w, x, y)[0] < 8; }
@@ -3116,12 +3247,13 @@ static void test_svg_structure(void) {
 
 static void test_svg_groups(void) {
     section("svg groups: opacity, clip paths, masks, filters");
-    /* group opacity: two overlapping opaque squares at 0.5 show no darker overlap */
+    /* group opacity: two overlapping opaque squares at 0.5 show no darker overlap. Black at 0.5
+     * on white is 126 in Chromium: the 8-bit layer is blended back at alpha 128 (SkBlendARGB32) */
     uint8_t *px = svg_draw("<svg xmlns='http://www.w3.org/2000/svg' width='30' height='10'><g opacity='0.5'>"
                            "<rect width='20' height='10' fill='#000'/><rect x='10' width='20' height='10' fill='#000'/></g></svg>", 30, 10);
     if (px) {
         int a = svg_px(px, 30, 5, 5)[0], b = svg_px(px, 30, 15, 5)[0];
-        CHECK(abs(a - 128) <= 1 && a == b, "group opacity: one layer %d, overlap %d", a, b);
+        CHECK(a == 126 && b == 126, "group opacity: one layer %d, overlap %d, Chromium 126", a, b);
         free(px);
     }
     /* element opacity with fill and stroke: the fill does not show through the stroke */
@@ -3268,11 +3400,33 @@ static void test_svg_groups(void) {
     }
 }
 
+/* remove a directory and everything in it: a test's scratch */
+static void rm_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sub[1024];
+            if (snprintf(sub, sizeof sub, "%s/%s", path, e->d_name) < (int)sizeof sub) rm_tree(sub);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
 static void test_vscene(void) {
     section("vscene: SVG layers, keys, camera parallax, sequences, trace plumbing");
+    /* a fresh directory each run: the trace cache in it must start empty */
     char dir[512];
-    snprintf(dir, sizeof dir, "%s/b1u-vscene-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
-    CHECK(!b1u_mkdirs(dir), "mkdirs %s", dir);
+    snprintf(dir, sizeof dir, "%s/b1u-vscene-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp %s", dir);
     char p[700];
     /* a red full-frame layer (depth 0) and a small blue square in the middle (depth 1) */
     snprintf(p, sizeof p, "%s/red.svg", dir);
@@ -3393,6 +3547,7 @@ static void test_vscene(void) {
     } else {
         fprintf(stderr, "  (python3 or the stub missing: trace plumbing not checked)\n");
     }
+    rm_tree(dir);
 }
 
 int main(void) {
@@ -3429,6 +3584,7 @@ int main(void) {
     test_svg_tiles();
     test_svg_blend();
     test_svg_hair_edges();
+    test_svg_layers();
     test_svg_text();
     test_vscene();
     test_game();
