@@ -134,6 +134,8 @@ The 1080p run peaked at 169 MB. Frames of a 576 × 1024 clip took 0.32–0.42 s 
   keeps more).
 - Line-art strokes have one width each, so tapering is not kept. Dense hatching (an iris
   drawn with many lines) thins to its outline.
+- A line broken where the pencil skipped, or crossed by hair, is traced as several short
+  strokes. The shading under line art is kept as flat tone regions, without its grain.
 - Video frames are traced one by one, so regions can change from frame to frame.
 - Transparent parts of a picture are traced over white.
 
@@ -239,13 +241,20 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
     pull each feature onto the hair.
 
 Each line of the first key is then paired with the line of the second it lands on, a run
-of points at a time. Each run is re-aligned in order along both lines, so it neither folds
-back nor lags. Then it is grown from its ends along the same line, while the next points
-keep to the run's own move.
+of points at a time. A line keeps to one partner: points that land on a neighbouring line
+(the top of an eye on the lid above it) are moved onto the line most of it lands on. Each
+run is re-aligned in order along both lines, so it neither folds back nor lags. Then it is
+grown from its ends along the same line, while the next points keep to the run's own move.
+Last, the points are spread evenly along each run, and all the way round a closed line
+paired whole, so a line does not stretch in one place and bunch up in another.
 
 A line or tone that only one key has is in the drawings of that key's half of the move,
-whole. It is not drawn on like a pen writing, and not faded. Where a paired line is longer in
-one key (a strand of hair that grows), the extra part grows or shrinks with the move.
+whole. It is not drawn on like a pen writing, and not faded. It rides on the paired lines
+around it, in one piece: each point follows a similarity fitted to the nearest moving
+lines, across them more than along them, held near no turn and no change of size. So an
+eyelid drawn on one key stays on its eye, straight and its own length. Where a paired line
+is longer in one key (a strand of hair that grows), the extra part grows or shrinks with
+the move.
 
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
@@ -310,6 +319,11 @@ turns, so the same keys give the same bytes on every machine.
   - the tips of the hair stay within 1 of where they are drawn.
 - A line only one key has is in that key's half of the drawings, whole, from the first
   drawing of its half.
+- An eye that moves 40 right under a still line, with a lid only the second key has:
+  - the eye pairs with the eye, and the still line with itself;
+  - halfway, the eye is within 0.5 of halfway;
+  - the lid rides on the eye, within 2 of its place above it, its length within 0.6 of 30
+    and straight.
 
 **Limits.**
 

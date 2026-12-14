@@ -4050,6 +4050,36 @@ static void test_inbetween(void) {
         CHECK(ns[0] == 1 && ns[1] == 1 && ns[2] == 2 && ns[3] == 2, "not in the first half, then there: %d %d %d %d lines", ns[0], ns[1], ns[2], ns[3]);
         CHECK(lens[2] > 69.5 && lens[3] > 69.5, "whole when it comes, never drawn on: %.1f half way, %.1f at the end (of 70)", lens[2], lens[3]);
     }
+    /* a line one key has rides what it is drawn on, in one piece: a lid only the second key has,
+     * just over an eye that moves 40 to the right under a hairline that stays. Half way it is over
+     * the eye where the eye then is, straight and as long as drawn: not torn between the eye and
+     * the hair, not bent */
+    {
+        char K1[2048] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"200\" viewBox=\"0 0 400 200\">"
+                        "<path d=\"M20 60 L380 60\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>";
+        char K2[2048];
+        strcpy(K2, K1);
+        ib_circle(K1, sizeof K1, 150, 100, 12, "fill=\"none\" stroke=\"#000\" stroke-width=\"2\"");
+        ib_circle(K2, sizeof K2, 190, 100, 12, "fill=\"none\" stroke=\"#000\" stroke-width=\"2\"");
+        strcat(K2, "<path d=\"M175 84 L205 84\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>");
+        strcat(K1, "</svg>"), strcat(K2, "</svg>");
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *svg = b1u_ib_pair(K1, strlen(K1), K2, strlen(K2), &so, 0.5f, &len, &st, err, sizeof err);
+        ib_meas m[4];
+        int k = svg ? ib_shapes(svg, len, m, 4) : 0;
+        CHECK(svg && k == 3 && st.paired == 2 && st.appearing == 1, "the hairline and the eye paired, the lid only in the second key: %d shapes (%s)", k, err);
+        if (k == 3) {
+            const ib_meas *e = &m[1], *l = &m[2];
+            double cx = (l->x0 + l->x1) / 2, cy = (l->y0 + l->y1) / 2;
+            CHECK(fabs(e->cx - 170) < 0.5 && fabs(cx - 170) < 2 && fabs(cy - 84) < 2,
+                  "half way the lid is over the eye: eye at %.2f, lid centred at (%.2f, %.2f), both want 170", e->cx, cx, cy);
+            CHECK(fabs(l->len - 30) < 0.6 && fabs(hypot(l->x1 - l->x0, l->y1 - l->y0) - l->len) < 0.1,
+                  "and straight, as long as drawn: %.2f long, ends %.2f apart (30)", l->len, hypot(l->x1 - l->x0, l->y1 - l->y0));
+        }
+        free(svg);
+    }
     char dir[512];
     snprintf(dir, sizeof dir, "%s/b1u-ib-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     if (!mkdtemp(dir)) {

@@ -28,7 +28,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 889 unit/property + 107 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 892 unit/property + 107 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```

@@ -372,10 +372,17 @@ typedef struct {
     int *v0, *v1;
     unsigned char *mode;
     double *ala, *bea, *alb, *beb;
+    /* a line only one key has rides the paired lines round it (mode 3): per sample, IB_K vertices
+     * of the motion near it in that key and their weights */
+    int *anc;
+    double *aw;
 } track;
+
+enum { IB_K = 12 };
 
 static void track_free(track *t) {
     free(t->pa), free(t->pb), free(t->v0), free(t->v1), free(t->mode), free(t->ala), free(t->bea), free(t->alb), free(t->beb);
+    free(t->anc), free(t->aw);
     memset(t, 0, sizeof *t);
 }
 
@@ -622,6 +629,36 @@ static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, in
         }
     }
     return bi;
+}
+
+/* the k nearest points to q (all of them when there are fewer), nearest first, ties to the lower
+ * index: their indices in idx and squared distances in d2; returns how many */
+static int grid_knn(const grid *g, const pt *p, pt q, int k, int *idx, double *d2) {
+    if (!g->gw || k <= 0) return 0;
+    int cx = grid_cell(g, q.x, g->x0, g->gw), cy = grid_cell(g, q.y, g->y0, g->gh);
+    int rmax = g->gw > g->gh ? g->gw : g->gh, m = 0;
+    for (int r = 0; r <= rmax; r++) {
+        if (m == k && r >= 2 && ((r - 1) * g->cs) * ((r - 1) * g->cs) > d2[m - 1]) break;
+        for (int yy = cy - r; yy <= cy + r; yy++) {
+            if (yy < 0 || yy >= g->gh) continue;
+            int ring = yy == cy - r || yy == cy + r;
+            for (int xx = cx - r; xx <= cx + r; xx += ring ? 1 : 2 * r) {
+                if (xx >= 0 && xx < g->gw) {
+                    int cell = yy * g->gw + xx;
+                    for (int c = g->start[cell]; c < g->start[cell + 1]; c++) {
+                        int i = g->idx[c];
+                        double d = pd2(p[i], q);
+                        if (m == k && (d > d2[m - 1] || (d == d2[m - 1] && i > idx[m - 1]))) continue;
+                        int z = m < k ? m++ : m - 1;
+                        while (z > 0 && (d2[z - 1] > d || (d2[z - 1] == d && idx[z - 1] > i))) d2[z] = d2[z - 1], idx[z] = idx[z - 1], z--;
+                        d2[z] = d, idx[z] = i;
+                    }
+                }
+                if (r == 0) break;
+            }
+        }
+    }
+    return m;
 }
 
 /* complex similarity z -> l z + tau, as (lr, li) and (tx, ty) */
@@ -1660,6 +1697,99 @@ static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, un
     return 0;
 }
 
+/* every run of A's kept samples on one line of B (gaps of two or fewer bridged), its places along
+ * B smoothed by a local straight-line fit over a Gaussian of 2 hs samples (hs: the line spacing in
+ * samples), kept in order; a closed line paired round the whole of a closed line goes evenly round */
+static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char *mt, double hs) {
+    double sg = 2 * hs;
+    int R = (int)ceil(3 * sg);
+    double *sv = malloc(sizeof(double) * (size_t)(SA->n + 1)), *sm = malloc(sizeof(double) * (size_t)(SA->n + 1));
+    double *gw = malloc(sizeof(double) * (size_t)(R + 1));
+    if (!sv || !sm || !gw) {
+        free(sv), free(sm), free(gw);
+        return -1;
+    }
+    for (int d = 0; d <= R; d++) gw[d] = ib_exp(-(double)d * d / (2 * sg * sg));
+    for (int sa = 0; sa < SA->nsub; sa++) {
+        int cnt = SA->sn[sa], o = SA->s0[sa];
+        for (int k = 0; k < cnt;) {
+            if (!mt[o + k]) {
+                k++;
+                continue;
+            }
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bn = SB->sn[sbj], bcl = SB->closed[sbj];
+            int last = k;
+            for (int e = k + 1; e < cnt; e++) {
+                if (mt[o + e] && SB->sub[snap[o + e]] == sbj) last = e;
+                else if (mt[o + e] || e - last > 2) break;
+            }
+            int L = last - k + 1;
+            if (L < 3) {
+                k = last + 1;
+                continue;
+            }
+            int nk = 0;
+            double prev = 0;
+            for (int e = k; e <= last; e++) {
+                if (!mt[o + e]) continue;
+                double v = snap[o + e] - bo;
+                if (nk && bcl) {
+                    while (v - prev > bn / 2.0) v -= bn;
+                    while (prev - v > bn / 2.0) v += bn;
+                }
+                sv[e - k] = prev = v, nk++;
+            }
+            for (int e = 0; e < L; e++) {
+                if (mt[o + k + e]) continue;
+                int a = e - 1, b = e + 1;
+                while (!mt[o + k + b]) b++;
+                sv[e] = sv[a] + (sv[b] - sv[a]) * (e - a) / (double)(b - a);
+            }
+            double tot = sv[L - 1] - sv[0];
+            int dir = tot >= 0 ? 1 : -1;
+            /* round the whole loop (a closed line of A paired all round a closed line of B): evenly
+             * round it, from where the pairing puts it on average, as a ring or an eye that moves
+             * or opens is paired; its points do not slide round it */
+            int loop = SA->closed[sa] && bcl && L == cnt && fabs(fabs(tot) - bn) < 0.25 * bn + 2;
+            if (loop) {
+                double rate = dir * (double)bn / L, off = 0;
+                for (int e = 0; e < L; e++) off += sv[e] - e * rate;
+                off /= L;
+                for (int e = 0; e < L; e++) {
+                    int j = (int)floor(off + e * rate + 0.5);
+                    snap[o + k + e] = bo + ((j % bn) + bn) % bn, mt[o + k + e] = 1;
+                }
+                k = last + 1;
+                continue;
+            }
+            for (int e = 0; e < L; e++) {
+                double s0 = 0, s1 = 0, s2 = 0, t0 = 0, t1 = 0;
+                for (int d = -R; d <= R; d++) {
+                    int j = e + d;
+                    double v;
+                    if (j < 0 || j >= L) continue;
+                    v = sv[j];
+                    double w = gw[d < 0 ? -d : d];
+                    s0 += w, s1 += w * d, s2 += w * d * d, t0 += w * v, t1 += w * d * v;
+                }
+                double den = s0 * s2 - s1 * s1;
+                sm[e] = den > 1e-12 ? (t0 * s2 - s1 * t1) / den : t0 / s0;
+            }
+            for (int e = 1; e < L; e++)
+                if ((sm[e] - sm[e - 1]) * dir < 0) sm[e] = sm[e - 1];
+            for (int e = 0; e < L; e++) {
+                int j = (int)floor(sm[e] + 0.5);
+                if (bcl) j = ((j % bn) + bn) % bn;
+                else j = j < 0 ? 0 : j >= bn ? bn - 1 : j;
+                snap[o + k + e] = bo + j, mt[o + k + e] = 1;
+            }
+            k = last + 1;
+        }
+    }
+    free(sv), free(sm), free(gw);
+    return 0;
+}
+
 /* the lines of A and B not yet paired, paired by geometry into tracks */
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
@@ -1758,6 +1888,43 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             free(r);
         }
     }
+    /* a line pairs with one line of B where it can: a kept sample that snapped to another line of
+     * B than the one most of the line's samples snapped to goes to that line instead, when it is
+     * within twice the snapping reach there (the top of an eye is not the lid drawn just over it,
+     * though the field leaned the eye's top up onto the lid). Where that line is further (a line
+     * of A that B draws as two, split at a junction) it stays. */
+    {
+        int *cs = malloc(sizeof(int) * 2 * (size_t)(SA.n + 1));
+        if (!cs) goto done;
+        for (int s = 0; s < SA.nsub; s++) {
+            int cnt = SA.sn[s], o = SA.s0[s], nd = 0;
+            for (int k = 0; k < cnt; k++) {
+                if (!mt[o + k]) continue;
+                int b = SB.sub[snap[o + k]], z = 0;
+                while (z < nd && cs[2 * z] != b) z++;
+                if (z == nd) cs[2 * nd] = b, cs[2 * nd + 1] = 0, nd++;
+                cs[2 * z + 1]++;
+            }
+            if (nd < 2) continue;
+            int D = cs[0], dc = cs[1];
+            for (int z = 1; z < nd; z++)
+                if (cs[2 * z + 1] > dc || (cs[2 * z + 1] == dc && cs[2 * z] < D)) D = cs[2 * z], dc = cs[2 * z + 1];
+            int bo = SB.s0[D], bn = SB.sn[D];
+            for (int k = 0; k < cnt; k++) {
+                int i = o + k;
+                if (!mt[i] || SB.sub[snap[i]] == D) continue;
+                pt ta = prot(SA.t[i], rot[i].x, rot[i].y);
+                double bd = 4 * rsnap * rsnap;
+                int bj = -1;
+                for (int j = bo; j < bo + bn; j++) {
+                    double d = pd2(SB.p[j], y[i]);
+                    if (d < bd && fabs(pdot(SB.t[j], ta)) >= 0.5) bd = d, bj = j;
+                }
+                if (bj >= 0) snap[i] = bj;
+            }
+        }
+        free(cs);
+    }
     /* each kept run laid along its line of B in order: the samples' partners chosen again by
      * dynamic programming, B's index moving on by 0, 1 or 2 samples for each sample of A (one
      * way along the line, the run's), within a band about the first snaps, the partners as near
@@ -1830,6 +1997,12 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         }
         free(qa), free(qb);
     }
+    /* each run's partners evened out along its line of B: the place along B fitted by a straight
+     * line through its neighbours' places, weighted by a Gaussian two line spacings wide, so the
+     * pairing does not slide to and fro along a line that only moved (a ring's points bunched on
+     * one side and spread on the other, by the pull of a line near it), while a line that
+     * stretches more in one part than another keeps that */
+    if (evenout_runs(&SA, &SB, snap, mt, h / step)) goto done;
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {
         if (!mt[i]) continue;
@@ -2194,6 +2367,7 @@ typedef struct {
     double *cw, *cs;
     pt *vwant;    /* per vertex: scratch, the shift its spiral asks for */
     double h;     /* the vertex spacing */
+    int *ln0, *ln1; /* per vertex: its neighbours along its line (-1: none; ln0 -2: a junction) */
 } motion;
 
 static void motion_free(motion *M) {
@@ -2201,6 +2375,7 @@ static void motion_free(motion *M) {
     free(M->li), free(M->lj), free(M->lw), free(M->lphi), free(M->lrho), free(M->la), free(M->lbeta);
     free(M->red), free(M->perm), free(M->first), free(M->off), free(M->env), free(M->bx), free(M->by), free(M->wx), free(M->wy), free(M->x);
     free(M->vsim), free(M->vth), free(M->vsc), free(M->vres), free(M->vw), free(M->cd), free(M->cw), free(M->cs), free(M->vwant);
+    free(M->ln0), free(M->ln1);
     memset(M, 0, sizeof *M);
 }
 
@@ -2341,6 +2516,19 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         if (T[k].closed && c >= 2 && add_link(M, cver[k][c - 1], cver[k][0], 4.0)) goto done;
     }
     M->nseg = M->nl;
+    /* each vertex's neighbours along its line, for the way the line runs there */
+    M->ln0 = malloc(sizeof(int) * (size_t)(nv + 1));
+    M->ln1 = malloc(sizeof(int) * (size_t)(nv + 1));
+    if (!M->ln0 || !M->ln1) goto done;
+    for (int i = 0; i < nv; i++) M->ln0[i] = M->ln1[i] = -1;
+    for (int l = 0; l < M->nseg; l++)
+        for (int e = 0; e < 2; e++) {
+            int i = e ? M->lj[l] : M->li[l], o = e ? M->li[l] : M->lj[l];
+            if (M->ln0[i] == -2) continue;
+            if (M->ln0[i] < 0) M->ln0[i] = o;
+            else if (M->ln1[i] < 0) M->ln1[i] = o;
+            else M->ln0[i] = -2;
+        }
     /* links to the nearest vertices around, weaker the longer they are */
     if (nv > 1) {
         double R2 = fmax(4 * h, 0.06 * diag);
@@ -2665,51 +2853,53 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
             }
         }
     }
-    /* lines only one key has ride on the nearest segment of the paired lines: in the key that has
-     * them (where they really are) */
-    for (int k = 0; k < nt; k++) {
-        track *t = &T[k];
-        if (t->kind == TK_PAIR) continue;
-        int n = t->n;
-        t->v0 = malloc(sizeof(int) * (size_t)n);
-        t->v1 = malloc(sizeof(int) * (size_t)n);
-        t->mode = malloc((size_t)n);
-        t->ala = malloc(sizeof(double) * (size_t)n);
-        t->bea = malloc(sizeof(double) * (size_t)n);
-        t->alb = malloc(sizeof(double) * (size_t)n);
-        t->beb = malloc(sizeof(double) * (size_t)n);
-        if (!t->v0 || !t->v1 || !t->mode || !t->ala || !t->bea || !t->alb || !t->beb) goto done;
-        const pt *ref = t->kind == TK_APPEAR ? M->vb : M->va;
-        for (int i = 0; i < n; i++) {
-            pt q = t->kind == TK_APPEAR ? t->pb[i] : t->pa[i];
-            double best = 1e300;
-            int bl = -1;
-            for (int l = 0; l < M->nseg; l++) {
-                pt a = ref[M->li[l]], e = psub(ref[M->lj[l]], a);
-                double ee = pdot(e, e), s = ee > 0 ? clampd(pdot(psub(q, a), e) / ee, 0, 1) : 0;
-                double d = pd2(q, padd(a, pmul(e, s)));
-                if (d < best) best = d, bl = l;
+    /* a line only one key has rides what it is drawn on, in one piece: each of its samples keeps
+     * the IB_K vertices of the motion nearest it in that key, weighted by a Gaussian of how much
+     * further each is than the nearest (one vertex spacing wide), less the weight of the next
+     * nearest, so the weights change smoothly along the line and the line it is drawn on (a lid
+     * on its eye) outweighs one further off (the hair over it). At u the sample goes where the
+     * similarity that best carries those vertices from that key to their places at u takes it: a
+     * short line keeps its shape and moves with what it is on; a long one bends smoothly with
+     * it. Never torn between two neighbours. */
+    if (M->nv > 0) {
+        grid ga, gb2;
+        memset(&ga, 0, sizeof ga);
+        memset(&gb2, 0, sizeof gb2);
+        int ki[IB_K + 1];
+        double kd[IB_K + 1];
+        if (grid_build(&ga, M->va, M->nv, h) || grid_build(&gb2, M->vb, M->nv, h)) {
+            grid_free(&ga), grid_free(&gb2);
+            goto done;
+        }
+        double e2 = h * h;
+        for (int k = 0; k < nt; k++) {
+            track *t = &T[k];
+            if (t->kind == TK_PAIR) continue;
+            int n = t->n;
+            t->mode = malloc((size_t)n);
+            t->anc = malloc(sizeof(int) * (size_t)n * IB_K);
+            t->aw = malloc(sizeof(double) * (size_t)n * IB_K);
+            if (!t->mode || !t->anc || !t->aw) {
+                grid_free(&ga), grid_free(&gb2);
+                goto done;
             }
-            if (bl < 0) { /* no paired lines: straight from one key to the other */
-                t->mode[i] = 2;
-                t->v0[i] = t->v1[i] = 0;
-                t->ala[i] = t->bea[i] = t->alb[i] = t->beb[i] = 0;
-                continue;
-            }
-            int a = M->li[bl], b = M->lj[bl];
-            t->v0[i] = a, t->v1[i] = b;
-            pt ea = psub(M->va[b], M->va[a]), eb = psub(M->vb[b], M->vb[a]);
-            pt da = psub(t->pa[i], M->va[a]), db = psub(t->pb[i], M->vb[a]);
-            double la = pdot(ea, ea), lb = pdot(eb, eb);
-            if (la > 1e-12 && lb > 1e-12) {
-                t->mode[i] = 0;
-                t->ala[i] = pdot(da, ea) / la, t->bea[i] = (da.y * ea.x - da.x * ea.y) / la;
-                t->alb[i] = pdot(db, eb) / lb, t->beb[i] = (db.y * eb.x - db.x * eb.y) / lb;
-            } else {
-                t->mode[i] = 1;
-                t->ala[i] = da.x, t->bea[i] = da.y, t->alb[i] = db.x, t->beb[i] = db.y;
+            const grid *g = t->kind == TK_APPEAR ? &gb2 : &ga;
+            const pt *ref = t->kind == TK_APPEAR ? M->vb : M->va;
+            for (int i = 0; i < n; i++) {
+                pt q = t->kind == TK_APPEAR ? t->pb[i] : t->pa[i];
+                int m = grid_knn(g, ref, q, IB_K + 1, ki, kd);
+                double cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
+                int *an = t->anc + (size_t)i * IB_K;
+                double *aw = t->aw + (size_t)i * IB_K;
+                for (int j = 0; j < IB_K; j++) {
+                    an[j] = j < m ? ki[j] : 0;
+                    aw[j] = j < m ? ib_exp(-(kd[j] - kd[0]) / (2 * e2)) - cut : 0;
+                    if (aw[j] < 0) aw[j] = 0;
+                }
+                t->mode[i] = 3;
             }
         }
+        grid_free(&ga), grid_free(&gb2);
     }
     rc = 0;
 done:
@@ -2822,7 +3012,72 @@ static void motion_eval(motion *M, double u, int arcs, pt shift) {
 
 /* a sample of a track at u */
 static pt track_at(const motion *M, const track *t, int i, double u) {
-    if (!t->v0 || t->mode[i] == 2) return plerp(t->pa[i], t->pb[i], u);
+    if (!t->mode || t->mode[i] == 2) return plerp(t->pa[i], t->pb[i], u);
+    if (t->mode[i] == 3) { /* a line one key has: carried by the vertices round it */
+        const int *an = t->anc + (size_t)i * IB_K;
+        const double *aw = t->aw + (size_t)i * IB_K;
+        const pt *ref = t->kind == TK_APPEAR ? M->vb : M->va;
+        pt q = t->kind == TK_APPEAR ? t->pb[i] : t->pa[i];
+        double sw = 0, ax = 0, ay = 0;
+        for (int j = 0; j < IB_K; j++) sw += aw[j], ax += aw[j] * ref[an[j]].x, ay += aw[j] * ref[an[j]].y;
+        if (sw <= 0) return q;
+        ax /= sw, ay /= sw;
+        /* the similarity z -> (ar + i ai) z + c fitted to the vertices: across the line each is on
+         * (where it is sure), and only a tenth as much along it (where the pairing of a line's
+         * points is loose: a ring's vertices can slide round it with no move at all); a vertex where
+         * lines meet is sure both ways. The turn and stretch are held towards none unless the
+         * vertices spread well beyond two vertex spacings: a few vertices close together (the top
+         * of an eye) say where the line goes, not how it turns. */
+        double A[4][5];
+        memset(A, 0, sizeof A);
+        for (int j = 0; j < IB_K; j++) {
+            double w = aw[j];
+            if (w <= 0) continue;
+            int v = an[j];
+            double px = ref[v].x - ax, py = ref[v].y - ay;
+            pt qq = M->x[v];
+            double J[2][4] = {{px, -py, 1, 0}, {py, px, 0, 1}};
+            double mu = 1, nx = 0, ny = 0;
+            int a0 = M->ln0[v], a1 = M->ln1[v];
+            if (a0 != -2 && (a0 >= 0 || a1 >= 0)) {
+                pt e = psub(M->x[a1 >= 0 ? a1 : v], M->x[a0 >= 0 ? a0 : v]);
+                double el = plen(e);
+                if (el > 1e-9) nx = -e.y / el, ny = e.x / el, mu = 0.1;
+            }
+            double g[4], gq = nx * qq.x + ny * qq.y;
+            for (int c = 0; c < 4; c++) g[c] = nx * J[0][c] + ny * J[1][c];
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) A[r][c] += w * (g[r] * g[c] + mu * (J[0][r] * J[0][c] + J[1][r] * J[1][c]));
+                A[r][4] += w * (g[r] * gq + mu * (J[0][r] * qq.x + J[1][r] * qq.y));
+            }
+        }
+        double L2 = 4 * M->h * M->h * sw;
+        A[0][0] += L2, A[1][1] += L2, A[0][4] += L2;
+        /* Gauss-Jordan with partial pivoting, in a fixed order */
+        for (int c = 0; c < 4; c++) {
+            int pv = c;
+            for (int r = c + 1; r < 4; r++)
+                if (fabs(A[r][c]) > fabs(A[pv][c])) pv = r;
+            if (fabs(A[pv][c]) < 1e-12) return q;
+            if (pv != c)
+                for (int k2 = 0; k2 < 5; k2++) {
+                    double tmp = A[c][k2];
+                    A[c][k2] = A[pv][k2], A[pv][k2] = tmp;
+                }
+            for (int r = 0; r < 4; r++) {
+                if (r == c) continue;
+                double f = A[r][c] / A[c][c];
+                for (int k2 = c; k2 < 5; k2++) A[r][k2] -= f * A[c][k2];
+            }
+        }
+        double lr = A[0][4] / A[0][0], li = A[1][4] / A[1][1], cx = A[2][4] / A[2][2], cy = A[3][4] / A[3][3];
+        double mm = sqrt(lr * lr + li * li);
+        if (mm < 1e-12) lr = 1, li = 0, mm = 1;
+        double kk = mm < 0.5 ? 0.5 / mm : mm > 2 ? 2 / mm : 1;
+        lr *= kk, li *= kk;
+        double dx = q.x - ax, dy = q.y - ay;
+        return P(cx + lr * dx - li * dy, cy + li * dx + lr * dy);
+    }
     pt a = M->x[t->v0[i]];
     double al = t->ala[i] + (t->alb[i] - t->ala[i]) * u, be = t->bea[i] + (t->beb[i] - t->bea[i]) * u;
     if (t->mode[i] == 1) return padd(a, P(al, be));
