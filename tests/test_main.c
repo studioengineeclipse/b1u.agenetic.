@@ -4026,28 +4026,29 @@ static void test_inbetween(void) {
         CHECK(!bad && err[0], "a broken key is refused: %s", err);
         free(bad);
     }
-    /* a line one key has: drawn on from where it meets the drawing */
+    /* a line one key has: in the drawings of its key's half of the move, whole (an in-betweener
+     * draws it there; it is never drawn on like a pen writing) */
     {
         const char *K1 = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\">"
                          "<path d=\"M20 100 L180 100\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/></svg>";
         const char *K2 = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\">"
                          "<path d=\"M20 100 L180 100\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/>"
                          "<path d=\"M100 100 L100 30\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\"/></svg>";
-        double lens[3] = {0, 0, 0};
-        int ns[3] = {0, 0, 0};
-        float uu[3] = {0.05f, 0.5f, 0.98f};
-        for (int q = 0; q < 3; q++) {
+        double lens[4] = {0, 0, 0, 0};
+        int ns[4] = {0, 0, 0, 0};
+        float uu[4] = {0.05f, 0.45f, 0.5f, 0.98f};
+        for (int q = 0; q < 4; q++) {
             char *svg = b1u_ib_pair(K1, strlen(K1), K2, strlen(K2), &o, uu[q], &len, &st, err, sizeof err);
             ib_meas m[4];
             ns[q] = svg ? ib_shapes(svg, len, m, 4) : 0;
             if (ns[q] == 2) lens[q] = m[1].len;
-            if (q == 1 && ns[q] == 2)
-                CHECK(hypot(m[1].x0 - 100, m[1].y0 - 100) < 1.0, "it grows from where it meets the line: starts at (%.2f, %.2f)", m[1].x0, m[1].y0);
+            if (q == 2 && ns[q] == 2)
+                CHECK(hypot(m[1].x0 - 100, m[1].y0 - 100) < 1.0, "it stands where it meets the line: starts at (%.2f, %.2f)", m[1].x0, m[1].y0);
             free(svg);
         }
-        CHECK(st.appearing == 1 && st.paired == 1, "one line paired, one drawn on: %d, %d", st.paired, st.appearing);
-        CHECK(ns[0] == 1 && ns[1] == 2 && ns[2] == 2, "not there at first, then there: %d %d %d lines", ns[0], ns[1], ns[2]);
-        CHECK(lens[1] > 20 && lens[1] < 50 && lens[2] > 68, "drawn on as it goes: %.1f half way, %.1f at the end (of 70)", lens[1], lens[2]);
+        CHECK(st.appearing == 1 && st.paired == 1, "one line paired, one only in the second key: %d, %d", st.paired, st.appearing);
+        CHECK(ns[0] == 1 && ns[1] == 1 && ns[2] == 2 && ns[3] == 2, "not in the first half, then there: %d %d %d %d lines", ns[0], ns[1], ns[2], ns[3]);
+        CHECK(lens[2] > 69.5 && lens[3] > 69.5, "whole when it comes, never drawn on: %.1f half way, %.1f at the end (of 70)", lens[2], lens[3]);
     }
     char dir[512];
     snprintf(dir, sizeof dir, "%s/b1u-ib-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
@@ -4195,6 +4196,59 @@ static void test_inbetween(void) {
         CHECK(bi >= 0 && fabs(ib_dist(&m[bi]) - 200) < 4 && fabs(ib_angle(&m[bi]) - 25) < 2.5, "and the bob swings on its arc: %.1f from the pivot at %.1f degrees",
               bi >= 0 ? ib_dist(&m[bi]) : 0, bi >= 0 ? ib_angle(&m[bi]) : 0);
         free(mid), free(svg[0]), free(svg[1]), free(rgba);
+    }
+    /* a head that turns: the eyes and mouth slide across the face under bangs that hold still.
+     * Registered by the nearest lines, the eyes would catch on the strands; the blocks' flow
+     * finds where the face went, so each eye pairs with its eye and travels half way by u = 0.5,
+     * and the strands stay put. */
+    {
+        char *key[2];
+        double sdx = -22, sdy = 8;
+        for (int q = 0; q < 2; q++) {
+            size_t cap = 64000, L = 0;
+            char *o2 = malloc(cap);
+            L += (size_t)snprintf(o2 + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"300\" viewBox=\"0 0 300 300\">\n<path d=\"");
+            for (int i = 0; i < 64; i++) L += (size_t)snprintf(o2 + L, cap - L, "%s%.3f %.3f", i ? "L" : "M", 150 + 100 * cos(i * M_PI / 32), 150 + 100 * sin(i * M_PI / 32));
+            L += (size_t)snprintf(o2 + L, cap - L, "Z\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>\n");
+            for (int k = 0; k < 19; k++) {
+                double x = 78 + 8 * k;
+                L += (size_t)snprintf(o2 + L, cap - L, "<path d=\"M%.3f 55", x);
+                for (int j = 1; j < 16; j++) L += (size_t)snprintf(o2 + L, cap - L, " L%.3f %.3f", x + 3 * sin(j * 0.8 + k), 55.0 + 5 * j);
+                L += (size_t)snprintf(o2 + L, cap - L, "\" fill=\"none\" stroke=\"#000\" stroke-width=\"1.5\"/>\n");
+            }
+            for (int e = 0; e < 2; e++) {
+                double cx = (e ? 185 : 115) + q * sdx, cy = 150 + q * sdy;
+                L += (size_t)snprintf(o2 + L, cap - L, "<path d=\"");
+                for (int i = 0; i < 24; i++) L += (size_t)snprintf(o2 + L, cap - L, "%s%.3f %.3f", i ? "L" : "M", cx + 10 * cos(i * M_PI / 12), cy + 13 * sin(i * M_PI / 12));
+                L += (size_t)snprintf(o2 + L, cap - L, "Z\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>\n");
+            }
+            L += (size_t)snprintf(o2 + L, cap - L, "<path d=\"M%.3f %.3f L%.3f %.3f\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>\n</svg>\n",
+                                  135 + q * sdx, 205 + q * sdy, 165 + q * sdx, 205 + q * sdy);
+            key[q] = o2;
+        }
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *mid = b1u_ib_pair(key[0], strlen(key[0]), key[1], strlen(key[1]), &so, 0.5f, &len, &st, err, sizeof err);
+        static ib_meas m[64], m0[64];
+        int k = mid ? ib_shapes(mid, len, m, 64) : 0, k0 = ib_shapes(key[0], strlen(key[0]), m0, 64);
+        CHECK(mid && k >= 23 && k0 == 23 && st.by_order == 0 && st.paired >= 23 && st.appearing + st.vanishing <= 2,
+              "a turning face paired by geometry: %d lines paired, %d and %d in one key only (%s)", st.paired, st.appearing, st.vanishing, err);
+        if (k >= 23 && k0 == 23) {
+            double worst_eye = 0, worst_size = 0, worst_tip = 0;
+            for (int e = 0; e < 2; e++) {
+                const ib_meas *a = &m[20 + e], *b = &m0[20 + e];
+                worst_eye = fmax(worst_eye, hypot(a->cx - (b->cx + sdx / 2), a->cy - (b->cy + sdy / 2)));
+                worst_size = fmax(worst_size, fabs(a->r - b->r));
+            }
+            for (int i = 1; i <= 19; i++) worst_tip = fmax(worst_tip, hypot(m[i].x1 - m0[i].x1, m[i].y1 - m0[i].y1));
+            const ib_meas *mo = &m[22];
+            CHECK(worst_eye < 1.0 && worst_size < 0.6, "each eye half way across, its size kept: %.2f off, radius %.2f off", worst_eye, worst_size);
+            CHECK(hypot(mo->cx - (150 + sdx / 2), mo->cy - (205 + sdy / 2)) < 1.0 && fabs(mo->len - 30) < 1.0, "the mouth too: at (%.1f, %.1f), %.1f long",
+                  mo->cx, mo->cy, mo->len);
+            CHECK(worst_tip < 1.0, "and the bangs hold still over them: tips %.2f off at worst", worst_tip);
+        }
+        free(mid), free(key[0]), free(key[1]);
     }
     rm_tree(dir);
     free(A), free(B);

@@ -145,8 +145,8 @@ typedef struct {
 
 typedef struct {
     int mode;      /* the mode used: 1 colour, 2 line */
-    int regions;   /* colour regions found */
-    int paths;     /* paths written (regions or strokes) */
+    int regions;   /* colour regions found (line art: the tone regions under the lines) */
+    int paths;     /* paths written (regions; for line art, strokes and tone regions) */
     int segments;  /* curve and line segments in them */
     int gradients; /* regions shaded with a linear gradient */
 } b1u_ntrace_stats;
@@ -161,7 +161,9 @@ int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, 
 
 /* ---- the in-betweener (src/svg/inbetween.c): the drawings between key drawings, made as an
  * animator's in-betweens are. The keys' lines are paired (by element id, by drawing order when
- * the keys have the same structure, else by registering one drawing onto the other), and the
+ * the keys have the same structure, else by registering one drawing onto the other: where each
+ * region went is found as a block matcher finds motion, coarse to fine, so the features that slide
+ * across a turning head go with each other and not with the hair round them), and the
  * in-betweens move them as rigidly as the keys allow: a part that turns between the keys swings
  * on an arc about its pivot instead of sliding along the straight line between its positions
  * (as-rigid-as-possible interpolation over a mesh of the drawing), and a run of three or more
@@ -170,8 +172,10 @@ int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, 
  * breakdown; anticipation backs off before the first move and overshoot passes the last key and
  * settles. Lines that do not move between the keys stay exactly where they are (and what turns
  * about them keeps its pivot); a closed line that looks the same turned (a circle, an eye) turns
- * with the lines around it. Lines found in only one key are drawn on (or off) from where they
- * meet the drawing.
+ * with the lines around it. A line (or a tone) found in only one key is in the drawings of that
+ * key's half of the move, whole and carried with the lines round it, as an in-betweener draws it:
+ * never drawn on like a pen writing, never faded; the part of a paired line that only one key
+ * has grows or shrinks with the move.
  * Deterministic: the same keys give the same SVG bytes on every machine. */
 #define B1U_IB_EVEN 0
 #define B1U_IB_SLOW_OUT 1  /* leave each key slowly */
@@ -204,8 +208,8 @@ typedef struct {
     int drawings;     /* SVGs written, the keys included */
     int frames;       /* frames on the timeline */
     int paired;       /* lines paired between keys (over all gaps) */
-    int appearing;    /* lines drawn on */
-    int vanishing;    /* lines drawn off */
+    int appearing;    /* lines only the later key of a gap has (in from the middle drawing) */
+    int vanishing;    /* lines only the earlier key has (gone from the middle drawing) */
     int vertices;     /* the motion meshes' vertices and the links between them (over all gaps) */
     int links;
     int by_order;     /* gaps whose keys were paired by structure (the rest by ids or geometry) */

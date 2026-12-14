@@ -9,6 +9,12 @@
  * over its holes and grown two pixels under the regions drawn after it, so no seam or gap shows
  * between neighbours.
  *
+ * For line art (pencil keys, inked drawings), a clean-up: the lines are the dark ridges a line
+ * detector finds at the drawing's own line width, so the grain of pencil shading is left out;
+ * they are thinned to centre lines and drawn once each as round-capped strokes, with the width
+ * and colour of the ink they cover, over flat regions of the shading cut from the picture with
+ * its lines taken out.
+ *
  * Deterministic: only + - * / and sqrt (no libm powers or exponentials), sorts with fixed
  * tie-breaks, no threads; the same picture gives the same SVG bytes on every machine.
  */
@@ -815,29 +821,501 @@ static double stroke_len(const ivec *v, int w) {
     return l;
 }
 
-/* line art (pencil keys, inked drawings, manga pages): the ink is what is darker than the
- * paper's local level (hysteresis: strong marks seed, faint ones that touch them join); it is
- * thinned to centre lines, cut into strokes at ends and junctions (short spurs pruned), and each
- * stroke is drawn once as a round-capped curve with the width and colour of the ink it covers. */
+/* ---------------------------------------------------------------- line art: the lines apart from the shading */
+
+/* e^x by range reduction and a series, the same on every machine (the line detector's weights) */
+static double nt_exp(double x) {
+    if (x < -700) return 0;
+    if (x > 700) x = 700;
+    double kf = floor(x * 1.4426950408889634 + 0.5);
+    double r = (x - kf * 6.93147180369123816490e-01) - kf * 1.90821492927058770002e-10;
+    double term = 1, sum = 1;
+    for (int k = 1; k <= 16; k++) {
+        term *= r / k;
+        sum += term;
+    }
+    return ldexp(sum, (int)kf);
+}
+
+/* cos and sin of k * 15 degrees, k = 0..11: the line detector's twelve directions */
+static const double C15[12] = {1, 0.96592582628906829, 0.86602540378443865, 0.70710678118654752, 0.5, 0.25881904510252076,
+                               0, -0.25881904510252076, -0.5, -0.70710678118654752, -0.86602540378443865, -0.96592582628906829};
+static const double S15[12] = {0, 0.25881904510252076, 0.5, 0.70710678118654752, 0.86602540378443865, 0.96592582628906829,
+                               1, 0.96592582628906829, 0.86602540378443865, 0.70710678118654752, 0.5, 0.25881904510252076};
+
+typedef struct {
+    int dx, dy;
+    float k;
+} tap;
+
+/* the line detector's taps across direction (c, s): minus the second derivative of a Gaussian of
+ * scale su across the line times a Gaussian of 3 su along it, cut where that falls below a
+ * thousandth of its peak, then made zero-mean (flat ground answers 0) with its positive lobe
+ * summing to one (a line as wide as the lobe answers with its own darkness) */
+static int ridge_taps(double su, double c, double s, int rad, tap *tp, double *kd) {
+    double sv = 3 * su;
+    int n = 0;
+    for (int dy = -rad; dy <= rad; dy++)
+        for (int dx = -rad; dx <= rad; dx++) {
+            double u = dx * c + dy * s, v = dy * c - dx * s;
+            double e = u * u / (2 * su * su) + v * v / (2 * sv * sv);
+            if (e > 6.9) continue;
+            kd[n] = (1 / (su * su) - u * u / (su * su * su * su)) * nt_exp(-e);
+            tp[n].dx = dx, tp[n].dy = dy;
+            n++;
+        }
+    double mean = 0, pos = 0;
+    for (int i = 0; i < n; i++) mean += kd[i];
+    mean /= n;
+    for (int i = 0; i < n; i++) {
+        kd[i] -= mean;
+        if (kd[i] > 0) pos += kd[i];
+    }
+    for (int i = 0; i < n; i++) tp[i].k = (float)(kd[i] / pos);
+    return n;
+}
+
+/* dark ridges: per pixel of D (darkness below the paper) the best answer of the line detector
+ * at scale su over its twelve directions, never below 0. A line keeps its darkness along the
+ * detector; the grain of pencil shading has no direction and averages away. Each direction's
+ * taps are added in a fixed order, a band of rows at a time. */
+static void ridge_map(const float *D, int w, int h, double su, float *R) {
+    int rad = (int)(3.72 * 3 * su) + 1, pw = w + 2 * rad, ph = h + 2 * rad, nk = (2 * rad + 1) * (2 * rad + 1);
+    enum { BAND = 16 };
+    float *Dp = malloc(sizeof(float) * (size_t)pw * ph), *acc = malloc(sizeof(float) * (size_t)w * BAND);
+    tap *tp = malloc(sizeof(tap) * (size_t)nk);
+    double *kd = malloc(sizeof(double) * (size_t)nk);
+    for (int y = 0; y < ph; y++) {
+        int sy = y - rad < 0 ? 0 : y - rad >= h ? h - 1 : y - rad;
+        for (int x = 0; x < pw; x++) {
+            int sx = x - rad < 0 ? 0 : x - rad >= w ? w - 1 : x - rad;
+            Dp[(size_t)y * pw + x] = D[(size_t)sy * w + sx];
+        }
+    }
+    for (size_t i = 0; i < (size_t)w * h; i++) R[i] = 0;
+    for (int t = 0; t < 12; t++) {
+        int n = ridge_taps(su, C15[t], S15[t], rad, tp, kd);
+        for (int y0 = 0; y0 < h; y0 += BAND) {
+            int y1 = y0 + BAND < h ? y0 + BAND : h;
+            memset(acc, 0, sizeof(float) * (size_t)w * (size_t)(y1 - y0));
+            for (int k = 0; k < n; k++) {
+                float kk = tp[k].k;
+                for (int y = y0; y < y1; y++) {
+                    const float *src = Dp + (size_t)(y + rad + tp[k].dy) * pw + rad + tp[k].dx;
+                    float *a = acc + (size_t)(y - y0) * w;
+                    for (int x = 0; x < w; x++) a[x] += kk * src[x];
+                }
+            }
+            for (int y = y0; y < y1; y++) {
+                float *r = R + (size_t)y * w;
+                const float *a = acc + (size_t)(y - y0) * w;
+                for (int x = 0; x < w; x++)
+                    if (a[x] > r[x]) r[x] = a[x];
+            }
+        }
+    }
+    free(Dp), free(acc), free(tp), free(kd);
+}
+
+/* wide lines: the detector runs on the picture shrunk by 2, 4 or 8 (block means) at a scale
+ * shrunk alike, and its answer is spread back bilinearly */
+static void ridges(const float *D, int w, int h, double su, float *R) {
+    int f = 1;
+    while (su / f > 1.6 && f < 8) f *= 2;
+    if (f == 1) {
+        ridge_map(D, w, h, su, R);
+        return;
+    }
+    int ws = (w + f - 1) / f, hs = (h + f - 1) / f;
+    float *Ds = calloc((size_t)ws * hs, sizeof(float)), *Rs = malloc(sizeof(float) * (size_t)ws * hs);
+    int *cn = calloc((size_t)ws * hs, sizeof(int));
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t j = (size_t)(y / f) * ws + (size_t)(x / f);
+            Ds[j] += D[(size_t)y * w + x];
+            cn[j]++;
+        }
+    for (size_t j = 0; j < (size_t)ws * hs; j++) Ds[j] /= (float)cn[j];
+    ridge_map(Ds, ws, hs, su / f, Rs);
+    for (int y = 0; y < h; y++) {
+        double fy = (y + 0.5) / f - 0.5, ty;
+        int y0 = (int)floor(fy);
+        ty = fy - y0;
+        if (y0 < 0) y0 = 0, ty = 0;
+        if (y0 >= hs - 1) y0 = hs - 1, ty = 0;
+        int y1 = y0 + 1 < hs ? y0 + 1 : y0;
+        for (int x = 0; x < w; x++) {
+            double fx = (x + 0.5) / f - 0.5, tx;
+            int x0 = (int)floor(fx);
+            tx = fx - x0;
+            if (x0 < 0) x0 = 0, tx = 0;
+            if (x0 >= ws - 1) x0 = ws - 1, tx = 0;
+            int x1 = x0 + 1 < ws ? x0 + 1 : x0;
+            double a = Rs[(size_t)y0 * ws + x0] * (1 - tx) + Rs[(size_t)y0 * ws + x1] * tx;
+            double b = Rs[(size_t)y1 * ws + x0] * (1 - tx) + Rs[(size_t)y1 * ws + x1] * tx;
+            R[(size_t)y * w + x] = (float)(a * (1 - ty) + b * ty);
+        }
+    }
+    free(Ds), free(Rs), free(cn);
+}
+
+/* the drawing's usual line width: over the pixels at least half as dark as its dark ink (the
+ * 99th percentile of darkness), the median of the shorter of the across and down runs of such
+ * pixels through each, so a line's width at half its darkness */
+static double line_width(const float *D, int w, int h) {
+    size_t np = (size_t)w * h;
+    int *hist = calloc(1025, sizeof(int));
+    for (size_t i = 0; i < np; i++) {
+        int b = (int)(D[i] * 8);
+        hist[b < 0 ? 0 : b > 1024 ? 1024 : b]++;
+    }
+    size_t acc = 0, want = np - np / 100;
+    int b99 = 0;
+    for (b99 = 0; b99 < 1024; b99++) {
+        acc += (size_t)hist[b99];
+        if (acc >= want) break;
+    }
+    float t = (float)b99 / 16; /* half of the 99th percentile */
+    if (t < 8) t = 8;
+    uint16_t *hr = calloc(np, sizeof(uint16_t));
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w;) {
+            if (!(D[(size_t)y * w + x] > t)) {
+                x++;
+                continue;
+            }
+            int e = x;
+            while (e < w && D[(size_t)y * w + e] > t) e++;
+            for (int k = x; k < e; k++) hr[(size_t)y * w + k] = (uint16_t)(e - x > 65535 ? 65535 : e - x);
+            x = e;
+        }
+    memset(hist, 0, sizeof(int) * 1025);
+    size_t cnt = 0;
+    for (int x = 0; x < w; x++)
+        for (int y = 0; y < h;) {
+            if (!(D[(size_t)y * w + x] > t)) {
+                y++;
+                continue;
+            }
+            int e = y;
+            while (e < h && D[(size_t)e * w + x] > t) e++;
+            for (int k = y; k < e; k++) {
+                int m = e - y < hr[(size_t)k * w + x] ? e - y : hr[(size_t)k * w + x];
+                hist[m > 64 ? 64 : m]++;
+                cnt++;
+            }
+            y = e;
+        }
+    double wd = 2;
+    if (cnt) {
+        size_t half = (cnt + 1) / 2;
+        acc = 0;
+        for (int m = 0; m <= 64; m++) {
+            acc += (size_t)hist[m];
+            if (acc >= half) {
+                wd = m;
+                break;
+            }
+        }
+    }
+    free(hist), free(hr);
+    return wd;
+}
+
+/* the shading under the lines (colour pencil, tone, painted areas). The picture with its lines
+ * taken out: each pixel under a line takes the mean of its neighbours filled before it, working
+ * in from the line's edges; that is blurred over the grain of the pencil and cut into flat
+ * regions as colour mode cuts a cel. The largest region touching the frame within a small colour
+ * difference of the paper is the paper; every other region is filled under the lines, largest
+ * first, each over its holes and two pixels under the regions drawn after it, at the mean colour
+ * of its pixels off the lines. Returns the number of regions drawn. */
+static long fill_holes(uint8_t *m, int mw, int mh, int *stack, uint8_t v);
+
+typedef struct {
+    long filled;
+    int first, id;
+} tent;
+
+static int cmp_tent(const void *x, const void *y) {
+    const tent *a = x, *b = y;
+    if (a->filled != b->filled) return a->filled > b->filled ? -1 : 1;
+    return a->first < b->first ? -1 : a->first > b->first;
+}
+
+static int tone_paths(const uint8_t *rgb, const float *lab, int w, int h, const uint8_t *ex, const float *paper, double su, float det, int passes,
+                      double tol, sbuf *out) {
+    size_t np = (size_t)w * h;
+    float *lf = malloc(sizeof(float) * 3 * np), *sm = malloc(sizeof(float) * 3 * np);
+    int *layer = malloc(sizeof(int) * np), *q = malloc(sizeof(int) * np), *q2 = malloc(sizeof(int) * np), *lbl = malloc(sizeof(int) * np);
+    uint8_t *zero = calloc(np, 1);
+    int drawn = 0;
+    size_t nq = 0;
+    for (size_t i = 0; i < np; i++) {
+        layer[i] = ex[i] ? -1 : 0;
+        for (int c = 0; c < 3; c++) lf[3 * i + c] = lab[3 * i + c];
+    }
+    /* in from the edges of the lines, a layer at a time */
+    for (size_t i = 0; i < np; i++) {
+        if (layer[i] >= 0) continue;
+        int x = (int)(i % (size_t)w), y = (int)(i / (size_t)w), near = 0;
+        for (int k = 0; k < 8 && !near; k++) {
+            int xx = x + NX[k], yy = y + NY[k];
+            near = xx >= 0 && yy >= 0 && xx < w && yy < h && layer[(size_t)yy * w + xx] == 0;
+        }
+        if (near) q[nq++] = (int)i, layer[i] = -2;
+    }
+    for (int L = 1; nq; L++) {
+        size_t nq2 = 0;
+        for (size_t k = 0; k < nq; k++) {
+            int i = q[k], x = i % w, y = i / w, n = 0;
+            float s[3] = {0, 0, 0};
+            for (int d = 0; d < 8; d++) {
+                int xx = x + NX[d], yy = y + NY[d];
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                size_t j = (size_t)yy * w + xx;
+                if (layer[j] >= 0 && layer[j] < L) {
+                    for (int c = 0; c < 3; c++) s[c] += lf[3 * j + c];
+                    n++;
+                }
+            }
+            for (int c = 0; c < 3; c++) lf[3 * (size_t)i + c] = s[c] / (float)n;
+        }
+        for (size_t k = 0; k < nq; k++) layer[q[k]] = L;
+        for (size_t k = 0; k < nq; k++) {
+            int i = q[k], x = i % w, y = i / w;
+            for (int d = 0; d < 8; d++) {
+                int xx = x + NX[d], yy = y + NY[d];
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                size_t j = (size_t)yy * w + xx;
+                if (layer[j] == -1) layer[j] = -2, q2[nq2++] = (int)j;
+            }
+        }
+        int *t = q;
+        q = q2, q2 = t;
+        nq = nq2;
+    }
+    int any = 0;
+    for (size_t i = 0; i < np && !any; i++) any = layer[i] >= 0;
+    if (!any) goto done; /* all line: no ground to see */
+    /* over the grain: two box means, each 2 su (at least 2) pixels out */
+    {
+        int r = (int)(2 * su + 0.5);
+        if (r < 2) r = 2;
+        float *a = lf, *b = sm;
+        for (int pass = 0; pass < 4; pass++) { /* across, down, across, down */
+            int across = !(pass & 1);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    float s[3] = {0, 0, 0};
+                    int n = 0;
+                    for (int k = -r; k <= r; k++) {
+                        int xx = across ? x + k : x, yy = across ? y : y + k;
+                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        const float *p = a + 3 * ((size_t)yy * w + xx);
+                        s[0] += p[0], s[1] += p[1], s[2] += p[2];
+                        n++;
+                    }
+                    float *o = b + 3 * ((size_t)y * w + x);
+                    o[0] = s[0] / (float)n, o[1] = s[1] / (float)n, o[2] = s[2] / (float)n;
+                }
+            float *t = a;
+            a = b, b = t;
+        }
+        /* four passes: the result is back in lf; keep it in sm */
+        memcpy(sm, a, sizeof(float) * 3 * np);
+    }
+    double area = (double)np, f = (1.6 - det) * (1.6 - det) / 1.21;
+    int min_area = (int)(area / 8000.0 + 12);
+    if (flat_zones(sm, w, h, 3.0f, zero, lbl)) goto done;
+    int nreg = merge_regions(sm, zero, w, h, lbl, min_area, min_area, area / 200.0 * f, 22.0f, 24);
+    if (nreg <= 1) goto done;
+    /* region facts: size, box, the frame touched, mean L*a*b* (blurred), colour off the lines */
+    typedef struct {
+        long n, filled, noff;
+        int x0, y0, x1, y1, first, edge, bg, rank;
+        double lab[3], rgb[3], all[3];
+    } treg;
+    treg *R = calloc((size_t)nreg, sizeof(treg));
+    for (int r = 0; r < nreg; r++) R[r].x0 = w, R[r].y0 = h, R[r].x1 = -1, R[r].y1 = -1, R[r].first = -1;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            treg *g = &R[lbl[i]];
+            if (g->first < 0) g->first = (int)i;
+            g->n++;
+            if (x < g->x0) g->x0 = x;
+            if (x > g->x1) g->x1 = x;
+            if (y < g->y0) g->y0 = y;
+            if (y > g->y1) g->y1 = y;
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) g->edge = 1;
+            for (int c = 0; c < 3; c++) g->lab[c] += sm[3 * i + c], g->all[c] += rgb[3 * i + c];
+            if (!ex[i]) {
+                g->noff++;
+                for (int c = 0; c < 3; c++) g->rgb[c] += rgb[3 * i + c];
+            }
+        }
+    /* the paper: regions on the frame near its colour, and the ones of its colour that border them */
+    uint8_t *pl = calloc((size_t)nreg, 1);
+    for (int r = 0; r < nreg; r++) {
+        treg *g = &R[r];
+        for (int c = 0; c < 3; c++) {
+            g->lab[c] /= (double)g->n;
+            g->rgb[c] = g->noff ? g->rgb[c] / (double)g->noff : g->all[c] / (double)g->n;
+        }
+        double d0 = g->lab[0] - paper[0], d1 = g->lab[1] - paper[1], d2 = g->lab[2] - paper[2];
+        double e2 = d0 * d0 + d1 * d1 + d2 * d2;
+        pl[r] = e2 < 3.0 * 3.0; /* paper, wherever it is */
+        g->bg = e2 < 6.0 * 6.0 && g->edge;
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t i = (size_t)y * w + x;
+                int a = lbl[i];
+                for (int d = 0; d < 2; d++) {
+                    if ((d == 0 && x + 1 >= w) || (d == 1 && y + 1 >= h)) continue;
+                    int b = lbl[d ? i + (size_t)w : i + 1];
+                    if (a == b || R[a].bg == R[b].bg) continue;
+                    int o = R[a].bg ? b : a;
+                    if (pl[o]) R[o].bg = 1, changed = 1;
+                }
+            }
+    }
+    free(pl);
+    const int G = 2;
+    int bw = w + 2 * G + 2, bh = h + 2 * G + 2;
+    uint8_t *m = malloc((size_t)bw * bh), *m2 = malloc((size_t)bw * bh);
+    int *stack = malloc(sizeof(int) * (size_t)bw * bh + 16);
+    for (int r = 0; r < nreg; r++) {
+        treg *g = &R[r];
+        int mw = g->x1 - g->x0 + 3, mh = g->y1 - g->y0 + 3;
+        memset(m, 0, (size_t)mw * mh);
+        for (int y = g->y0; y <= g->y1; y++)
+            for (int x = g->x0; x <= g->x1; x++)
+                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - g->y0 + 1) * mw + (x - g->x0 + 1)] = 1;
+        g->filled = g->n + fill_holes(m, mw, mh, stack, 1);
+    }
+    /* drawing order: largest (with its holes) first, then the first pixel */
+    int *ord = malloc(sizeof(int) * (size_t)nreg), no = 0;
+    tent *te = malloc(sizeof(tent) * (size_t)nreg);
+    for (int r = 0; r < nreg; r++)
+        if (!R[r].bg) te[no].filled = R[r].filled, te[no].first = R[r].first, te[no++].id = r;
+    qsort(te, (size_t)no, sizeof(tent), cmp_tent);
+    for (int i = 0; i < no; i++) ord[i] = te[i].id, R[ord[i]].rank = i;
+    free(te);
+    for (int r = 0; r < nreg; r++)
+        if (R[r].bg) R[r].rank = -1;
+    ptv v = {0};
+    bezv bv = {0};
+    for (int oi = 0; oi < no; oi++) {
+        int r = ord[oi];
+        treg *g = &R[r];
+        int X0 = g->x0 - G, Y0 = g->y0 - G, X1 = g->x1 + G, Y1 = g->y1 + G;
+        if (X0 < 0) X0 = 0;
+        if (Y0 < 0) Y0 = 0;
+        if (X1 > w - 1) X1 = w - 1;
+        if (Y1 > h - 1) Y1 = h - 1;
+        int mw = X1 - X0 + 3, mh = Y1 - Y0 + 3;
+        memset(m, 0, (size_t)mw * mh);
+        for (int y = Y0; y <= Y1; y++)
+            for (int x = X0; x <= X1; x++)
+                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - Y0 + 1) * mw + (x - X0 + 1)] = 1;
+        for (int step = 0; step < G; step++) {
+            memcpy(m2, m, (size_t)mw * mh);
+            for (int y = Y0; y <= Y1; y++)
+                for (int x = X0; x <= X1; x++) {
+                    size_t li = (size_t)(y - Y0 + 1) * mw + (x - X0 + 1);
+                    if (m[li]) continue;
+                    if (R[lbl[(size_t)y * w + x]].rank <= g->rank) continue; /* under later regions only */
+                    if (m[li - 1] || m[li + 1] || m[li - (size_t)mw] || m[li + (size_t)mw]) m2[li] = 1;
+                }
+            memcpy(m, m2, (size_t)mw * mh);
+        }
+        fill_holes(m, mw, mh, stack, 1);
+        trace_outline(m, mw, mh, X0 - 1, Y0 - 1, &v);
+        if (v.n < 4) continue;
+        fit_outline(&v, w, h, passes, tol, &bv);
+        if (!bv.n) continue;
+        sb_str(out, "<path fill=\"");
+        put_hex(out, g->rgb);
+        sb_str(out, "\" d=\"M");
+        sb_num(out, bv.b[0].p[0].x);
+        sb_str(out, " ");
+        sb_num(out, bv.b[0].p[0].y);
+        char last = 'M';
+        for (int b = 0; b < bv.n; b++) {
+            bez *z = &bv.b[b];
+            if (z->line) {
+                if (b == bv.n - 1) break; /* Z closes it */
+                sb_str(out, last != 'L' ? "L" : " ");
+                last = 'L';
+                sb_num(out, z->p[3].x);
+                sb_str(out, " ");
+                sb_num(out, z->p[3].y);
+            } else {
+                sb_str(out, last != 'C' ? "C" : " ");
+                last = 'C';
+                for (int c = 1; c < 4; c++) {
+                    if (c > 1) sb_str(out, " ");
+                    sb_num(out, z->p[c].x);
+                    sb_str(out, " ");
+                    sb_num(out, z->p[c].y);
+                }
+            }
+        }
+        sb_str(out, "Z\"/>\n");
+        drawn++;
+    }
+    free(v.p), free(bv.b), free(m), free(m2), free(stack), free(ord), free(R);
+done:
+    free(lf), free(sm), free(layer), free(q), free(q2), free(lbl), free(zero);
+    return drawn;
+}
+
+typedef struct {
+    float d;
+    int p;
+} dkent;
+
+/* darkest first; ties by pixel */
+static int cmp_dkent(const void *x, const void *y) {
+    const dkent *a = x, *b = y;
+    if (a->d != b->d) return a->d > b->d ? -1 : 1;
+    return a->p < b->p ? -1 : a->p > b->p;
+}
+
+/* line art (pencil keys, inked drawings, manga pages), cleaned up as an in-betweener traces a
+ * key. The lines are the dark ridges a line detector finds at the drawing's own line width (the
+ * strong ones seed, fainter ones that touch them join), so the grain of pencil shading is left
+ * out; they are thinned to centre lines, cut into strokes at ends and junctions (short spurs
+ * pruned), and each stroke is drawn once as a round-capped curve with the width and colour of
+ * the ink it covers. The shading under them is cut into flat tone regions (tone_paths). */
 static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, const b1u_ntrace_opts *o, b1u_ntrace_stats *st, size_t *len) {
     size_t np = (size_t)w * h;
-    float *bg = malloc(sizeof(float) * np), *tmp = malloc(sizeof(float) * np);
-    uint8_t *ink = calloc(np, 1), *sk = malloc(np);
+    float *bg = malloc(sizeof(float) * np), *tmp = malloc(sizeof(float) * np), *Dk = malloc(sizeof(float) * np), *Rg = malloc(sizeof(float) * np);
+    uint8_t *ink = calloc(np, 1), *sk = malloc(np), *ex = malloc(np);
     int *q = malloc(sizeof(int) * np), *own = malloc(sizeof(int) * np);
     paper_level(lab, w, h, 6, bg, tmp);
     float det = o->detail < 0 ? 0 : o->detail > 1 ? 1 : o->detail;
-    float hi = 22 - 12 * det, lo = 10 - 5 * det;
-    /* hysteresis */
+    float lo = 10 - 5 * det, rh = 18 - 10 * det, rl = 8 - 4 * det;
+    for (size_t i = 0; i < np; i++) Dk[i] = bg[i] > lab[3 * i] ? bg[i] - lab[3 * i] : 0;
+    double lw = line_width(Dk, w, h), su = lw / 2;
+    if (su < 0.8) su = 0.8;
+    if (su > 12) su = 12;
+    ridges(Dk, w, h, su, Rg);
+    /* the lines: hysteresis on the ridges (strong ones seed, faint ones that touch them join),
+     * where the ink is darker than the paper */
     int qn = 0;
     for (size_t i = 0; i < np; i++)
-        if (bg[i] - lab[3 * i] > hi) ink[i] = 1, q[qn++] = (int)i;
+        if (Rg[i] > rh && Dk[i] > lo) ink[i] = 1, q[qn++] = (int)i;
     for (int qi = 0; qi < qn; qi++) {
         int i = q[qi], x = i % w, y = i / w;
         for (int k = 0; k < 8; k++) {
             int xx = x + NX[k], yy = y + NY[k];
             if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
             size_t j = (size_t)yy * w + xx;
-            if (ink[j] || !(bg[j] - lab[3 * j] > lo)) continue;
+            if (ink[j] || !(Rg[j] > rl && Dk[j] > lo * 0.5f)) continue;
             ink[j] = 1;
             q[qn++] = (int)j;
         }
@@ -899,12 +1377,28 @@ static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, con
         free(S), free(cl);
         thin(sk, w, h);
     }
-    /* every ink pixel to its nearest centre-line pixel (breadth first through the ink) */
-    double *orgb = calloc(np * 3, sizeof(double)), *omass = calloc(np, sizeof(double));
-    int *ocnt = calloc(np, sizeof(int));
+    /* the ink a line covers: its own pixels and the ones beside them darker than the paper */
+    memcpy(ex, ink, np);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            if (ex[i] || !(Dk[i] > lo)) continue;
+            for (int k = 0; k < 8; k++) {
+                int xx = x + NX[k], yy = y + NY[k];
+                if (xx >= 0 && yy >= 0 && xx < w && yy < h && ex[(size_t)yy * w + xx] == 1) {
+                    ink[i] = 1;
+                    break;
+                }
+            }
+        }
+    /* every ink pixel to its nearest centre-line pixel (breadth first through the ink); each
+     * centre-line pixel keeps the darkness it owns, where that darkness is centred, and its
+     * darkest pixel (the line's core there) */
+    double *ocx = calloc(np, sizeof(double)), *ocy = calloc(np, sizeof(double)), *omass = calloc(np, sizeof(double));
+    int *ocnt = calloc(np, sizeof(int)), *odark = malloc(sizeof(int) * np);
     qn = 0;
     for (size_t i = 0; i < np; i++) {
-        own[i] = -1;
+        own[i] = -1, odark[i] = -1;
         if (sk[i]) own[i] = (int)i, q[qn++] = (int)i;
     }
     for (int qi = 0; qi < qn; qi++) {
@@ -921,44 +1415,92 @@ static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, con
     double paper[3] = {0, 0, 0}, pn = 0;
     for (size_t i = 0; i < np; i++) {
         if (own[i] >= 0) {
-            ocnt[own[i]]++;
-            if (bg[i] > lab[3 * i]) omass[own[i]] += bg[i] - lab[3 * i];
-            for (int c = 0; c < 3; c++) orgb[3 * (size_t)own[i] + c] += rgb[3 * i + c];
-        } else if (!ink[i]) {
+            int o = own[i];
+            double d = Dk[i];
+            ocnt[o]++;
+            omass[o] += d;
+            ocx[o] += d * (double)(i % (size_t)w);
+            ocy[o] += d * (double)(i / (size_t)w);
+            if (odark[o] < 0 || Dk[i] > Dk[odark[o]]) odark[o] = (int)i;
+        } else if (!ink[i] && Dk[i] < lo) {
             for (int c = 0; c < 3; c++) paper[c] += rgb[3 * i + c];
             pn++;
         }
     }
     for (int c = 0; c < 3; c++) paper[c] = pn > 0 ? paper[c] / pn : 255;
+    double tol = o->tolerance > 0.05f ? o->tolerance : 0.05;
+    int passes = (int)(o->smooth + 0.5f), nstroke = 0, segs = 0, ntone = 0;
+    /* the shading: under the lines and the ink beside them, grown a pixel or two */
+    sbuf tb = {0};
+    {
+        int r1 = (int)(su + 1.5);
+        uint8_t *pv = malloc(np);
+        memcpy(ex, ink, np);
+        for (int pass = 0; pass < r1; pass++) {
+            memcpy(pv, ex, np);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    size_t i = (size_t)y * w + x;
+                    if (pv[i]) continue;
+                    for (int k = 0; k < 8; k++) {
+                        int xx = x + NX[k], yy = y + NY[k];
+                        if (xx >= 0 && yy >= 0 && xx < w && yy < h && pv[(size_t)yy * w + xx]) {
+                            ex[i] = 1;
+                            break;
+                        }
+                    }
+                }
+        }
+        free(pv);
+        float pl[3] = {0, 0, 0};
+        labtab *T = malloc(sizeof(labtab));
+        labtab_init(T);
+        to_lab(T, (int)(paper[0] + 0.5), (int)(paper[1] + 0.5), (int)(paper[2] + 0.5), pl);
+        free(T);
+        ntone = tone_paths(rgb, lab, w, h, ex, pl, su, det, passes, tol, &tb);
+    }
     sbuf sb = {0};
     sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", w, h, w, h);
-    sb_printf(&sb, "<!-- traced by the B1U native tracer (no model): line art, %d strokes over the paper -->\n", ns);
+    sb_printf(&sb, "<!-- traced by the B1U native tracer (no model): line art, %d strokes over %d tone regions -->\n", ns, ntone);
     sb_str(&sb, "<rect width=\"100%\" height=\"100%\" fill=\"");
     put_hex(&sb, paper);
-    sb_str(&sb, "\"/>\n<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
-    double tol = o->tolerance > 0.05f ? o->tolerance : 0.05;
-    int passes = (int)(o->smooth + 0.5f), nstroke = 0, segs = 0;
+    sb_str(&sb, "\"/>\n");
+    if (tb.n) sb_put(&sb, tb.p, tb.n);
+    free(tb.p);
+    sb_str(&sb, "<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
     bezv bv = {0};
-    int pcap = 0;
+    int pcap = 0, dcap = 0;
     pt *pts = NULL;
     uint8_t *pin = NULL;
+    dkent *dk = NULL;
     for (int k = 0; k < ns; k++) {
         ivec *v = &S[k];
         if (v->n < 2) continue;
         /* the ink a stroke covers (its pixels' darkness below the paper) drawn at the colour of
-         * its centre line, as wide as keeps that ink: dark core, same weight on the page */
+         * its core (the darkest pixel across it, step by step: the darker half of those steps,
+         * as a clean line keeps one weight where the pencil pressed harder and softer), as wide
+         * as keeps that ink: dark core, same weight on the page */
         double cnt = 0, mass = 0, core = 0, col[3] = {0, 0, 0};
         int nc = v->n - (cl[k] ? 1 : 0);
+        if (nc > dcap) {
+            dcap = nc;
+            dk = realloc(dk, sizeof(dkent) * (size_t)dcap);
+        }
         for (int i = 0; i < nc; i++) {
-            int p = v->p[i];
+            int p = v->p[i], dp = odark[p] >= 0 ? odark[p] : p;
             cnt += ocnt[p];
             mass += omass[p];
-            core += bg[p] - lab[3 * (size_t)p];
-            for (int c = 0; c < 3; c++) col[c] += rgb[3 * (size_t)p + c];
+            dk[i].d = Dk[dp], dk[i].p = dp;
         }
         if (cnt <= 0) continue;
-        for (int c = 0; c < 3; c++) col[c] /= nc;
-        core /= nc;
+        qsort(dk, (size_t)nc, sizeof(dkent), cmp_dkent);
+        int nh = (nc + 1) / 2;
+        for (int i = 0; i < nh; i++) {
+            core += dk[i].d;
+            for (int c = 0; c < 3; c++) col[c] += rgb[3 * (size_t)dk[i].p + c];
+        }
+        for (int c = 0; c < 3; c++) col[c] /= nh;
+        core /= nh;
         double l = stroke_len(v, w), wd = cnt / (l + 1);
         if (core > 1) {
             double wm = mass / (core * (l + 1));
@@ -971,7 +1513,22 @@ static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, con
             pts = realloc(pts, sizeof(pt) * (size_t)pcap);
             pin = realloc(pin, (size_t)pcap);
         }
-        for (int i = 0; i < nq; i++) pts[i] = P(v->p[i] % w + 0.5, v->p[i] / w + 0.5), pin[i] = 0;
+        /* each step at the centre of the darkness it owns: the line's middle, not the thinned
+         * mask's, which can sit a pixel to one side. Within two steps of a junction the ink
+         * owned is shared out between the lines that meet there, so those steps keep their own
+         * pixel's centre. */
+        for (int i = 0; i < nq; i++) {
+            int p = v->p[i], nearj = 0;
+            for (int d = -2; d <= 2 && !nearj; d++) {
+                int j = i + d;
+                if (cl[k]) j = (j + nq) % nq;
+                else if (j < 0 || j >= nq) continue;
+                int pj = v->p[j];
+                nearj = sk_deg(sk, w, h, pj % w, pj / w) >= 3;
+            }
+            pts[i] = omass[p] > 0 && !nearj ? P(ocx[p] / omass[p] + 0.5, ocy[p] / omass[p] + 0.5) : P(p % w + 0.5, p / w + 0.5);
+            pin[i] = 0;
+        }
         if (nq == 1) continue;
         fit_points(pts, pin, nq, cl[k], passes, tol, &bv);
         if (!bv.n) continue;
@@ -1012,13 +1569,14 @@ static char *trace_lines(const uint8_t *rgb, const float *lab, int w, int h, con
     sb_str(&sb, "</g>\n</svg>\n");
     if (st) {
         st->mode = 2;
-        st->regions = 0;
-        st->paths = nstroke;
+        st->regions = ntone;
+        st->paths = nstroke + ntone;
         st->segments = segs;
     }
     for (int k = 0; k < ns; k++) free(S[k].p);
-    free(S), free(cl), free(pts), free(pin), free(bv.b);
-    free(bg), free(tmp), free(ink), free(sk), free(q), free(own), free(orgb), free(omass), free(ocnt);
+    free(S), free(cl), free(pts), free(pin), free(bv.b), free(dk);
+    free(bg), free(tmp), free(Dk), free(Rg), free(ink), free(sk), free(ex), free(q), free(own), free(ocx), free(ocy), free(omass), free(ocnt),
+        free(odark);
     if (len) *len = sb.n;
     return sb.p;
 }

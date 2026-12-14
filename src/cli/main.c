@@ -1106,7 +1106,8 @@ static int cmd_vectorize(int argc, char **argv) {
             }
             res[i].ok = 1;
             nok++;
-            if (ns.mode == 2) fprintf(stderr, "  %s -> %s: line art, %d strokes", in[i], op[i], ns.paths);
+            if (ns.mode == 2) fprintf(stderr, "  %s -> %s: line art, %d strokes over %d tone region%s", in[i], op[i], ns.paths - ns.regions, ns.regions,
+                                    ns.regions == 1 ? "" : "s");
             else fprintf(stderr, "  %s -> %s: %d colour regions (%d shaded)", in[i], op[i], ns.regions, ns.gradients);
             fprintf(stderr, ", %d segments in %.0f ms\n", ns.segments, b1u_now_ms() - t1);
             if (png) {
@@ -1493,7 +1494,7 @@ static int cmd_inbetween(int argc, char **argv) {
         return 1;
     }
     static const char *ON[4] = {"", "ones", "twos", "threes"};
-    fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: %d lines paired, %d drawn on, %d drawn off; %s; %.1f ms\n", nin,
+    fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: %d lines paired, %d only in the later key, %d only in the earlier; %s; %.1f ms\n", nin,
             st.drawings, o.on <= 3 ? ON[o.on] : "longer holds", st.frames, (double)o.fps, st.paired, st.appearing, st.vanishing,
             o.arcs ? "on arcs" : "straight", st.ms);
     fprintf(stderr, "  wrote %s/ib_*.svg and %s/frames.txt\n", out, out);

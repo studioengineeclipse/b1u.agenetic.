@@ -75,23 +75,41 @@ and colour otherwise.
    255. SVG blends gradients in sRGB, so the fitted line is drawn exactly. Otherwise the
    region gets its mean colour.
 
-**Line art** (pencil keys, inked drawings, manga pages):
+**Line art** (pencil keys, inked drawings, manga pages) is traced as a clean-up artist
+traces a key: the lines once each, apart from the shading.
 
-1. **Ink.** The paper's level under each pixel is the brightest L\* within 6 pixels,
-   averaged over 6. Ink is anything darker than that by more than 16, plus fainter marks
-   (darker by more than 7.5) that touch it; at `--detail 1` the two thresholds are 10 and
-   5. Pinholes of up to 4 pixels inside the ink are filled, and specks under 5 pixels are
-   dropped.
-2. **Centre lines.** The ink is thinned to one-pixel centre lines: Zhang–Suen, then a
-   sweep that removes every pixel whose removal keeps its neighbours 8-connected.
-3. **Strokes.** The centre lines are cut into strokes at ends and junctions; closed loops
-   stay closed. Spurs shorter than 4.5 pixels are pruned.
-4. **Width and colour.** Every ink pixel belongs to its nearest centre-line pixel. A
-   stroke takes the colour of its centre line. Its width keeps the ink it covers:
-   darkness × area / (core darkness × length), at most the ink's own width. The result is
-   a dark core of the same weight on the page.
-5. **Output.** Strokes are smoothed and fitted like outlines (ends pinned). They are drawn
-   with round caps and joins over a rectangle of the paper's colour.
+1. **Darkness.** The paper's level under each pixel is the brightest L\* within 6 pixels,
+   averaged over 6. A pixel's darkness is how far it is below that.
+2. **Line width.** Over the pixels at least half as dark as the drawing's dark ink (its
+   99th percentile of darkness), the shorter of the across and down runs through each is
+   taken. Their median is the drawing's usual line width.
+3. **Line detector.** At that width, a detector looks for dark ridges in twelve directions,
+   15° apart: minus the second derivative of a Gaussian across the line (scale half the
+   line width) times a Gaussian three times as long along it, zero-mean, so flat ground
+   answers 0 and a line answers with its own darkness. A pixel keeps its best direction.
+   A line keeps its darkness along the detector; the grain of pencil shading has no
+   direction and averages away. Wide lines are found on the picture shrunk by 2, 4 or 8.
+4. **Lines.** Ridges stronger than 18 seed the lines; ridges stronger than 8 that touch
+   them join (10 and 4 at `--detail 1`), where the pixel is also darker than the paper.
+   Pinholes of up to 4 pixels are filled, and specks under 5 pixels are dropped.
+5. **Centre lines and strokes.** The lines are thinned to one-pixel centre lines and cut
+   into strokes at ends and junctions; closed loops stay closed. Spurs shorter than 4.5
+   pixels are pruned.
+6. **Width and colour.** Every ink pixel belongs to its nearest centre-line pixel. A
+   stroke's colour is the mean of the darker half of its core pixels (the darkest pixel
+   across it, step by step), as a clean line keeps one weight where the pencil pressed
+   harder and softer. Its width keeps the ink it covers: darkness × area / (core darkness
+   × length). Each point sits at the centre of the darkness it owns, so the curve runs
+   down the middle of the line, except within two steps of a junction.
+7. **Tone.** The shading under the lines (colour pencil, tone, painted areas) is cut from
+   the picture with its lines taken out: each pixel under a line takes the mean of its
+   neighbours, working in from the line's edges. That is blurred over the grain of the
+   pencil and cut into flat regions as colour mode cuts a cel. The paper's regions are
+   left out; the rest are drawn largest first at the mean colour of their pixels off the
+   lines.
+8. **Output.** Strokes are smoothed and fitted like outlines (ends pinned). They are drawn
+   with round caps and joins over the tone regions, over a rectangle of the paper's
+   colour.
 
 **Measured** on frames from the reference clips (not in the repository). Each SVG was
 drawn back by B1U at the frame's size and compared with the frame, on this machine:
@@ -100,8 +118,8 @@ drawn back by B1U at the frame's size and compared with the frame, on this machi
 |---|---|---|---|---|---|---|
 | film still, 576 × 324 (toast) | colour | 550 regions, 418 shaded | 4,347 | 129 ms | 32.1 dB | 3.3 |
 | film still, 576 × 324 (table) | colour | 682 regions, 505 shaded | 5,258 | 159 ms | 31.1 dB | 3.9 |
-| pencil key, 576 × 430 | line art | 116 strokes | 212 | 39 ms | 27.0 dB | 2.8 |
-| pencil key, 576 × 430 | line art | 331 strokes | 489 | 42 ms | 25.2 dB | 4.0 |
+| pencil key, 576 × 430 | line art | 107 strokes, 1 tone region | 237 | 176 ms | 29.0 dB | 1.9 |
+| pencil key, 576 × 430 | line art | 206 strokes, 8 tone regions | 408 | 193 ms | 27.4 dB | 3.0 |
 | the first still at 1920 × 1080 (bicubic) | colour | 564 regions | 15,138 | 1.0 s | 35.2 dB | 2.3 |
 
 The 1080p run peaked at 169 MB. Frames of a 576 × 1024 clip took 0.32–0.42 s each
@@ -204,16 +222,30 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
 - by element id, where the keys share ids;
 - by drawing order, where the keys are built the same way (one key edited from the other),
   unless the pairs then lie far apart;
-- otherwise by geometry. The first key is registered onto the second in three steps:
-  - a similarity for the whole drawing, kept only if it fits better than no move;
-  - a similarity for each piece of line. Placing starts from what has not moved. Each
-    piece joined to a placed one is turned about the point where they meet, by the turn
-    that lays it best on the other key (searched all round), and then fitted with its
-    neighbours. So an arm finds its new angle about its shoulder however far it swung.
-  - a smooth displacement field, refined coarse to fine.
+- otherwise by geometry. The first key is registered onto the second. A similarity for the
+  whole drawing comes first, kept only if it fits better than no move. Then three
+  placements are tried, each finished by a smooth displacement field refined coarse to
+  fine. The one that lays the two keys on each other best, both ways, is kept:
+  - the pieces of line, each placed by its own similarity. Placing starts from what has
+    not moved. Each piece joined to a placed one is turned about the point where they
+    meet, by the turn that lays it best on the other key (searched all round), and then
+    fitted with its neighbours. So an arm finds its new angle about its shoulder however
+    far it swung.
+  - the whole drawing's similarity alone.
+  - the whole drawing's similarity, then the drawing's flow between the keys as a block
+    matcher finds it. Blocks of the first key, drawn soft, are found in the second by
+    correlation, coarse to fine, and the flow is smoothed. This follows what moves inside
+    a still outline: a face turning under hair that stays, where the nearest line would
+    pull each feature onto the hair.
 
-A line that lands nowhere is drawn off. A part of the other key that no line reaches is drawn
-on, growing from where it meets the drawing.
+Each line of the first key is then paired with the line of the second it lands on, a run
+of points at a time. Each run is re-aligned in order along both lines, so it neither folds
+back nor lags. Then it is grown from its ends along the same line, while the next points
+keep to the run's own move.
+
+A line or tone that only one key has is in the drawings of that key's half of the move,
+whole. It is not drawn on like a pen writing, and not faded. Where a paired line is longer in
+one key (a strand of hair that grows), the extra part grows or shrinks with the move.
 
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
@@ -223,6 +255,9 @@ rotation and stretches by its share of its change of length, fitted by least squ
   straight average cuts the corner and shrinks it; `--straight` shows that, for comparison;
 - vertices that do not move between the keys are held exactly, so a still line stays still
   and what turns about it keeps its pivot;
+- a link between parts that slide past each other (a feature moving over a still outline)
+  does not turn: it runs straight from one key to the other, so the moving part does not
+  swing about the still one;
 - a part held by no still line is placed where its pieces' own spirals put it, by a
   reweighted consensus;
 - a closed line that looks the same turned (a circle, an eye, a wheel) is started so that
@@ -267,16 +302,27 @@ turns, so the same keys give the same bytes on every machine.
   - it slows out of the first key and into the last;
   - it passes the breakdown at speed.
 - The same pendulum drawn as pictures and traced pairs by geometry and swings on its arc.
+- A face turning under its hair: a head outline and 19 strands of hair that stay, and two
+  eyes and a mouth that move 22 left and 8 down, paired by geometry:
+  - every line pairs, none by drawing order;
+  - halfway, the eyes and the mouth are within 1 of halfway along their move;
+  - the eyes keep their size within 0.6, and the mouth its length within 1;
+  - the tips of the hair stay within 1 of where they are drawn.
+- A line only one key has is in that key's half of the drawings, whole, from the first
+  drawing of its half.
 
 **Limits.**
 
 - Keys from pictures are traced as line art, which is how keys are drawn. Colour is not
   carried: in-between the line art, then colour it. Keys traced as colour regions
   (`--mode color`) in-between poorly, because thin lines break into fragments.
-- Geometry pairing follows a drawing that moves, turns, or bends at its joints. It cannot
-  tell which lines match when the keys differ by more than their placement, such as a
-  head turned from front to profile, or lines that split or merge. Such lines are drawn
-  off and on. Give the keys matching ids, or draw a breakdown between them.
+- Geometry pairing follows a drawing that moves, turns, or bends at its joints, and
+  features that move inside a still outline. It cannot tell which lines match when the
+  keys differ by more than their placement, such as a head turned from front to profile,
+  or lines that split or merge. Such lines are each in their own key's half of the
+  drawings. Give the keys matching ids, or draw a breakdown between them.
+- A line the tracer breaks into many short pieces (an eye half hidden under hair) can pair
+  piece by piece with the wrong pieces, and the pieces cross on the way.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 

@@ -4,10 +4,16 @@
  *
  * Pairing. The keys' lines are paired by element id, by drawing order when the two keys have
  * the same structure (one key made by editing a copy of the other), or else by geometry: the
- * first key's lines are registered onto the second's (a similarity by trimmed ICP, then a smooth
- * displacement field refined coarse to fine, each point drawn only to lines that run the same
- * way), and every sample is snapped to the line it lands on. Lines one key has and the other
- * does not are drawn on, or off, from the end where they meet the rest of the drawing.
+ * first key's lines are registered onto the second's, and every sample is snapped to the line it
+ * lands on, in runs that stay on one line. Registration: a similarity by trimmed ICP; then three
+ * placements, each finished by a smooth displacement field refined coarse to fine (each point
+ * drawn only to lines that run the same way): from each piece of line turned about its joint,
+ * from the similarity alone, and from the similarity and a block matcher's flow (where each
+ * region of the drawing went, coarse to fine, as optical flow finds it, so the eyes, nose and
+ * mouth that slide across a turning head travel together); the one that lays the drawings on
+ * each other best both ways is kept. A line (or tone) one key has and the other does not is in
+ * the drawings of its key's half of the move, whole, as an in-betweener draws it; the end of a
+ * paired line that only one key has grows or shrinks with the move.
  *
  * Motion. Points every few units along the paired lines become the vertices of a graph: the
  * segments along each line, and links to the nearest vertices around. Between the keys every
@@ -352,7 +358,6 @@ static void resample(const pt *q, int n, int closed, int m, pt *out) {
 /* ---------------------------------------------------------------- tracks */
 
 enum { TK_PAIR = 0, TK_APPEAR, TK_VANISH };
-enum { GROW_START = 0, GROW_END, GROW_BOTH, GROW_MID };
 
 typedef struct {
     int kind;
@@ -361,8 +366,7 @@ typedef struct {
     pt *pa, *pb; /* the samples in the first key and in the second (for a line only one key has,
                   * where it would be in the other) */
     int sa, sb;  /* the shapes in the two keys, or -1 */
-    int h0, t0;  /* a pair: samples before h0 and after t0 have no counterpart and are drawn off */
-    int grow;    /* a line drawn on or off: where it is anchored (GROW_*) */
+    int h0, t0;  /* a pair: samples before h0 and after t0 have no counterpart (they shrink away) */
     /* where the samples ride: on the segment between vertices v0 and v1, at (al, be) along and
      * across it in each key (mode 0), or offset (al, be) from v0 (mode 1) */
     int *v0, *v1;
@@ -826,6 +830,318 @@ static simil turn_after(const simil *T, pt c, double th) {
  * so an arm can turn about its shoulder by more than a smooth field reaches; then a smooth
  * displacement refined coarse to fine. y gets where each sample lands and rot its turn (a unit
  * complex number). */
+/* the smooth field over a start y0 (each sample's turn in rot, to match tangents): the nearest
+ * points of B, robustly weighted, smoothed at four shrinking scales, six rounds each; y gets
+ * the start plus the field. rx..dd are work arrays as long as A. */
+static void refine_field(const sset *A, const sset *B, const grid *gb, double diag, double step, const pt *y0, const pt *rot, pt *y, double *rx,
+                         double *ry, double *fx, double *fy, double *ox, double *oy, double *w, double *dd) {
+    int n = A->n;
+    for (int i = 0; i < n; i++) fx[i] = fy[i] = 0;
+    static const double LEVEL[4] = {0.10, 0.05, 0.025, 0.0125};
+    for (int lv = 0; lv < 4; lv++) {
+        double sig = fmax(diag * LEVEL[lv], 3 * step);
+        for (int it = 0; it < 6; it++) {
+            int k = 0;
+            for (int i = 0; i < n; i++) {
+                pt q = P(y0[i].x + fx[i], y0[i].y + fy[i]);
+                pt t = prot(A->t[i], rot[i].x, rot[i].y);
+                int j = grid_nn(gb, B->p, B->t, NULL, 0, q, t, 3 * sig, 0.5);
+                if (j < 0) {
+                    rx[i] = ry[i] = 0, w[i] = 0;
+                    continue;
+                }
+                rx[i] = B->p[j].x - q.x, ry[i] = B->p[j].y - q.y;
+                dd[k++] = sqrt(rx[i] * rx[i] + ry[i] * ry[i]);
+                w[i] = 1;
+            }
+            if (k < 3) break;
+            qsort(dd, (size_t)k, sizeof(double), cmp_dbl);
+            double med = dd[k / 2] + step;
+            for (int i = 0; i < n; i++)
+                if (w[i] > 0) {
+                    double e = sqrt(rx[i] * rx[i] + ry[i] * ry[i]) / fmax(2.5 * med, sig);
+                    w[i] = 1 / (1 + e * e * e * e);
+                }
+            if (smooth_field(A->p, n, rx, ry, w, sig, ox, oy)) break;
+            for (int i = 0; i < n; i++) fx[i] += ox[i], fy[i] += oy[i];
+        }
+    }
+    for (int i = 0; i < n; i++) y[i] = P(y0[i].x + fx[i], y0[i].y + fy[i]);
+}
+
+/* how well a placement y of A's samples lays A on B, both ways: the mean squared distance from
+ * each placed sample to B's nearest, plus from each of B's to the nearest placed sample, each
+ * capped at 5% of the diagonal (a part on nothing costs the cap) */
+static double both_ways(const sset *A, const sset *B, const grid *gb, const pt *y, double diag, double step) {
+    int n = A->n;
+    double cap = 0.05 * diag, c2 = cap * cap, fa = 0, fb = 0;
+    if (!n || !B->n) return 0;
+    for (int i = 0; i < n; i++) {
+        int j = grid_nn(gb, B->p, NULL, NULL, 0, y[i], P(0, 0), cap, 0);
+        fa += j >= 0 ? fmin(pd2(y[i], B->p[j]), c2) : c2;
+    }
+    grid gy;
+    memset(&gy, 0, sizeof gy);
+    if (grid_build(&gy, y, n, fmax(4 * step, diag / 200))) {
+        grid_free(&gy);
+        return 1e300;
+    }
+    for (int j = 0; j < B->n; j++) {
+        int i = grid_nn(&gy, y, NULL, NULL, 0, B->p[j], P(0, 0), cap, 0);
+        fb += i >= 0 ? fmin(pd2(y[i], B->p[j]), c2) : c2;
+    }
+    grid_free(&gy);
+    return fa / n + fb / B->n;
+}
+
+/* a field of displacements on a grid of cells (cs) from (x0, y0), sampled bilinearly */
+typedef struct {
+    double x0, y0, cs;
+    int w, h;
+    pt *v;
+} bfield;
+
+static pt bfield_at(const bfield *f, pt p) {
+    double fx = clampd((p.x - f->x0) / f->cs - 0.5, 0, f->w - 1.001), fy = clampd((p.y - f->y0) / f->cs - 0.5, 0, f->h - 1.001);
+    int ix = (int)fx, iy = (int)fy;
+    double tx = fx - ix, ty = fy - iy;
+    const pt *r0 = f->v + (size_t)iy * f->w + ix, *r1 = r0 + f->w;
+    return P((r0[0].x * (1 - tx) + r0[1].x * tx) * (1 - ty) + (r1[0].x * (1 - tx) + r1[1].x * tx) * ty,
+             (r0[0].y * (1 - tx) + r0[1].y * tx) * (1 - ty) + (r1[0].y * (1 - tx) + r1[1].y * tx) * ty);
+}
+
+/* points splatted into an image of w x h cells (bilinearly), then blurred by a Gaussian of one
+ * cell (edges held) */
+static void splat_blur(const pt *p, int n, double x0, double y0, double cs, int w, int h, double *im, double *tmp) {
+    for (int i = 0; i < w * h; i++) im[i] = 0;
+    for (int i = 0; i < n; i++) {
+        double fx = (p[i].x - x0) / cs - 0.5, fy = (p[i].y - y0) / cs - 0.5;
+        double ffx = floor(fx), ffy = floor(fy), tx = fx - ffx, ty = fy - ffy;
+        int ix = (int)ffx, iy = (int)ffy;
+        for (int k = 0; k < 4; k++) {
+            int xx = ix + (k & 1), yy = iy + (k >> 1);
+            double wt = ((k & 1) ? tx : 1 - tx) * ((k >> 1) ? ty : 1 - ty);
+            xx = xx < 0 ? 0 : xx >= w ? w - 1 : xx;
+            yy = yy < 0 ? 0 : yy >= h ? h - 1 : yy;
+            im[yy * w + xx] += wt;
+        }
+    }
+    double k[9], ks = 0;
+    for (int i = 0; i < 9; i++) k[i] = ib_exp(-0.5 * (i - 4) * (i - 4)), ks += k[i];
+    for (int i = 0; i < 9; i++) k[i] /= ks;
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++) {
+            double s = 0;
+            for (int j = 0; j < 9; j++) {
+                int x = xx + j - 4;
+                s += k[j] * im[yy * w + (x < 0 ? 0 : x >= w ? w - 1 : x)];
+            }
+            tmp[yy * w + xx] = s;
+        }
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++) {
+            double s = 0;
+            for (int j = 0; j < 9; j++) {
+                int y = yy + j - 4;
+                s += k[j] * tmp[(y < 0 ? 0 : y >= h ? h - 1 : y) * w + xx];
+            }
+            im[yy * w + xx] = s;
+        }
+}
+
+/* the normalised correlation of A's block pa (its mean taken off, norm nA) with B's block about
+ * cell (cx, cy); -2 where B's block is blank */
+enum { BF_R = 4, BF_N = (2 * BF_R + 1) * (2 * BF_R + 1) };
+static double block_ncc(const double *pa, double nA, const double *IB, int w, int h, int cx, int cy) {
+    double sab = 0, sb = 0, sbb = 0;
+    for (int q = 0; q < 2 * BF_R + 1; q++) {
+        int y = cy + q - BF_R;
+        if (y < 0 || y >= h) continue;
+        for (int r = 0; r < 2 * BF_R + 1; r++) {
+            int x = cx + r - BF_R;
+            if (x < 0 || x >= w) continue;
+            double v = IB[y * w + x];
+            sab += pa[q * (2 * BF_R + 1) + r] * v, sb += v, sbb += v * v;
+        }
+    }
+    double vb = sbb - sb * sb / BF_N;
+    return vb < 1e-12 ? -2 : sab / (nA * sqrt(vb));
+}
+
+/* where each part of A went in B, found coarse to fine by matching blocks, as optical flow
+ * finds motion in images: A's samples and B's splatted into images and blurred; each cell's
+ * block of A (9 x 9 cells) matched to the place in B that looks most like it (normalised
+ * correlation, less a little for straying from the nearest guess), to a fraction of a cell by
+ * a parabola through the best and its neighbours; then a vector median over each cell's
+ * neighbours and a smoothing weighted by how sure each match was. Cells of 4, 2 and 1 times
+ * diag / 176; at the first level the guess is no motion, searched a tenth of the diagonal
+ * round; at the finer ones a little round each of the coarser level's guesses for the cell and
+ * its neighbours, and round no motion, so a line that holds still beside one that moves (hair
+ * over a sliding eye) finds its own motion again. The face that slides across a turning head
+ * is found by its eyes, nose and mouth together, where the nearest lines would hold it to the
+ * hair round it. d gets each of A's samples' displacement. */
+static int block_flow(const pt *ap, int na, const pt *bp, int nb, double diag, pt *d) {
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int i = 0; i < na; i++) x0 = fmin(x0, ap[i].x), y0 = fmin(y0, ap[i].y), x1 = fmax(x1, ap[i].x), y1 = fmax(y1, ap[i].y);
+    for (int i = 0; i < nb; i++) x0 = fmin(x0, bp[i].x), y0 = fmin(y0, bp[i].y), x1 = fmax(x1, bp[i].x), y1 = fmax(y1, bp[i].y);
+    double cf = diag / 176;
+    for (int i = 0; i < na; i++) d[i] = P(0, 0);
+    if (!na || !nb || !(cf > 0)) return 0;
+    x0 -= 2 * cf, y0 -= 2 * cf, x1 += 2 * cf, y1 += 2 * cf;
+    int maxc = (int)((x1 - x0) / cf) + 2, maxr = (int)((y1 - y0) / cf) + 2;
+    if ((double)maxc * maxr > 4e6) return 0; /* far too fine for its size: left to the nearest lines */
+    size_t cap = (size_t)maxc * maxr + 1;
+    int D = (int)ceil(0.16 * diag / cf) + 4, DW = 2 * D + 1; /* the largest displacement, in the finest cells */
+    double *IA = malloc(sizeof(double) * cap), *IB = malloc(sizeof(double) * cap), *tmp = malloc(sizeof(double) * cap);
+    double *conf = malloc(sizeof(double) * cap), *sc = malloc(sizeof(double) * (size_t)DW * DW);
+    int *stamp = malloc(sizeof(int) * (size_t)DW * DW);
+    pt *nw = malloc(sizeof(pt) * cap), *md = malloc(sizeof(pt) * cap), *pr = malloc(sizeof(pt) * cap);
+    bfield prev = {0, 0, 0, 0, 0, NULL}, cur = {0, 0, 0, 0, 0, NULL};
+    cur.v = malloc(sizeof(pt) * cap), prev.v = malloc(sizeof(pt) * cap);
+    int rc = -1;
+    if (!IA || !IB || !tmp || !conf || !sc || !stamp || !nw || !md || !pr || !cur.v || !prev.v) goto done;
+    for (int i = 0; i < DW * DW; i++) stamp[i] = -1;
+    int cellid = 0;
+    for (int lv = 2; lv >= 0; lv--) {
+        double cs = cf * (1 << lv);
+        int w = (int)((x1 - x0) / cs) + 2, h = (int)((y1 - y0) / cs) + 2;
+        int Dl = (D >> lv) + 2; /* the largest displacement in this level's cells */
+        if (Dl > D) Dl = D;
+        splat_blur(ap, na, x0, y0, cs, w, h, IA, tmp);
+        splat_blur(bp, nb, x0, y0, cs, w, h, IB, tmp);
+        int S = lv == 2 ? (int)ceil(0.10 * diag / cs) : 2;
+        cur.x0 = x0, cur.y0 = y0, cur.cs = cs, cur.w = w, cur.h = h;
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++) pr[yy * w + xx] = lv == 2 ? P(0, 0) : bfield_at(&prev, P(x0 + (xx + 0.5) * cs, y0 + (yy + 0.5) * cs));
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++) {
+                int c = yy * w + xx;
+                nw[c] = pr[c], conf[c] = 0;
+                double pa[BF_N], e = 0;
+                for (int j = 0; j < 2 * BF_R + 1; j++)
+                    for (int i = 0; i < 2 * BF_R + 1; i++) {
+                        int y = yy + j - BF_R, x = xx + i - BF_R;
+                        double v = x >= 0 && x < w && y >= 0 && y < h ? IA[y * w + x] : 0;
+                        pa[j * (2 * BF_R + 1) + i] = v, e += v;
+                    }
+                if (e < 0.5) continue;
+                double m = e / BF_N, nA = 0;
+                for (int k = 0; k < BF_N; k++) pa[k] -= m, nA += pa[k] * pa[k];
+                if (nA < 1e-12) continue;
+                nA = sqrt(nA);
+                /* the guesses, in cells: no motion, then the coarser level's for this cell and
+                 * its neighbours */
+                double gx[10], gy[10];
+                int ng = 1;
+                gx[0] = gy[0] = 0;
+                if (lv < 2)
+                    for (int j = -1; j <= 1; j++)
+                        for (int i = -1; i <= 1; i++) {
+                            int y = yy + j, x = xx + i;
+                            if (x < 0 || x >= w || y < 0 || y >= h) continue;
+                            gx[ng] = pr[y * w + x].x / cs, gy[ng] = pr[y * w + x].y / cs, ng++;
+                        }
+                cellid++;
+                int bx = 0, by = 0, have = 0;
+                double best = -1e300;
+                for (int g = 0; g < ng; g++) {
+                    int fx = (int)floor(gx[g] + 0.5), fy = (int)floor(gy[g] + 0.5);
+                    for (int dy = fy - S; dy <= fy + S; dy++)
+                        for (int dx = fx - S; dx <= fx + S; dx++) {
+                            if (dx < -Dl || dx > Dl || dy < -Dl || dy > Dl) continue;
+                            int k = (dy + D) * DW + (dx + D);
+                            if (stamp[k] == cellid) continue;
+                            stamp[k] = cellid;
+                            double v = block_ncc(pa, nA, IB, w, h, xx + dx, yy + dy);
+                            if (v > -1.5) {
+                                double pen = 1e300;
+                                for (int q = 0; q < ng; q++) pen = fmin(pen, (dx - gx[q]) * (dx - gx[q]) + (dy - gy[q]) * (dy - gy[q]));
+                                v -= 0.01 * pen;
+                            } else v = -1e300;
+                            sc[k] = v;
+                            if (v > best) best = v, bx = dx, by = dy, have = 1;
+                        }
+                }
+                if (!have || best < -1e299) continue;
+                /* to a fraction of a cell: the scores either side of the best (found if not yet) */
+                double side[4];
+                for (int z = 0; z < 4; z++) {
+                    int dx = bx + (z == 0 ? -1 : z == 1 ? 1 : 0), dy = by + (z == 2 ? -1 : z == 3 ? 1 : 0);
+                    side[z] = -1e300;
+                    if (dx < -Dl || dx > Dl || dy < -Dl || dy > Dl) continue;
+                    int k = (dy + D) * DW + (dx + D);
+                    if (stamp[k] != cellid) {
+                        stamp[k] = cellid;
+                        double v = block_ncc(pa, nA, IB, w, h, xx + dx, yy + dy);
+                        if (v > -1.5) {
+                            double pen = 1e300;
+                            for (int q = 0; q < ng; q++) pen = fmin(pen, (dx - gx[q]) * (dx - gx[q]) + (dy - gy[q]) * (dy - gy[q]));
+                            v -= 0.01 * pen;
+                        } else v = -1e300;
+                        sc[k] = v;
+                    }
+                    side[z] = sc[k];
+                }
+                double ox = 0, oy = 0;
+                if (side[0] > -1e299 && side[1] > -1e299) {
+                    double d2 = side[0] - 2 * best + side[1];
+                    if (d2 < 0) ox = clampd(0.5 * (side[0] - side[1]) / d2, -0.5, 0.5);
+                }
+                if (side[2] > -1e299 && side[3] > -1e299) {
+                    double d2 = side[2] - 2 * best + side[3];
+                    if (d2 < 0) oy = clampd(0.5 * (side[2] - side[3]) / d2, -0.5, 0.5);
+                }
+                nw[c] = P((bx + ox) * cs, (by + oy) * cs);
+                conf[c] = fmax(best, 0) * fmin(e, 4);
+            }
+        /* the vector median of the sure neighbours (the one nearest the others, first on a tie) */
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++) {
+                int c = yy * w + xx;
+                md[c] = nw[c];
+                pt v[9];
+                int k = 0;
+                for (int j = -1; j <= 1; j++)
+                    for (int i = -1; i <= 1; i++) {
+                        int y = yy + j, x = xx + i;
+                        if (x >= 0 && x < w && y >= 0 && y < h && conf[y * w + x] > 0) v[k++] = nw[y * w + x];
+                    }
+                double bs = 1e300;
+                for (int a = 0; a < k; a++) {
+                    double s = 0;
+                    for (int b = 0; b < k; b++) s += fabs(v[a].x - v[b].x) + fabs(v[a].y - v[b].y);
+                    if (s < bs) bs = s, md[c] = v[a];
+                }
+            }
+        /* smoothed three times, each cell's neighbours weighted by how sure they are; a cell with
+         * nothing in its block takes its neighbours' */
+        for (int it = 0; it < 3; it++) {
+            for (int yy = 0; yy < h; yy++)
+                for (int xx = 0; xx < w; xx++) {
+                    double sx = 0, sy = 0, sw = 0;
+                    for (int j = -1; j <= 1; j++)
+                        for (int i = -1; i <= 1; i++) {
+                            int y = yy + j, x = xx + i;
+                            if (x < 0 || x >= w || y < 0 || y >= h) continue;
+                            double wt = (conf[y * w + x] + 1e-4) * (i || j ? 0.5 : 1);
+                            sx += wt * md[y * w + x].x, sy += wt * md[y * w + x].y, sw += wt;
+                        }
+                    int c = yy * w + xx;
+                    pt a = P(sx / sw, sy / sw);
+                    cur.v[c] = conf[c] > 0 ? P(0.5 * md[c].x + 0.5 * a.x, 0.5 * md[c].y + 0.5 * a.y) : a;
+                }
+            memcpy(md, cur.v, sizeof(pt) * (size_t)w * h);
+        }
+        bfield t = prev;
+        prev = cur, cur = t;
+    }
+    for (int i = 0; i < na; i++) d[i] = bfield_at(&prev, ap[i]);
+    rc = 0;
+done:
+    free(IA), free(IB), free(tmp), free(conf), free(sc), free(stamp), free(nw), free(md), free(pr), free(cur.v), free(prev.v);
+    return rc;
+}
+
 static int register_sets(const sset *A, const sset *B, double diag, double step, double h, simil *gs, pt *y, pt *rot) {
     grid gb, ga;
     memset(&ga, 0, sizeof ga);
@@ -1046,20 +1362,28 @@ static int register_sets(const sset *A, const sset *B, double diag, double step,
                     const redge *E = &ed[el[e]];
                     int l = E->a == k ? E->b : E->a;
                     if (placed[l]) continue;
-                    /* the turn about the meeting point, all round in 5 degree steps, then finer */
+                    /* the turn about the meeting point, in 5 degree steps, then finer: all round
+                     * for a piece of another line (an arm swings about its shoulder however far),
+                     * within a right angle for the next piece along the same line, which bends
+                     * there but never folds back over the piece before it (a straight piece laid
+                     * back over its neighbour fits a straight line just as well) */
+                    int along = A->sub[pc[l].s0] == A->sub[pc[k].s0];
+                    double pen = tol * (along ? 0.05 : 0.01), lim = along ? M_PI / 2 : M_PI;
                     double best = 1e300, bth = 0;
                     for (int a = -36; a < 36; a++) {
                         double th = a * (M_PI / 36);
+                        if (fabs(th) > lim) continue;
                         simil Tt = turn_after(&T[k], E->c, th);
-                        double c = piece_cost(A, B, &gb, &pc[l], &Tt, cap) + tol * 0.01 * (th * th);
+                        double c = piece_cost(A, B, &gb, &pc[l], &Tt, cap) + pen * (th * th);
                         if (c < best) best = c, bth = th;
                     }
                     for (double d = M_PI / 72; d > M_PI / 2000; d /= 2) {
                         double c0 = best, th0 = bth;
                         for (int sgn = -1; sgn <= 1; sgn += 2) {
                             double th = th0 + sgn * d;
+                            if (fabs(th) > lim) continue;
                             simil Tt = turn_after(&T[k], E->c, th);
-                            double c = piece_cost(A, B, &gb, &pc[l], &Tt, cap) + tol * 0.01 * (th * th);
+                            double c = piece_cost(A, B, &gb, &pc[l], &Tt, cap) + pen * (th * th);
                             if (c < c0) c0 = c, bth = th;
                         }
                         best = c0;
@@ -1156,48 +1480,184 @@ static int register_sets(const sset *A, const sset *B, double diag, double step,
         free(qa), free(qb), free(qw);
     }
     free(el), free(T0);
+    /* three placements, each finished by the smooth field: from the pieces (a part swung about
+     * its joint); from the whole's similarity alone (a drawing redrawn a little differently all
+     * over, where its dense lines would let the pieces lie on the wrong neighbours); and from
+     * the whole's similarity and the blocks' flow (a face that slides across a turning head).
+     * The one that lays A on B best both ways is kept; on a tie the whole's, then the flow's. */
     for (int i = 0; i < n; i++) {
         const simil *Tp = npc ? &T[pid[i]] : &s;
         double m = sqrt(Tp->lr * Tp->lr + Tp->li * Tp->li);
         y0[i] = sim_apply(Tp, A->p[i]);
         rot[i] = P(Tp->lr / m, Tp->li / m);
     }
-    static const double LEVEL[4] = {0.10, 0.05, 0.025, 0.0125};
-    for (int lv = 0; lv < 4; lv++) {
-        double sig = fmax(diag * LEVEL[lv], 3 * step);
-        for (int it = 0; it < 6; it++) {
-            int k = 0;
+    refine_field(A, B, &gb, diag, step, y0, rot, y, rx, ry, fx, fy, ox, oy, w, dd);
+    {
+        pt *yb = malloc(sizeof(pt) * (size_t)(n + 1)), *rb = malloc(sizeof(pt) * (size_t)(n + 1));
+        pt *yc = malloc(sizeof(pt) * (size_t)(n + 1)), *dv = malloc(sizeof(pt) * (size_t)(n + 1));
+        if (!yb || !rb || !yc || !dv) {
+            free(yb), free(rb), free(yc), free(dv);
+            goto done;
+        }
+        double m = sqrt(s.lr * s.lr + s.li * s.li);
+        double f1 = both_ways(A, B, &gb, y, diag, step), f2 = 1e300, f3;
+        for (int i = 0; i < n; i++) y0[i] = sim_apply(&s, A->p[i]), rb[i] = P(s.lr / m, s.li / m);
+        if (npc > 1) {
+            refine_field(A, B, &gb, diag, step, y0, rb, yb, rx, ry, fx, fy, ox, oy, w, dd);
+            f2 = both_ways(A, B, &gb, yb, diag, step);
+        }
+        if (block_flow(y0, n, B->p, B->n, diag, dv)) {
+            free(yb), free(rb), free(yc), free(dv);
+            goto done;
+        }
+        for (int i = 0; i < n; i++) y0[i] = padd(y0[i], dv[i]);
+        refine_field(A, B, &gb, diag, step, y0, rb, yc, rx, ry, fx, fy, ox, oy, w, dd);
+        f3 = both_ways(A, B, &gb, yc, diag, step);
+        const pt *pick = NULL;
+        double fb = f1;
+        if (f3 <= fb) fb = f3, pick = yc;
+        if (f2 <= fb) fb = f2, pick = yb;
+        if (pick) {
+            memcpy(y, pick, sizeof(pt) * (size_t)n);
+            /* each sample's turn: its tangent's, as the field carried it */
             for (int i = 0; i < n; i++) {
-                pt q = P(y0[i].x + fx[i], y0[i].y + fy[i]);
-                pt t = prot(A->t[i], rot[i].x, rot[i].y);
-                int j = grid_nn(&gb, B->p, B->t, NULL, 0, q, t, 3 * sig, 0.5);
-                if (j < 0) {
-                    rx[i] = ry[i] = 0, w[i] = 0;
+                int a = i > 0 && A->sub[i - 1] == A->sub[i] ? i - 1 : i, b = i + 1 < n && A->sub[i + 1] == A->sub[i] ? i + 1 : i;
+                pt dl = psub(y[b], y[a]), t = A->t[i];
+                double ll = plen(dl);
+                if (a == b || ll < 1e-9) {
+                    rot[i] = rb[i];
                     continue;
                 }
-                rx[i] = B->p[j].x - q.x, ry[i] = B->p[j].y - q.y;
-                dd[k++] = sqrt(rx[i] * rx[i] + ry[i] * ry[i]);
-                w[i] = 1;
+                dl = pmul(dl, 1 / ll);
+                rot[i] = P(pdot(t, dl), pcross(t, dl));
+                double rl = plen(rot[i]);
+                rot[i] = rl > 1e-9 ? pmul(rot[i], 1 / rl) : rb[i];
             }
-            if (k < 3) break;
-            qsort(dd, (size_t)k, sizeof(double), cmp_dbl);
-            double med = dd[k / 2] + step;
-            for (int i = 0; i < n; i++)
-                if (w[i] > 0) {
-                    double e = sqrt(rx[i] * rx[i] + ry[i] * ry[i]) / (2.5 * med);
-                    w[i] = 1 / (1 + e * e * e * e);
-                }
-            if (smooth_field(A->p, n, rx, ry, w, sig, ox, oy)) break;
-            for (int i = 0; i < n; i++) fx[i] += ox[i], fy[i] += oy[i];
         }
+        free(yb), free(rb), free(yc), free(dv);
     }
-    for (int i = 0; i < n; i++) y[i] = P(y0[i].x + fx[i], y0[i].y + fy[i]);
     rc = 0;
 done:
     free(pa), free(pb), free(w), free(dd), free(rx), free(ry), free(fx), free(fy), free(ox), free(oy);
     free(pid), free(mb), free(y0), free(pc), free(ed), free(T), free(Tn), free(e0);
     grid_free(&gb), grid_free(&ga);
     return rc;
+}
+
+/* one run of A's samples (ia[0..L-1], each landed at y[ia[k]]) laid in order along B's line
+ * sbj (B samples bo .. bo + bn - 1, closed or not): the partners' indices (unwrapped, s[k] the
+ * first snaps) chosen again by dynamic programming within W of the first snaps, moving on by 0,
+ * 1 or 2 each step in direction dir; out gets the new partners */
+static int align_run(const sset *SB, const pt *y, const int *ia, const double *s, int L, int bo, int bn, int bcl, int dir, double step,
+                     int *out) {
+    enum { W = 8, NW = 2 * W + 1 };
+    double *cost = malloc(sizeof(double) * (size_t)L * NW);
+    signed char *back = malloc((size_t)L * NW);
+    int *base = malloc(sizeof(int) * (size_t)L);
+    if (!cost || !back || !base) {
+        free(cost), free(back), free(base);
+        return -1;
+    }
+    double mu = 0.25 * step * step; /* the cost of B standing still or skipping a sample */
+    for (int k = 0; k < L; k++) base[k] = (int)floor(s[k] + 0.5) - W;
+    for (int k = 0; k < L; k++)
+        for (int c = 0; c < NW; c++) {
+            int j = base[k] + c, jj = j;
+            double d;
+            if (bcl) jj = ((jj % bn) + bn) % bn;
+            if (!bcl && (j < 0 || j >= bn)) d = 1e300;
+            else d = pd2(y[ia[k]], SB->p[bo + jj]);
+            double best = k == 0 ? 0 : 1e300;
+            int bb = -1;
+            if (k > 0 && d < 1e299)
+                for (int st = 0; st <= 2; st++) {
+                    int jp = j - dir * st, cp = jp - base[k - 1];
+                    if (cp < 0 || cp >= NW) continue;
+                    double v = cost[(size_t)(k - 1) * NW + cp];
+                    if (v >= 1e299) continue;
+                    v += st == 1 ? 0 : mu;
+                    if (v < best) best = v, bb = cp;
+                }
+            cost[(size_t)k * NW + c] = d < 1e299 && best < 1e299 ? best + d : 1e300;
+            back[(size_t)k * NW + c] = (signed char)bb;
+        }
+    int bc = -1;
+    double bv = 1e300;
+    for (int c = 0; c < NW; c++)
+        if (cost[(size_t)(L - 1) * NW + c] < bv) bv = cost[(size_t)(L - 1) * NW + c], bc = c;
+    int rc = 1; /* no path: leave the run as it was */
+    if (bc >= 0) {
+        for (int k = L - 1; k >= 0; k--) {
+            int j = base[k] + bc;
+            out[k] = bcl ? bo + ((j % bn) + bn) % bn : bo + j;
+            bc = k > 0 ? back[(size_t)k * NW + bc] : -1;
+            if (k > 0 && bc < 0) break;
+        }
+        rc = 0;
+    }
+    free(cost), free(back), free(base);
+    return rc;
+}
+
+/* every run of A's kept samples on one line of B (gaps of two or fewer inside it bridged) laid
+ * along that line in order (align_run) */
+static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, unsigned char *mt, double step) {
+    int *ia = malloc(sizeof(int) * (size_t)(SA->n + 1)), *out = malloc(sizeof(int) * (size_t)(SA->n + 1));
+    double *sv = malloc(sizeof(double) * (size_t)(SA->n + 1));
+    if (!ia || !out || !sv) {
+        free(ia), free(out), free(sv);
+        return -1;
+    }
+    for (int sa = 0; sa < SA->nsub; sa++) {
+        int cnt = SA->sn[sa], o = SA->s0[sa];
+        for (int k = 0; k < cnt;) {
+            if (!mt[o + k]) {
+                k++;
+                continue;
+            }
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bn = SB->sn[sbj], bcl = SB->closed[sbj];
+            /* the run: from k while the kept samples stay on sbj, gaps of two or fewer bridged */
+            int last = k;
+            for (int e = k + 1; e < cnt; e++) {
+                if (mt[o + e] && SB->sub[snap[o + e]] == sbj) last = e;
+                else if (mt[o + e] || e - last > 2) break;
+            }
+            int L = last - k + 1;
+            /* the first snaps, unwrapped round a closed line of B; a gap's from its ends */
+            int nk = 0;
+            double prev = 0;
+            for (int e = k; e <= last; e++) {
+                ia[e - k] = o + e;
+                if (!mt[o + e]) continue;
+                double v = snap[o + e] - bo;
+                if (nk && bcl) {
+                    while (v - prev > bn / 2.0) v -= bn;
+                    while (prev - v > bn / 2.0) v += bn;
+                }
+                sv[e - k] = prev = v, nk++;
+            }
+            for (int e = 0; e < L; e++) {
+                if (mt[o + k + e]) continue;
+                int a = e - 1, b = e + 1;
+                while (!mt[o + k + b]) b++;
+                sv[e] = sv[a] + (sv[b] - sv[a]) * (e - a) / (double)(b - a);
+            }
+            double dsum = sv[L - 1] - sv[0];
+            if (L >= 3 && fabs(dsum) >= 1) {
+                int dir = dsum > 0 ? 1 : -1;
+                int r = align_run(SB, y, ia, sv, L, bo, bn, bcl, dir, step, out);
+                if (r < 0) {
+                    free(ia), free(out), free(sv);
+                    return -1;
+                }
+                if (r == 0)
+                    for (int e = 0; e < L; e++) snap[o + k + e] = out[e], mt[o + k + e] = 1;
+            }
+            k = last + 1;
+        }
+    }
+    free(ia), free(out), free(sv);
+    return 0;
 }
 
 /* the lines of A and B not yet paired, paired by geometry into tracks */
@@ -1251,15 +1711,132 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     double rsnap = fmax(3 * step, 0.012 * diag);
     for (int i = 0; i < SA.n; i++) {
         snap[i] = SB.n ? grid_nn(&gb, SB.p, SB.t, clsB, clsA[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5) : -1;
-        mt[i] = snap[i] >= 0;
+        mt[i] = 0;
+    }
+    /* a line's samples are kept on B only in runs that stay on one line of B for at least a
+     * line spacing (h): a sample that jumps to a neighbouring line of B is noise, not a match */
+    {
+        int minrun = (int)ceil(h / step);
+        if (minrun < 3) minrun = 3;
+        for (int s = 0; s < SA.nsub; s++) {
+            int cnt = SA.sn[s], o = SA.s0[s];
+            for (int k = 0; k < cnt;) {
+                if (snap[o + k] < 0) {
+                    k++;
+                    continue;
+                }
+                int sbj = SB.sub[snap[o + k]], last = k;
+                for (int e = k + 1; e < cnt; e++) {
+                    int j = snap[o + e];
+                    if (j >= 0 && SB.sub[j] != sbj) break;
+                    if (j < 0 && e - last > 2) break;
+                    if (j >= 0) last = e;
+                }
+                int need = (cnt * 6 + 9) / 10; /* a short line: most of it */
+                if (need > minrun) need = minrun;
+                if (need < 3) need = 3;
+                int ok = last - k + 1 >= need;
+                for (int z = k; z <= last; z++)
+                    if (snap[o + z] >= 0) mt[o + z] = (unsigned char)ok;
+                k = last + 1;
+            }
+        }
+        /* and a line whose kept samples sit, in the middle, half the snapping reach or more off
+         * where the field put them is paired with the wrong line: it is not paired */
+        {
+            double *r = malloc(sizeof(double) * (size_t)(SA.n + 1));
+            if (!r) goto done;
+            for (int s = 0; s < SA.nsub; s++) {
+                int cnt = SA.sn[s], o = SA.s0[s], m = 0;
+                for (int k = 0; k < cnt; k++)
+                    if (mt[o + k]) r[m++] = pd2(SB.p[snap[o + k]], y[o + k]);
+                if (!m) continue;
+                qsort(r, (size_t)m, sizeof(double), cmp_dbl);
+                if (r[m / 2] >= 0.25 * rsnap * rsnap)
+                    for (int k = 0; k < cnt; k++) mt[o + k] = 0;
+            }
+            free(r);
+        }
+    }
+    /* each kept run laid along its line of B in order: the samples' partners chosen again by
+     * dynamic programming, B's index moving on by 0, 1 or 2 samples for each sample of A (one
+     * way along the line, the run's), within a band about the first snaps, the partners as near
+     * as they can be to where the field put the samples. A partner the field pulled back along
+     * the line (so the line would fold over itself between the keys) is laid in its place. */
+    if (align_runs(&SA, &SB, y, snap, mt, step)) goto done;
+    /* each kept run grown along its line of B, sample by sample, while the next sample of A,
+     * carried by the run's own motion (the similarity of its last few samples), lands within
+     * half the snapping reach of the next samples of that same line: a strand that holds still
+     * stays matched to its tip, though the field round a moving eye just below leaned it over */
+    {
+        int K = (int)ceil(h / step);
+        if (K < 3) K = 3;
+        pt *qa = malloc(sizeof(pt) * (size_t)(K + 1)), *qb = malloc(sizeof(pt) * (size_t)(K + 1));
+        if (!qa || !qb) {
+            free(qa), free(qb);
+            goto done;
+        }
+        double r2 = 0.25 * rsnap * rsnap;
+        for (int sa = 0; sa < SA.nsub; sa++) {
+            int cnt = SA.sn[sa], o = SA.s0[sa], cl = SA.closed[sa];
+            if (cnt < 2) continue;
+            for (int dir = -1; dir <= 1; dir += 2)
+                for (int k = 0; k < cnt; k++) {
+                    int nx = k + dir;
+                    if (cl) nx = (nx + cnt) % cnt;
+                    else if (nx < 0 || nx >= cnt) continue;
+                    if (!mt[o + k] || mt[o + nx]) continue;
+                    /* the run's last K samples (back from k) and where they landed */
+                    int q = 0, sbj = SB.sub[snap[o + k]];
+                    for (int z = 0, i = k; z < K; z++) {
+                        if (!mt[o + i] || SB.sub[snap[o + i]] != sbj) break;
+                        qa[q] = SA.p[o + i], qb[q] = SB.p[snap[o + i]], q++;
+                        i -= dir;
+                        if (cl) i = (i + cnt) % cnt;
+                        else if (i < 0 || i >= cnt) break;
+                        if (i == k) break;
+                    }
+                    if (q < 2) continue;
+                    simil S = procrustes(qa, qb, NULL, q, 0.5, 2);
+                    double sm = sqrt(S.lr * S.lr + S.li * S.li);
+                    int jp = snap[o + k], bo = SB.s0[sbj], bn = SB.sn[sbj], bcl = SB.closed[sbj];
+                    /* the way the run goes along B's line: from its last two samples */
+                    int kb = k - dir;
+                    if (cl) kb = (kb + cnt) % cnt;
+                    if (kb < 0 || kb >= cnt || !mt[o + kb] || SB.sub[snap[o + kb]] != sbj) continue;
+                    int db = jp - snap[o + kb];
+                    if (bcl && db > bn / 2) db -= bn;
+                    if (bcl && db < -bn / 2) db += bn;
+                    if (db == 0) continue;
+                    int bdir = db > 0 ? 1 : -1;
+                    for (int i = nx, steps = 0; !mt[o + i] && steps < cnt; steps++) {
+                        pt pr = sim_apply(&S, SA.p[o + i]), ta = prot(SA.t[o + i], S.lr / sm, S.li / sm);
+                        int bj = -1;
+                        double bd = r2;
+                        for (int dz = 1; dz <= 2; dz++) {
+                            int jj = jp - bo + bdir * dz;
+                            if (bcl) jj = ((jj % bn) + bn) % bn;
+                            else if (jj < 0 || jj >= bn) continue;
+                            double d = pd2(SB.p[bo + jj], pr);
+                            if (d < bd && fabs(pdot(SB.t[bo + jj], ta)) >= 0.5) bd = d, bj = bo + jj;
+                        }
+                        if (bj < 0) break;
+                        snap[o + i] = bj, mt[o + i] = 1, jp = bj;
+                        i += dir;
+                        if (cl) i = (i + cnt) % cnt;
+                        else if (i < 0 || i >= cnt) break;
+                    }
+                }
+        }
+        free(qa), free(qb);
     }
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {
-        if (snap[i] < 0) continue;
+        if (!mt[i]) continue;
         int j = snap[i];
         cov[j] = 1;
         int nx = i + 1;
-        if (nx < SA.n && SA.sub[nx] == SA.sub[i] && snap[nx] >= 0 && SB.sub[snap[nx]] == SB.sub[j]) {
+        if (nx < SA.n && SA.sub[nx] == SA.sub[i] && mt[nx] && SB.sub[snap[nx]] == SB.sub[j]) {
             int a = j, b = snap[nx];
             int sb = SB.sub[j], o = SB.s0[sb], cnt = SB.sn[sb];
             int fw = ((b - a) % cnt + cnt) % cnt, bw = ((a - b) % cnt + cnt) % cnt;
@@ -1291,7 +1868,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             yb[j] = psub(SB.p[j], psub(y[i], SA.p[i]));
         }
     }
-    /* A's lines: pairs, or lines drawn off */
+    /* A's lines: pairs, or lines only A has */
     for (int s = 0; s < SA.nsub; s++) {
         int cnt = SA.sn[s], o = SA.s0[s];
         if (!cnt) continue;
@@ -1306,16 +1883,6 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         if (nm < (cnt * 35 + 99) / 100 || nm < 2) {
             t->kind = TK_VANISH;
             for (int k = 0; k < cnt; k++) t->pb[k] = y[o + k];
-            /* anchored where the line meets paired lines of A */
-            int at0 = 0, at1 = 0;
-            if (!q->closed) {
-                for (int i = 0; i < SA.n; i++) {
-                    if (SA.sub[i] == s || !mt[i]) continue;
-                    if (pd2(SA.p[i], t->pa[0]) <= 4 * step * step) at0 = 1;
-                    if (pd2(SA.p[i], t->pa[cnt - 1]) <= 4 * step * step) at1 = 1;
-                }
-            }
-            t->grow = at0 && at1 ? GROW_BOTH : at0 ? GROW_START : at1 ? GROW_END : GROW_MID;
             continue;
         }
         t->kind = TK_PAIR;
@@ -1355,7 +1922,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             if (t->t0 < t->h0) t->h0 = 0, t->t0 = cnt - 1;
         }
     }
-    /* B's lines (or parts) that no line of A reached: drawn on */
+    /* B's lines (or parts) that no line of A reached: lines only B has */
     for (int s = 0; s < SB.nsub; s++) {
         int cnt = SB.sn[s], o = SB.s0[s];
         if (!cnt) continue;
@@ -1369,16 +1936,6 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             t->closed = q->closed;
             t->sb = q->shape;
             for (int k = 0; k < cnt; k++) t->pb[k] = SB.p[o + k], t->pa[k] = yb[o + k];
-            t->grow = GROW_MID;
-            if (!q->closed) { /* anchored where it meets lines that are paired */
-                int at0 = 0, at1 = 0;
-                for (int j = 0; j < SB.n; j++) {
-                    if (SB.sub[j] == s || !cov[j]) continue;
-                    if (pd2(SB.p[j], t->pb[0]) <= 4 * step * step) at0 = 1;
-                    if (pd2(SB.p[j], t->pb[cnt - 1]) <= 4 * step * step) at1 = 1;
-                }
-                t->grow = at0 && at1 ? GROW_BOTH : at0 ? GROW_START : at1 ? GROW_END : GROW_MID;
-            }
             continue;
         }
         if (nc == cnt) continue;
@@ -1406,7 +1963,6 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                     int j = q->closed ? ((start + k - ext0 + k2) % cnt + cnt) % cnt : k - ext0 + k2;
                     t->pb[k2] = SB.p[o + j], t->pa[k2] = yb[o + j];
                 }
-                t->grow = ext0 && ext1 ? GROW_BOTH : ext0 ? GROW_START : ext1 ? GROW_END : GROW_MID;
             }
             k += len;
         }
@@ -1621,6 +2177,7 @@ typedef struct {
     int *li, *lj;
     double *lw, *lphi, *lrho;
     pt *la;
+    double *lbeta; /* per link: 0 turns with its ends, 1 runs straight between the keys' vectors */
     int nseg;     /* links 0 .. nseg-1 run along the lines (the segments samples ride on) */
     int *red, nred; /* the solved vertices' indices in the system (pins: -1) */
     int *perm;    /* system row -> reduced index */
@@ -1641,7 +2198,7 @@ typedef struct {
 
 static void motion_free(motion *M) {
     free(M->va), free(M->vb), free(M->comp), free(M->pin), free(M->held), free(M->cnt), free(M->ca), free(M->cb), free(M->sim), free(M->th), free(M->sc);
-    free(M->li), free(M->lj), free(M->lw), free(M->lphi), free(M->lrho), free(M->la);
+    free(M->li), free(M->lj), free(M->lw), free(M->lphi), free(M->lrho), free(M->la), free(M->lbeta);
     free(M->red), free(M->perm), free(M->first), free(M->off), free(M->env), free(M->bx), free(M->by), free(M->wx), free(M->wy), free(M->x);
     free(M->vsim), free(M->vth), free(M->vsc), free(M->vres), free(M->vw), free(M->cd), free(M->cw), free(M->cs), free(M->vwant);
     memset(M, 0, sizeof *M);
@@ -1941,6 +2498,19 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         }
         free(deg), free(nbl), free(pos), free(mark), free(list), free(qa), free(qb);
     }
+    /* a link between two lines that move as one (a sleeve on its arm) turns with them; one
+     * between lines that slide past each other (an eye moving under hair that holds still) runs
+     * straight from its first key's vector to its second's, and holds less, so neither line's
+     * path is bent toward the other's: how far each end strays from where the other end's own
+     * motion would carry it, in line spacings, decides */
+    M->lbeta = calloc((size_t)M->nl + 1, sizeof(double));
+    if (!M->lbeta) goto done;
+    for (int l = M->nseg; l < M->nl; l++) {
+        int i = M->li[l], j = M->lj[l];
+        double slip = sqrt(fmax(pd2(sim_apply(&M->vsim[i], M->va[j]), M->vb[j]), pd2(sim_apply(&M->vsim[j], M->va[i]), M->vb[i]))) / h;
+        M->lbeta[l] = slip * slip / (1 + slip * slip);
+        M->lw[l] /= 1 + slip * slip;
+    }
     /* the system: one vertex of each part held at the origin, the rest solved */
     M->red = malloc(sizeof(int) * (size_t)(nv + 1));
     if (!M->red) goto done;
@@ -2181,7 +2751,14 @@ static void motion_eval(motion *M, double u, int arcs, pt shift) {
         ib_sincos(M->lphi[l] * u, &sn, &cs);
         double k = (1 - u) + u * M->lrho[l];
         if (k < 0.05) k = 0.05;
-        pt d = pmul(prot(M->la[l], cs, sn), k * M->lw[l]);
+        pt d = pmul(prot(M->la[l], cs, sn), k);
+        double be = M->lbeta ? M->lbeta[l] : 0;
+        if (be > 0) {
+            int i = M->li[l], j = M->lj[l];
+            pt dl = plerp(psub(M->va[j], M->va[i]), psub(M->vb[j], M->vb[i]), u);
+            d = P(d.x + be * (dl.x - d.x), d.y + be * (dl.y - d.y));
+        }
+        d = pmul(d, M->lw[l]);
         int i = M->li[l], j = M->lj[l], a = M->red[i], b = M->red[j];
         if (a >= 0) {
             M->bx[a] -= d.x, M->by[a] -= d.y;
@@ -2319,7 +2896,7 @@ static pt circle_spline(const pt *K, int n, int k, double u, double tiny) {
 typedef struct {
     drawing *A, *B;
     trackv tv;
-    int *order; /* tracks in drawing order: the first key's shapes, then the lines drawn on */
+    int *order; /* tracks in drawing order: the first key's shapes, then the second key's own */
     motion M;
     double step, h;
     int by_order;
@@ -2509,8 +3086,6 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
     motion_eval(&g->M, u, arcs, shift);
     const drawing *A = g->A, *B = g->B;
     double uc = clampd(u, 0, 1);
-    double on = clampd((u - 0.1) / 0.8, 0, 1);
-    on = on * on * (3 - 2 * on);
     sbuf sb = {0};
     put_svg_open(&sb, A, note);
     if (A->bg >= 0) { /* the paper stays where it is */
@@ -2534,6 +3109,9 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sbs = t->sb >= 0 ? &B->sh[t->sb] : NULL;
         const b1u_svg_shape *base = sa ? sa : sbs;
         if (!base) continue;
+        /* a line or a tone only one key has is in the drawings of its half of the move, whole,
+         * as the in-betweener draws it (never drawn on, never faded) */
+        if (t->kind != TK_PAIR && (t->kind == TK_APPEAR) != (uc >= 0.5)) continue;
         for (int i = 0; i < n; i++) g->buf[i] = track_at(&g->M, t, i, u);
         /* the paint, blended between the keys */
         double fc[4] = {0, 0, 0, 0}, scl[4] = {0, 0, 0, 0}, sw = 0;
@@ -2547,34 +3125,12 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
             lerp4(base->stroke_rgba, base->stroke_rgba, 0, scl);
             sw = base->stroke_width;
         }
-        /* how much of the line shows */
-        double f = t->kind == TK_APPEAR ? on : t->kind == TK_VANISH ? 1 - on : 1;
-        if (f <= 0.001) continue;
-        if (fill && t->kind != TK_PAIR) fc[3] *= f; /* a fill comes and goes by fading */
         sb_str(&sb, "<path d=\"");
         size_t mark = sb.n;
-        if (t->kind == TK_PAIR) {
-            if (t->closed) put_run(g, &sb, g->buf, n, 1, tol);
-            else put_range(g, &sb, g->buf, n, t->h0 * on, (n - 1) - (n - 1 - t->t0) * on, tol);
-        } else if (fill || f >= 0.999) {
+        if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: shorter or longer as it goes */
+            put_range(g, &sb, g->buf, n, t->h0 * uc, (n - 1) - (n - 1 - t->t0) * uc, tol);
+        else
             put_run(g, &sb, g->buf, n, t->closed, tol);
-        } else {
-            int m = n;
-            if (t->closed) { /* unrolled: the first point again at the end */
-                g->buf[n] = g->buf[0];
-                m = n + 1;
-            }
-            double L = m - 1;
-            switch (t->closed ? GROW_MID : t->grow) {
-            case GROW_START: put_range(g, &sb, g->buf, m, 0, f * L, tol); break;
-            case GROW_END: put_range(g, &sb, g->buf, m, (1 - f) * L, L, tol); break;
-            case GROW_BOTH:
-                put_range(g, &sb, g->buf, m, 0, f * L / 2, tol);
-                put_range(g, &sb, g->buf, m, L - f * L / 2, L, tol);
-                break;
-            default: put_range(g, &sb, g->buf, m, (1 - f) * L / 2, (1 + f) * L / 2, tol); break;
-            }
-        }
         if (sb.n == mark) { /* nothing drawn: take the element back */
             sb.n = mark - 9;
             sb.p[sb.n] = 0;
