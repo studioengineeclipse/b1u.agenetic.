@@ -275,6 +275,40 @@ rides the lines round it and is in that key's half, whole. Only the parts both k
 carry the mesh below, so a guess at where the other key would have a part never pulls on
 the lines that are paired.
 
+**Eyes that open and shut.** A lid is drawn heavier than the lines round it. A line is
+heavy if it is at least a fifth wider than the drawing's median line width and darker by
+at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy pieces that touch are taken as one. Where
+one key has an eye shut (a heavy line curving down between the corners) and the other has it
+open (a heavy lid arching up over the iris), the two heavy lines are paired along the eye,
+corner to corner: each point with the point as far along the other line. Before they are
+compared, the first key's line is carried by the face's own move there, the middle move of
+the light lines round it. Two heavy lines are a candidate pair when:
+
+- both are long and thin (across, their spread is at most a quarter of their spread along),
+  not rings;
+- they lie the same way, within about 30°;
+- neither spans more than twice the other along the eye, and they overlap along it by three
+  fifths of the shorter;
+- they lie near each other: within three pairing reaches (a reach is the larger of three
+  line spacings and 1.2% of the drawing's diagonal), or three fifths of their span along
+  the eye if that is more.
+
+Of the candidates, the nearest pair is taken first, and each line is used once. A pair is a
+lid only if it opens or shuts. Its points must move against the face by half a pairing
+reach or more on average. Its ends, near the corners of the eye, must move on average at
+most half as far as its farthest point. A heavy line that moves whole, ends and all, is a feature moving
+with the face, and is paired as any other line.
+
+A lid rides on the face as a line only one key has does, but it blends between its own two
+keys. Each point is carried with the face from both keys and mixed by the drawing's share of
+the move. So the lid comes up over the eye a share of the way at a time, flattening as it
+goes, and keeps its curve. It is not a tent of straight sides. What only the open key has
+under the lid (the iris, the pupil, the lower lid) shows where the lid has uncovered it:
+each point of it is drawn once the lid has swept past it, and not before. A fill partly
+uncovered is closed along the uncovered part, and its outline is drawn only there. The lids
+are drawn last, over what they uncover. This holds with the head moving too, and over three
+keys (shut, half open, open) each gap opens its own share.
+
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
 rotation and stretches by its share of its change of length, fitted by least squares. So:
@@ -347,6 +381,13 @@ turns, so the same keys give the same bytes on every machine.
   - halfway, the eye is within 0.5 of halfway;
   - the lid rides on the eye, within 2 of its place above it, its length within 0.6 of 30
     and straight.
+- An eye that opens, on a face that holds still: a shut eye (a heavy line curving down) to
+  an open one (a heavy lid 20 high over an iris and a pupil, and a light lower lid):
+  - a quarter of the way and half way, the top of the lid is within 1.5 of that share of the
+    way up (148, then 142);
+  - the iris shows below the lid, cut by it, down to its bottom (157);
+  - less of the iris shows a quarter of the way than half way;
+  - shutting, half way, the lid is half way down and the iris shows below it.
 
 **Limits.**
 
@@ -360,6 +401,10 @@ turns, so the same keys give the same bytes on every machine.
   drawings. Give the keys matching ids, or draw a breakdown between them.
 - A line the tracer breaks into many short pieces (an eye half hidden under hair) can pair
   piece by piece with the wrong pieces, and the pieces cross on the way.
+- A lid is found only where it is drawn heavier than most of the line, and only where its
+  corners stay while its middle moves. A lid drawn as light as the rest, or one folded so
+  that its whole line shifts, pairs as any other line. On the traced pencil keys measured so
+  far, the eyes do not pass these tests, and their in-betweens are as before.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 
