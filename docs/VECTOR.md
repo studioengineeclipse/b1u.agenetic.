@@ -858,19 +858,40 @@ machine).
 
 ## How fast the model is here
 
-Measured on this machine (4 CPU cores with AMX/AVX-512 bf16, no GPU), using the model's
-exact architecture built from its config with **random weights**. The real weights could
-not be downloaded here. The output of such a run is meaningless, but the arithmetic, and
-so the speed, is the same.
+Measured on this machine (4 CPU cores with AMX/AVX-512 bf16, 16 GB, no GPU) with the real
+weights from Hugging Face. The picture was a 576 × 404 pencil key from a reference clip.
 
-- **Image encoding and prefill:** 21–25 s per image.
-- **Decoding:** 15 tokens/s at the start, falling as the context grows. The average was
-  9.9/s over 3,000 tokens, with other work sharing the CPU for part of the run.
+- **Loading:** 28–33 s.
+- **Image encoding and prefill:** 26 s to the first token.
+- **Decoding:** about 11 tokens/s with the machine to itself. This run shared the cores
+  with other work for most of its length and averaged 5.8/s: 4,334 tokens in 773 s. The
+  SVG ended on its own, far below the 30,000-token limit.
+- **Memory:** loading the 6.7 GB checkpoint briefly takes most of 16 GB. One load was
+  killed by the kernel while another PyTorch job ran beside it. Decoding holds about 8 GB.
+  Run nothing large beside the load.
 
-Upstream says a complex image needs more than 10,000 tokens. On this CPU, that is on the
-order of 20 minutes per image. A traced video at one frame per second therefore takes
-hours on a CPU. The cache makes each frame a one-time cost. A CUDA GPU is the intended
-setting.
+Upstream says a complex image needs more than 10,000 tokens. On this CPU, that is a
+quarter of an hour or more per image. A traced video at one frame per second therefore
+takes hours on a CPU. The cache makes each frame a one-time cost. A CUDA GPU is the
+intended setting.
+
+**What it draws.** The model redraws the picture; it does not follow each line. The key
+came back as 49 shapes in named groups (`background`, `rear-hair` and so on), with three
+gradients (`hairShade`, `skinShade`, `clothShade`) for the tone. The native tracer gave 255
+shapes, in milliseconds. The outlines of the head, hair, collar and suit are kept. The
+face is not:
+
+- the squeezed-shut eye comes back as an open eye under a fold;
+- the nose's dark stroke comes back as two thin lines;
+- every line has the same weight.
+
+That is a clean, layered redrawing, useful as a start for editing. It is not a trace of
+the key. For this reason `b1u inbetween` traces PNG keys with the native tracer: an
+in-between needs the key's own lines.
+
+**Stray output.** The model's own code prints to stdout (feature shapes, rules of `=`).
+The sidecar sends those prints to stderr, and `b1u` passes over any line that is not a
+job's JSON.
 
 ## Tests
 
@@ -957,7 +978,7 @@ setting.
   - pictures of the pendulum traced as line art, paired by geometry, swing on the arc.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
-  the weights.
+  the weights. Like the model's code, it prints stray lines before each job's JSON.
 - `tools/usvg/test_vectorize.py` checks:
   - the pad geometry, against PIL itself, on 47 sizes;
   - the viewBox crop;

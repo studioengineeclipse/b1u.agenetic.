@@ -285,10 +285,15 @@ int b1u_trace_images(const b1u_trace_opts *o, const char *const *in, const char 
         char *txt = NULL;
         int st = run(argv, &txt);
         free(argv);
-        /* one JSON line per job, in order */
+        /* one JSON line per job, in order; any other line (something the model's code printed)
+         * is passed over */
         const char *line = txt ? txt : "";
         for (int k = 0; k < ntodo; k++) {
             b1u_trace_result *r = &res[todo[k]];
+            while (line && *line && *line != '{') {
+                const char *skip = strchr(line, '\n');
+                line = skip ? skip + 1 : NULL;
+            }
             const char *nl = line ? strchr(line, '\n') : NULL;
             if (!line || !*line) {
                 snprintf(r->error, sizeof r->error, "the sidecar stopped (status %d) before this image", st);

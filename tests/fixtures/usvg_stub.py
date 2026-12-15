@@ -26,6 +26,8 @@ for img, out in jobs:
         print(json.dumps({"in": img, "out": out, "ok": False, "error": "stub reads PNG only"}))
         continue
     w, h = struct.unpack(">II", head[16:24])
+    # as the model's own code does: lines on stdout that are not the job's JSON
+    print("=====================\nBASE:  torch.Size([1, 256, 1280])\nNO PATCHES\n=====================", flush=True)
     with open(out, "w") as f:
         f.write('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">'
                 '<rect width="%d" height="%d" fill="#336699"/></svg>' % (w, h, w, h, w, h))

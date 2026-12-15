@@ -26,6 +26,7 @@ The model directory is a copy of the Hugging Face repository baidu/Unlimited-SVG
 (config, code, tokenizer and model*.safetensors, 6.7 GB).
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -303,7 +304,9 @@ def trace(model, tokenizer, image_path, out_path, max_tokens, keep_pad, label):
         with tempfile.TemporaryDirectory() as d:
             prepared = os.path.join(d, "input.png")
             padded.save(prepared)
-            with torch.inference_mode():
+            # the model's own code prints (feature shapes, "=====" rules) to stdout, which
+            # carries one JSON line per job to b1u: its prints go to stderr
+            with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
                 raw = model.infer(tokenizer, prompt=PROMPT, image_file=prepared, output_path=d, base_size=PAD,
                                   image_size=PAD, crop_mode=False, eval_mode=True)
     except KeyboardInterrupt:
