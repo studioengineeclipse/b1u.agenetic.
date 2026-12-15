@@ -4112,6 +4112,70 @@ static char *ib_ball(double x, double y) {
 static double ib_dist(const ib_meas *m) { return hypot(m->cx - 200, m->cy - 60); }
 static double ib_angle(const ib_meas *m) { return atan2(m->cx - 200, m->cy - 60) * 180 / M_PI; }
 
+/* a pencil key as the tracer draws one: paper, tones (fills with no line), then the lines (blue,
+ * so they are told from the tone). Two heads move 20 to the right. The first key has a patch of
+ * tone low in the big head, a patch high on its left and a thin strip in the small head; the
+ * second has the low patch cut in two (its right half a shade lighter) and a little taller, and a
+ * patch high on the right. */
+static char *ib_tone_key(int b) {
+    char *o = calloc(1, 8192);
+    snprintf(o, 8192, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"200\" viewBox=\"0 0 320 200\">\n"
+                      "<rect width=\"100%%\" height=\"100%%\" fill=\"#fdfdfe\"/>\n");
+    if (!b)
+        strcat(o, "<path fill=\"#b4b4be\" d=\"M70 110H130V150H70Z\"/>\n<path fill=\"#b4b4be\" d=\"M60 60H80V80H60Z\"/>\n"
+                  "<path fill=\"#b4b4be\" d=\"M240 40H246V90H240Z\"/>\n");
+    else
+        strcat(o, "<path fill=\"#b4b4be\" d=\"M90 110H120V152H90Z\"/>\n<path fill=\"#b8b8c2\" d=\"M120 110H150V152H120Z\"/>\n"
+                  "<path fill=\"#b4b4be\" d=\"M150 60H170V80H150Z\"/>\n");
+    ib_circle(o, 8192, 100 + (b ? 20 : 0), 100, 70, "fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\"");
+    ib_circle(o, 8192, 250 + (b ? 20 : 0), 70, 35, "fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\"");
+    strcat(o, "</svg>\n");
+    return o;
+}
+
+/* the tone of a drawing of those keys at u: how much of each place it covers (in pixels, a pixel
+ * of #b4b4be on the paper counting one), where the low patch's centre is, its colour where it
+ * covers whole pixels, and which pixels are more than half covered */
+typedef struct {
+    double all, low, left, right, strip, low_cx, low_rgb[3];
+    uint8_t *mask;
+} ib_tone;
+
+static int ib_tone_measure(const char *svg, double u, ib_tone *t) {
+    memset(t, 0, sizeof *t);
+    uint8_t *px = svg ? svg_draw(svg, 320, 200) : NULL;
+    if (!px) return -1;
+    t->mask = calloc(320 * 200, 1);
+    double sx = 0, nf = 0;
+    for (int y = 0; y < 200; y++)
+        for (int x = 0; x < 320; x++) {
+            const uint8_t *p = px + 3 * (y * 320 + x);
+            if (p[2] - p[0] > 20) continue; /* a line */
+            double c = (253.0 - p[0]) / 73.0;
+            c = c < 0 ? 0 : c > 1 ? 1 : c;
+            t->all += c;
+            t->mask[y * 320 + x] = c > 0.5;
+            if (y >= 100 && x < 200) {
+                t->low += c, sx += c * x;
+                if (c > 0.97)
+                    for (int k = 0; k < 3; k++) t->low_rgb[k] += p[k];
+                nf += c > 0.97;
+            } else if (x >= 200) t->strip += c;
+            else if (x < 120 + 20 * u) t->left += c;
+            else t->right += c;
+        }
+    t->low_cx = t->low > 0 ? sx / t->low : 0;
+    for (int k = 0; k < 3; k++) t->low_rgb[k] /= nf > 0 ? nf : 1;
+    free(px);
+    return 0;
+}
+
+static double ib_tone_iou(const ib_tone *a, const ib_tone *b) {
+    int in = 0, un = 0;
+    for (int i = 0; i < 320 * 200; i++) in += a->mask[i] && b->mask[i], un += a->mask[i] || b->mask[i];
+    return un ? (double)in / un : 1;
+}
+
 static void test_inbetween(void) {
     section("in-betweener: key drawings to in-betweens on arcs, with slow in and slow out");
     char err[512];
@@ -4511,6 +4575,54 @@ static void test_inbetween(void) {
         }
         CHECK(iris_top[0] > iris_top[1] + 3, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
         free(key[0]), free(key[1]), free(key[2]);
+    }
+    /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
+     * lines: the patch the second key cuts in two turns into its two pieces as it rides the
+     * drawing (none of it left unfilled near the second key), the tone only one key has shrinks
+     * away evenly (or grows), the area goes from the first key's to the second's with no dip or
+     * swell, and nothing changes at the middle drawing */
+    {
+        char *ka = ib_tone_key(0), *kb = ib_tone_key(1);
+        ib_tone k0, k1, t[9];
+        memset(&k0, 0, sizeof k0), memset(&k1, 0, sizeof k1), memset(t, 0, sizeof t);
+        int ok = !ib_tone_measure(ka, 0, &k0) && !ib_tone_measure(kb, 1, &k1);
+        static const double tu[9] = {0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1};
+        double worst_all = 0, worst_low = 0, worst_left = 0, worst_right = 0, worst_cx = 0;
+        int strip_ok = 1;
+        char *mid = NULL;
+        for (int q = 0; q < 9 && ok; q++) {
+            char *svg = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &o, (float)tu[q], &len, NULL, err, sizeof err);
+            ok = !ib_tone_measure(svg, tu[q], &t[q]);
+            if (q == 4) mid = svg;
+            else free(svg);
+            if (!ok) break;
+            double u = tu[q];
+            worst_all = fmax(worst_all, fabs(t[q].all - (k0.all + (k1.all - k0.all) * u)) / k0.all);
+            worst_low = fmax(worst_low, fabs(t[q].low - (k0.low + (k1.low - k0.low) * u)) / k0.low);
+            worst_left = fmax(worst_left, fabs(t[q].left - k0.left * (1 - u)) / k0.left);
+            worst_right = fmax(worst_right, fabs(t[q].right - k1.right * u) / k1.right);
+            worst_cx = fmax(worst_cx, fabs(t[q].low_cx - (k0.low_cx + (k1.low_cx - k0.low_cx) * u)));
+            if (q > 0 && q < 8) strip_ok &= t[q].strip > 0.05 * k0.strip && t[q].strip < t[q - 1].strip * 1.1;
+        }
+        CHECK(ok, "tone keys in-betweened: %s", err);
+        if (ok) {
+            CHECK(worst_cx < 1.5, "the tone rides the drawing: the low patch's centre %.2f off its place at worst", worst_cx);
+            CHECK(worst_all < 0.05 && worst_low < 0.04, "its area goes from one key's to the other's, no dip or swell: %.1f%% off at worst (%.1f%% the low patch)",
+                  100 * worst_all, 100 * worst_low);
+            CHECK(worst_left < 0.12 && worst_right < 0.12 && t[8].left < 0.05 * k0.left && t[0].right < 0.05 * k1.right,
+                  "a patch only one key has shrinks away evenly, or grows: %.0f%% and %.0f%% off at worst", 100 * worst_left, 100 * worst_right);
+            CHECK(strip_ok && t[4].strip > 0.3 * k0.strip && t[8].strip < 0.05 * k0.strip,
+                  "and a thin strip far from any other tone too, never gone at once: %.0f at the middle drawing (%.0f in its key)", t[4].strip, k0.strip);
+            double i0 = ib_tone_iou(&t[0], &k0), i1 = ib_tone_iou(&t[8], &k1);
+            CHECK(i0 > 0.95 && i1 > 0.95, "at either end it is that key's tone: %.3f and %.3f of it the same", i0, i1);
+            CHECK(t[4].low_rgb[0] > 0xb4 - 2 && t[4].low_rgb[0] < 0xb8 + 2 && t[4].low_rgb[2] > 0xbe - 2 && t[4].low_rgb[2] < 0xc2 + 2,
+                  "in the keys' own greys, not faded: #%02x%02x%02x half way", (int)t[4].low_rgb[0], (int)t[4].low_rgb[1], (int)t[4].low_rgb[2]);
+            char *again = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &o, 0.5f, &len, NULL, err, sizeof err);
+            CHECK(mid && again && strlen(mid) == strlen(again) && !memcmp(mid, again, strlen(mid)), "the same keys give the same tone, byte for byte");
+            free(again);
+        }
+        for (int q = 0; q < 9; q++) free(t[q].mask);
+        free(k0.mask), free(k1.mask), free(mid), free(ka), free(kb);
     }
     rm_tree(dir);
     free(A), free(B);

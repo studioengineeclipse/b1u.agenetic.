@@ -294,7 +294,8 @@ paired whole, so a line does not stretch in one place and bunch up in another. A
 that ends where it starts (line art draws a ring as an open stroke) is taken as a ring.
 
 A line or tone that only one key has is in the drawings of that key's half of the move,
-whole. It is not drawn on like a pen writing, and not faded. It rides on the paired lines
+whole (a pencil key's shading is the exception: see **Tone** below). It is not drawn on like
+a pen writing, and not faded. It rides on the paired lines
 around it, in one piece: each point follows a similarity fitted to the nearest moving
 lines, across them more than along them, held near no turn and no change of size. So an
 eyelid drawn on one key stays on its eye, straight and its own length. Where a paired line
@@ -349,6 +350,51 @@ the lid's sweep uncovers it (opening) or covers it (shutting). It is drawn where
 was among the shapes, so the pupil stays over the iris. From the shut key to the half-open
 one, the cut iris is uncovered like any other part only the half-open key has, and its cut
 edge, which lies where the lid stops, stays under the lid until the key.
+
+**Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
+the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
+key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
+patch as lines are, a patch paired with part of another left the rest of it as an open
+piece, never filled, so tone went missing near the second key. A patch only one key had came
+or went whole at the middle drawing. So where both keys have their tone under their lines,
+the tone is in-betweened as areas:
+
+- each key's tone is carried to the in-between by the motion, each point by the vertices
+  round it (as a line only one key has is), and laid on a grid of cells in the key's drawing
+  order, each cell taking the tone drawn last over it;
+- the tones of both keys are sorted by lightness into up to ten levels (k-means, each tone
+  weighted by its area);
+- level by level, lightest first, the area at that level or darker in each key is taken as
+  a signed distance, felt no further than 2% of the drawing's diagonal outside it, and the
+  two are blended by the drawing's share of the move;
+- the tone at that level is cut into pieces (cells of tone in either key, side by side),
+  each owning the cells nearer it than any other piece. In each piece, the edge is put where
+  the area inside it is the piece's areas in the two keys, blended by the share of the move,
+  and inside the edge of the level before, so the levels nest as the keys' do;
+- each piece is drawn in the colour of its level's tone under it in each key, blended, so
+  the in-betweens keep the keys' own greys. Its outline follows the cells to half a cell.
+
+Where the keys' tones overlap once carried, one turns into the other. A piece only one key
+has shrinks away evenly over the move, toward the middle of its shape, or grows from it. No
+piece takes another's area, nothing is left open, and nothing changes at the middle drawing.
+A tone on a lid, or one the lid uncovers, keeps its own timing and is in-betweened as before,
+and so is a tone paired with a shape that is not a tone. Keys whose fills are their drawing
+(cels, or fills drawn over the lines) are in-betweened as before.
+
+Measured on the reference blink with a head turn (traced keys 3 and 5, on twos):
+
+| | tone as patches | tone as areas |
+|---|---|---|
+| tone missing at the last in-between, against the second key (px) | 4,835 | 409 |
+| tone in the in-betweens (px; the keys have 27,849 and 28,354) | 24,804 to 28,245 | 28,193 to 28,777 |
+| tone that changes from one drawing to the next (px) | 1,351 to 15,318, the most into the second key | 2,196 to 10,489, the most mid-move (2,808 into the key) |
+| middle drawing's tone against the animator's frame, round the face: overlap (IoU) / F-score at 2 px | .761 / .912 | .829 / .940 |
+
+Round the face, the keys themselves overlap the animator's frame by .799 and .760, so the
+middle drawing's tone is now nearer the animator's than either key's is. On the five
+triplets of the reference clip (the first and last keys in-betweened, the middle drawing
+scored over the whole frame against the animator's own), the middle drawing's tone overlaps
+the animator's by .794 on average, against .733 before. It is better on all five.
 
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
@@ -436,6 +482,19 @@ turns, so the same keys give the same bytes on every machine.
   - on to the open key, and back, the lid is at 135.5 and the iris is one ellipse the lid
     cuts: its outline within 0.6 of the ellipse (the cut iris stretched into the whole one
     is 3.2 off), with the pupil over it.
+- Tone between two keys whose lines move 20 right, with tone under them that differs as
+  traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
+  taller, a small patch only the first key has and one only the second has, and a thin
+  strip, far from any other tone, only the first key has. At nine shares of the move:
+  - the shared patch's centre is within 0.24 of its share of the way;
+  - the tone's area is within 2.8% of the keys' areas blended by the share (the shared
+    patch's within 1.5%): no dip and no swell;
+  - a patch only one key has shrinks away, or grows, within 8% of evenly;
+  - the far strip thins over the move and never goes at once: 180 of its 311 pixels at the
+    middle drawing;
+  - at either end, the tone is that key's (they overlap by 1.000);
+  - the middle drawing is in the keys' own grey, #b4b4be, not faded;
+  - the same bytes twice.
 
 **Limits.**
 
@@ -462,6 +521,14 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
+- Tone goes into levels by lightness alone. Colour pencil tones of different hues and the
+  same lightness share a level, and where they touch, the piece they make takes a blend of
+  their colours.
+- Tone that moves across the drawing more than the lines round it do (a shadow sliding
+  over a face) shrinks where the first key has it and grows where the second has it,
+  rather than sliding.
+- The tone takes time: the reference blink's five in-betweens take about 1.9 s here,
+  against 1.15 s with the tone as patches.
 
 ## Vector scenes (`.b1v`)
 
@@ -1006,7 +1073,11 @@ job's JSON.
     - keys out of order and a lone key are refused;
   - a ball with anticipation and overshoot: it backs off, passes the key and settles, and
     keeps its shape;
-  - pictures of the pendulum traced as line art, paired by geometry, swing on the arc.
+  - pictures of the pendulum traced as line art, paired by geometry, swing on the arc;
+  - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
+    evenly from one key's to the other's, a patch only one key has shrinks or grows
+    evenly, a thin strip far from other tone never goes at once, each end is its key's
+    tone, the greys are the keys' own, and the same bytes twice.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.

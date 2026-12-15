@@ -3459,6 +3459,20 @@ static int motion_nbrs(motion *M, double sg) {
 
 /* vertices along the paired lines, links along them and to near neighbours, the parts, and the
  * factored system; then every track's samples tied to their segments */
+/* the IB_K vertices of ref nearest q (grid g over them), weighted by a Gaussian of how much
+ * further each is than the nearest (e2: the squared width), less the weight of the next nearest */
+static void near_anchors(const grid *g, const pt *ref, pt q, double e2, int *an, double *aw) {
+    int ki[IB_K + 1];
+    double kd[IB_K + 1];
+    int m = grid_knn(g, ref, q, IB_K + 1, ki, kd);
+    double cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
+    for (int j = 0; j < IB_K; j++) {
+        an[j] = j < m ? ki[j] : 0;
+        aw[j] = j < m ? ib_exp(-(kd[j] - kd[0]) / (2 * e2)) - cut : 0;
+        if (aw[j] < 0) aw[j] = 0;
+    }
+}
+
 static int motion_build(motion *M, track *T, int nt, double step, double h, double diag) {
     memset(M, 0, sizeof *M);
     int rc = -1;
@@ -3900,8 +3914,6 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
         grid ga, gb2;
         memset(&ga, 0, sizeof ga);
         memset(&gb2, 0, sizeof gb2);
-        int ki[IB_K + 1];
-        double kd[IB_K + 1];
         if (grid_build(&ga, M->va, M->nv, h) || grid_build(&gb2, M->vb, M->nv, h)) {
             grid_free(&ga), grid_free(&gb2);
             goto done;
@@ -3923,16 +3935,7 @@ static int motion_build(motion *M, track *T, int nt, double step, double h, doub
             const pt *ref = t->kind == TK_APPEAR ? M->vb : M->va;
             for (int i = 0; i < n; i++) {
                 if (ends && t->mode[i] != 3) continue;
-                pt q = t->kind == TK_APPEAR ? t->pb[i] : t->pa[i];
-                int m = grid_knn(g, ref, q, IB_K + 1, ki, kd);
-                double cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
-                int *an = t->anc + (size_t)i * IB_K;
-                double *aw = t->aw + (size_t)i * IB_K;
-                for (int j = 0; j < IB_K; j++) {
-                    an[j] = j < m ? ki[j] : 0;
-                    aw[j] = j < m ? ib_exp(-(kd[j] - kd[0]) / (2 * e2)) - cut : 0;
-                    if (aw[j] < 0) aw[j] = 0;
-                }
+                near_anchors(g, ref, t->kind == TK_APPEAR ? t->pb[i] : t->pa[i], e2, t->anc + (size_t)i * IB_K, t->aw + (size_t)i * IB_K);
                 t->mode[i] = t->lid ? 4 : 3;
             }
         }
@@ -4230,6 +4233,14 @@ static pt circle_spline(const pt *K, int n, int k, double u, double tiny) {
 
 /* ---------------------------------------------------------------- a gap between two keys */
 
+/* a ring of a tone drawn as an area: its points in its key, and the vertices each rides */
+typedef struct {
+    pt *p;
+    int n, side, shape, lev;
+    int *anc;
+    double *aw;
+} tring;
+
 typedef struct {
     drawing *A, *B;
     trackv tv;
@@ -4241,6 +4252,11 @@ typedef struct {
     pt *buf, *sub; /* scratch */
     uint8_t *pin, *vis;
     bezv bz;
+    /* the tones drawn as areas (tone_build) */
+    uint8_t *areaA, *areaB; /* per shape of each key */
+    tring *tr;              /* their rings, by group, key and shape */
+    int ntr, captr, nlev;
+    double *tcol; /* per level, each key's colour times area (4) and area */
 } gap;
 
 static void gap_free(gap *g) {
@@ -4249,6 +4265,8 @@ static void gap_free(gap *g) {
     free(g->order);
     motion_free(&g->M);
     free(g->buf), free(g->sub), free(g->pin), free(g->vis), free(g->bz.b);
+    for (int i = 0; i < g->ntr; i++) free(g->tr[i].p), free(g->tr[i].anc), free(g->tr[i].aw);
+    free(g->tr), free(g->areaA), free(g->areaB), free(g->tcol);
     memset(g, 0, sizeof *g);
 }
 
@@ -4256,6 +4274,8 @@ static int cmp_pair_int(const void *x, const void *y) {
     const int *a = x, *b = y;
     return a[0] != b[0] ? a[0] - b[0] : a[1] - b[1];
 }
+
+static int tone_build(gap *g);
 
 static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char *err, size_t errn) {
     memset(g, 0, sizeof *g);
@@ -4331,6 +4351,7 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
         g->vis = malloc((size_t)maxn + 3);
         if (!g->buf || !g->sub || !g->pin || !g->vis) goto done;
     }
+    if (tone_build(g)) goto done;
     rc = 0;
 done:
     free(useA), free(useB), free(shB);
@@ -4512,6 +4533,666 @@ static void put_svg_open(sbuf *sb, const drawing *A, const char *note) {
     sb_str(sb, " -->\n");
 }
 
+/* ---------------------------------------------------------------- tones, in-betweened as areas */
+
+/* The tones of a pencil key (its shading: filled shapes with no line, under the lines) are cut by
+ * the tracer into flat patches that differ from key to key: a patch in one key is two in the
+ * next, or merged with its neighbour, or a little larger. In-betweened patch by patch as lines
+ * are, a patch paired with part of another leaves the rest of it as an open piece, never filled,
+ * so tone is missing near the second key; and a patch only one key has changes at the middle
+ * drawing. So the tones are in-betweened as areas. Each key's tones are carried to the
+ * in-between by the motion (each point by the vertices round it, as a line one key has is) and
+ * laid on a grid of cells in their key's order, each cell taking the tone drawn last over it.
+ * The tones of both keys are sorted by lightness into a few levels. Level by level, lightest
+ * first, the area at that level or darker in each key is taken as a signed distance (felt no
+ * further than 2% of the drawing's diagonal outside it), and the two are blended by u. The tone
+ * at that level is cut into pieces (cells of tone in either key, side by side), each owning the
+ * cells nearer it than any other piece; in each, the line is put where the area inside it is the
+ * piece's areas in the keys blended by u (and inside the line of the level before, so the levels
+ * nest as the keys' do). Where the keys' tones overlap once carried, one turns into the other; a
+ * piece only one key has shrinks away evenly over the move, to the middle of its shape (or
+ * grows from it); and no piece takes another's area. Nothing is left open and nothing changes
+ * at the middle drawing. Each piece of a level is drawn in the colour of that level's tones under
+ * it in each key, blended by u, so the in-betweens keep the keys' own greys. Keys with no lines
+ * (cels) are left as they were: their fills are their drawing. */
+
+#define TBIG 1e20
+
+/* the squared distance from each cell of a row to the nearest set cell (f 0 there, TBIG
+ * elsewhere, or a column's squared distances so far): the lower envelope of the parabolas rooted
+ * at the cells. v and z are work arrays of n and n + 1. */
+static void edt1(const double *f, int n, double *d, int *v, double *z) {
+    int k = 0;
+    v[0] = 0, z[0] = -1e300, z[1] = 1e300;
+    for (int q = 1; q < n; q++) {
+        double s = ((f[q] + (double)q * q) - (f[v[k]] + (double)v[k] * v[k])) / (2.0 * (q - v[k]));
+        while (k > 0 && s <= z[k]) {
+            k--;
+            s = ((f[q] + (double)q * q) - (f[v[k]] + (double)v[k] * v[k])) / (2.0 * (q - v[k]));
+        }
+        k++;
+        v[k] = q, z[k] = s, z[k + 1] = 1e300;
+    }
+    k = 0;
+    for (int q = 0; q < n; q++) {
+        while (z[k + 1] < q) k++;
+        double dq = q - v[k];
+        d[q] = dq * dq + f[v[k]];
+    }
+}
+
+/* the signed distance from each cell of a w x h mask (cells of cs) to its edge, negative inside:
+ * to the nearest centre of a cell on the other side, less half a cell (Felzenszwalb and
+ * Huttenlocher's transform, rows then columns). T is w * h, f and d max(w, h), v max(w, h), z
+ * max(w, h) + 1. */
+static void sdf_mask(const uint8_t *m, int w, int h, double cs, double *out, double *T, double *f, double *d, int *v, double *z) {
+    for (int pass = 0; pass < 2; pass++) { /* to the nearest inside cell, then to the nearest outside one */
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) f[x] = (m[(size_t)y * w + x] != 0) == (pass == 0) ? 0 : TBIG;
+            edt1(f, w, d, v, z);
+            for (int x = 0; x < w; x++) T[(size_t)y * w + x] = d[x];
+        }
+        for (int x = 0; x < w; x++) {
+            for (int y = 0; y < h; y++) f[y] = T[(size_t)y * w + x];
+            edt1(f, h, d, v, z);
+            for (int y = 0; y < h; y++) {
+                size_t c = (size_t)y * w + x;
+                int in = m[c] != 0;
+                if (in != (pass == 1)) continue;
+                double r = (sqrt(d[y]) - 0.5) * cs;
+                out[c] = in ? -r : r;
+            }
+        }
+    }
+}
+
+typedef struct {
+    double x;
+    int dir;
+} xing;
+
+static int cmp_xing(const void *a, const void *b) {
+    const xing *p = a, *q = b;
+    return p->x < q->x ? -1 : p->x > q->x ? 1 : p->dir - q->dir;
+}
+
+/* the cells of a w x h grid (cells of cs from (x0, y0)) whose centres a shape covers: its rings
+ * (closed, rn[k] points at ring[k]) by its fill rule; those cells are set to val, others left */
+static int fill_shape(int *m, int w, int h, double x0, double y0, double cs, pt *const *ring, const int *rn, int nr, int evenodd, int val) {
+    int ne = 0;
+    for (int k = 0; k < nr; k++) ne += rn[k];
+    xing *xs = malloc(sizeof(xing) * (size_t)(ne + 1));
+    if (!xs) return -1;
+    for (int j = 0; j < h; j++) {
+        double yc = y0 + (j + 0.5) * cs;
+        int nx = 0;
+        for (int k = 0; k < nr; k++)
+            for (int i = 0; i < rn[k]; i++) {
+                pt a = ring[k][i], b = ring[k][(i + 1) % rn[k]];
+                if ((a.y <= yc) == (b.y <= yc)) continue;
+                xs[nx].x = a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y);
+                xs[nx].dir = b.y > a.y ? 1 : -1;
+                nx++;
+            }
+        if (nx < 2) continue;
+        qsort(xs, (size_t)nx, sizeof(xing), cmp_xing);
+        int wind = 0;
+        for (int q = 0; q + 1 < nx; q++) {
+            wind += xs[q].dir;
+            if (evenodd ? !(wind & 1) : !wind) continue;
+            /* the cells whose centres lie in [xs[q].x, xs[q + 1].x) */
+            double i0 = ceil((xs[q].x - x0) / cs - 0.5), i1 = ceil((xs[q + 1].x - x0) / cs - 0.5);
+            int a = i0 < 0 ? 0 : i0 > w ? w : (int)i0, b = i1 < 0 ? 0 : i1 > w ? w : (int)i1;
+            for (int i = a; i < b; i++) m[(size_t)j * w + i] = val;
+        }
+    }
+    free(xs);
+    return 0;
+}
+
+/* the zero line of D (w x h values at the cells' centres, not negative all round the border) as
+ * closed loops, by marching squares (a saddle split as its centre, the corners' mean, lies); each
+ * loop's points go to the curve fit and out as path data. A speck of a cell or two is left out. */
+static int put_zero_loops(gap *g, sbuf *sb, const double *D, int w, int h, double x0, double y0, double cs, double tol) {
+    size_t nh = (size_t)h * (w - 1), ne = nh + (size_t)(h - 1) * w;
+    int *link = malloc(sizeof(int) * 2 * ne);
+    uint8_t *seen = calloc(ne, 1), *pin = NULL;
+    pt *q = NULL;
+    int rc = -1, capq = 0, nq;
+    if (!link || !seen) goto out;
+    for (size_t e = 0; e < 2 * ne; e++) link[e] = -1;
+#define EH(i, j) ((size_t)(j) * (w - 1) + (size_t)(i))
+#define EV(i, j) (nh + (size_t)(j) * w + (size_t)(i))
+    for (int j = 0; j + 1 < h; j++)
+        for (int i = 0; i + 1 < w; i++) {
+            double a = D[(size_t)j * w + i], b = D[(size_t)j * w + i + 1], c = D[(size_t)(j + 1) * w + i + 1], d = D[(size_t)(j + 1) * w + i];
+            int code = (a < 0) | (b < 0) << 1 | (c < 0) << 2 | (d < 0) << 3;
+            if (!code || code == 15) continue;
+            size_t T = EH(i, j), Bm = EH(i, j + 1), L = EV(i, j), R = EV(i + 1, j);
+            size_t sg[4];
+            int ns = 0, mid = a + b + c + d < 0;
+            switch (code) {
+            case 1: case 14: sg[0] = L, sg[1] = T, ns = 2; break;
+            case 2: case 13: sg[0] = T, sg[1] = R, ns = 2; break;
+            case 3: case 12: sg[0] = L, sg[1] = R, ns = 2; break;
+            case 4: case 11: sg[0] = R, sg[1] = Bm, ns = 2; break;
+            case 6: case 9: sg[0] = T, sg[1] = Bm, ns = 2; break;
+            case 7: case 8: sg[0] = Bm, sg[1] = L, ns = 2; break;
+            case 5: /* a and c in */
+                if (mid) sg[0] = T, sg[1] = R, sg[2] = Bm, sg[3] = L;
+                else sg[0] = L, sg[1] = T, sg[2] = R, sg[3] = Bm;
+                ns = 4;
+                break;
+            case 10: /* b and d in */
+                if (mid) sg[0] = L, sg[1] = T, sg[2] = R, sg[3] = Bm;
+                else sg[0] = T, sg[1] = R, sg[2] = Bm, sg[3] = L;
+                ns = 4;
+                break;
+            }
+            for (int s = 0; s < ns; s += 2)
+                for (int z = 0; z < 2; z++) {
+                    size_t e = sg[s + z], o = sg[s + 1 - z];
+                    link[2 * e + (link[2 * e] >= 0)] = (int)o;
+                }
+        }
+    for (size_t e0 = 0; e0 < ne; e0++) {
+        if (link[2 * e0] < 0 || seen[e0]) continue;
+        nq = 0;
+        size_t cur = e0, prev = (size_t)-1;
+        for (;;) {
+            if (nq + 1 > capq) {
+                int nc = capq ? 2 * capq : 256;
+                pt *nqv = realloc(q, sizeof(pt) * (size_t)nc);
+                uint8_t *np = realloc(pin, (size_t)nc);
+                if (!nqv || !np) {
+                    q = nqv ? nqv : q, pin = np ? np : pin;
+                    goto out;
+                }
+                q = nqv, pin = np, capq = nc;
+            }
+            /* the crossing on edge cur */
+            int horiz = cur < nh;
+            size_t c0 = horiz ? cur : cur - nh;
+            int i = (int)(c0 % (size_t)(horiz ? w - 1 : w)), j = (int)(c0 / (size_t)(horiz ? w - 1 : w));
+            double va = D[(size_t)j * w + i], vb = horiz ? D[(size_t)j * w + i + 1] : D[(size_t)(j + 1) * w + i];
+            double t = va / (va - vb);
+            q[nq++] = P(x0 + (i + 0.5 + (horiz ? t : 0)) * cs, y0 + (j + 0.5 + (horiz ? 0 : t)) * cs);
+            seen[cur] = 1;
+            size_t nx = (size_t)link[2 * cur];
+            if (nx == prev || seen[nx]) nx = link[2 * cur + 1] >= 0 ? (size_t)link[2 * cur + 1] : nx;
+            if (seen[nx]) break;
+            prev = cur, cur = nx;
+        }
+        /* a speck of a cell or two is no tone */
+        double ar = 0;
+        for (int k = 0; k < nq; k++) ar += q[k].x * q[(k + 1) % nq].y - q[(k + 1) % nq].x * q[k].y;
+        if (nq < 4 || fabs(ar) < 4 * cs * cs) continue;
+        memset(pin, 0, (size_t)nq);
+        fit_points(q, pin, nq, 1, 0, tol, &g->bz);
+        if (!g->bz.n) continue;
+        sb_str(sb, "M");
+        put_pt(sb, g->bz.b[0].p[0]);
+        for (int k = 0; k < g->bz.n; k++) {
+            const bez *bz = &g->bz.b[k];
+            if (bz->line) {
+                sb_str(sb, "L");
+                put_pt(sb, bz->p[3]);
+            } else {
+                sb_str(sb, "C");
+                put_pt(sb, bz->p[1]);
+                sb_str(sb, " ");
+                put_pt(sb, bz->p[2]);
+                sb_str(sb, " ");
+                put_pt(sb, bz->p[3]);
+            }
+        }
+        sb_str(sb, "Z");
+    }
+#undef EH
+#undef EV
+    rc = 0;
+out:
+    free(link), free(seen), free(q), free(pin);
+    return rc;
+}
+
+/* whether a drawing's tones are under its lines, as the tracer draws pencil keys: it has a
+ * stroked line, and no filled shape without a line comes after one */
+static int tones_under_lines(const drawing *d) {
+    int lines = 0;
+    for (int s = 0; s < d->nsh; s++) {
+        const b1u_svg_shape *sh = &d->sh[s];
+        if (s == d->bg) continue;
+        if (sh->stroke) lines = 1;
+        else if (sh->fill && lines) return 0;
+    }
+    return lines;
+}
+
+static double ring_area(const pt *p, int n) {
+    double a = 0;
+    for (int i = 0; i < n; i++) a += pcross(p[i], p[(i + 1) % n]);
+    return fabs(a) / 2;
+}
+
+enum { TONE_LEVELS = 10 };
+
+typedef struct {
+    double lum;
+    int s;
+} tlum;
+
+/* lightest first; ties by shape */
+static int cmp_tlum(const void *x, const void *y) {
+    const tlum *a = x, *b = y;
+    if (a->lum != b->lum) return a->lum > b->lum ? -1 : 1;
+    return a->s - b->s;
+}
+
+/* the tones drawn as areas: which shapes, the levels of grey they are sorted into, and their
+ * rings with the vertices they ride. A filled shape with no line, in keys whose tones are under
+ * their lines, is a tone, drawn as an area, and so is every shape paired with it; unless a lid
+ * sweeps one of them (an iris the lid uncovers keeps its timing) or one is paired with a shape
+ * that is not a tone: then they all stay lines. The tones of both keys are sorted by lightness
+ * into up to TONE_LEVELS levels (k-means, weighted by area, from the quantiles), lightest first;
+ * g->areaA and areaB hold each shape's level + 1 (0: not drawn as an area). */
+static int tone_build(gap *g) {
+    drawing *A = g->A, *B = g->B;
+    const motion *M = &g->M;
+    int na = A->nsh, nb = B->nsh, ns = na + nb, rc = -1, nt = 0, k = 0;
+    int *par = malloc(sizeof(int) * (size_t)(ns + 1)), *idx = malloc(sizeof(int) * (size_t)(ns + 1)), *lv = malloc(sizeof(int) * (size_t)(ns + 1));
+    uint8_t *tone = calloc((size_t)ns + 1, 1), *keep = calloc((size_t)ns + 1, 1);
+    double *lum = calloc((size_t)ns + 1, sizeof(double)), *area = calloc((size_t)ns + 1, sizeof(double));
+    double ctr[TONE_LEVELS];
+    grid gr[2];
+    memset(gr, 0, sizeof gr);
+    g->areaA = calloc((size_t)na + 1, 1), g->areaB = calloc((size_t)nb + 1, 1);
+    if (!par || !idx || !lv || !tone || !keep || !lum || !area || !g->areaA || !g->areaB) goto done;
+    if (M->nv <= 0 || !tones_under_lines(A) || !tones_under_lines(B)) {
+        rc = 0;
+        goto done;
+    }
+    for (int s = 0; s < ns; s++) {
+        const drawing *d = s < na ? A : B;
+        int q = s < na ? s : s - na;
+        par[s] = s;
+        tone[s] = q != d->bg && d->sh[q].fill && !d->sh[q].stroke;
+    }
+    for (int i = 0; i < g->tv.n; i++) {
+        track *t = &g->tv.t[i];
+        int a = t->sa, b = t->sb >= 0 ? na + t->sb : -1;
+        int ta = a >= 0 && tone[a], tb = b >= 0 && tone[b];
+        if (!ta && !tb) continue;
+        int lid = t->lid;
+        if (!lid && t->kind != TK_PAIR) {
+            if (!t->rv && reveal_times(g, t)) goto done;
+            lid = t->nrv > 0;
+        }
+        if (lid || (t->kind == TK_PAIR && ta != tb)) {
+            if (a >= 0) keep[a] = 1;
+            if (b >= 0) keep[b] = 1;
+        }
+        if (t->kind == TK_PAIR && a >= 0 && b >= 0) { /* one group */
+            int ra = a, rb = b;
+            while (par[ra] != ra) ra = par[ra];
+            while (par[rb] != rb) rb = par[rb];
+            if (ra != rb) par[ra > rb ? ra : rb] = ra < rb ? ra : rb;
+        }
+    }
+    for (int s = 0; s < ns; s++) {
+        int r = s;
+        while (par[r] != r) r = par[r];
+        par[s] = r;
+        if (keep[s]) keep[r] = 1;
+    }
+    for (int s = 0; s < ns; s++) {
+        if (!tone[s] || keep[par[s]]) continue;
+        const drawing *d = s < na ? A : B;
+        int q = s < na ? s : s - na;
+        const float *c = d->sh[q].fill_rgba;
+        for (int r = d->sp0[q]; r < d->sp0[q + 1]; r++) area[s] += ring_area(d->sp[r].p, d->sp[r].n);
+        area[s] += 1e-6;
+        lum[s] = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        idx[nt++] = s;
+    }
+    if (!nt) {
+        rc = 0;
+        goto done;
+    }
+    /* the levels: from the area-weighted quantiles of lightness, moved to their members' means */
+    {
+        double wt = 0, lo = 1e300, hi = -1e300;
+        for (int i = 0; i < nt; i++) wt += area[idx[i]], lo = fmin(lo, lum[idx[i]]), hi = fmax(hi, lum[idx[i]]);
+        k = hi - lo < 1e-9 ? 1 : TONE_LEVELS < nt ? TONE_LEVELS : nt;
+        /* the shapes lightest first */
+        tlum *tl = malloc(sizeof(tlum) * (size_t)nt);
+        if (!tl) goto done;
+        for (int i = 0; i < nt; i++) tl[i].lum = lum[idx[i]], tl[i].s = idx[i];
+        qsort(tl, (size_t)nt, sizeof(tlum), cmp_tlum);
+        for (int i = 0; i < nt; i++) idx[i] = tl[i].s;
+        free(tl);
+        for (int j = 0, i = 0; j < k; j++) {
+            double want = wt * (j + 0.5) / k, cum = 0;
+            for (i = 0; i < nt - 1 && cum + area[idx[i]] < want; i++) cum += area[idx[i]];
+            ctr[j] = lum[idx[i]];
+        }
+        for (int it = 0; it < 30; it++) {
+            double sw[TONE_LEVELS], sl[TONE_LEVELS];
+            for (int j = 0; j < k; j++) sw[j] = sl[j] = 0;
+            for (int i = 0; i < nt; i++) {
+                int s = idx[i], bj = 0;
+                for (int j = 1; j < k; j++)
+                    if (fabs(lum[s] - ctr[j]) < fabs(lum[s] - ctr[bj])) bj = j;
+                lv[s] = bj, sw[bj] += area[s], sl[bj] += area[s] * lum[s];
+            }
+            for (int j = 0; j < k; j++)
+                if (sw[j] > 0) ctr[j] = sl[j] / sw[j];
+        }
+        /* lightest first (the centres keep the order they started in, but sort them), and only
+         * the levels some tone has */
+        for (int j = 1; j < k; j++)
+            for (int m = j; m > 0 && ctr[m] > ctr[m - 1]; m--) {
+                double tmp = ctr[m];
+                ctr[m] = ctr[m - 1], ctr[m - 1] = tmp;
+            }
+        int used[TONE_LEVELS], nk = 0;
+        for (int j = 0; j < k; j++) used[j] = -1;
+        for (int i = 0; i < nt; i++) {
+            int s = idx[i], bj = 0;
+            for (int j = 1; j < k; j++)
+                if (fabs(lum[s] - ctr[j]) < fabs(lum[s] - ctr[bj])) bj = j;
+            lv[s] = bj, used[bj] = 0;
+        }
+        for (int j = 0; j < k; j++)
+            if (!used[j]) used[j] = nk++;
+        for (int i = 0; i < nt; i++) lv[idx[i]] = used[lv[idx[i]]];
+        k = nk;
+    }
+    g->nlev = k;
+    g->tcol = calloc((size_t)k * 10, sizeof(double));
+    if (!g->tcol) goto done;
+    if (grid_build(&gr[0], M->va, M->nv, g->h) || grid_build(&gr[1], M->vb, M->nv, g->h)) goto done;
+    double e2 = g->h * g->h;
+    /* the rings, each key's in its drawing order */
+    for (int s = 0; s < ns; s++) {
+        if (!tone[s] || keep[par[s]]) continue;
+        int side = s >= na, q = side ? s - na : s;
+        const drawing *d = side ? B : A;
+        (side ? g->areaB : g->areaA)[q] = (uint8_t)(lv[s] + 1);
+        double *c = g->tcol + ((size_t)lv[s] * 2 + side) * 5;
+        for (int j = 0; j < 4; j++) c[j] += d->sh[q].fill_rgba[j] * area[s];
+        c[4] += area[s];
+        for (int r0 = d->sp0[q]; r0 < d->sp0[q + 1]; r0++) {
+            const subp *sp = &d->sp[r0];
+            int n = sp->n;
+            if (n >= 2 && sp->p[n - 1].x == sp->p[0].x && sp->p[n - 1].y == sp->p[0].y) n--;
+            if (n < 3) continue;
+            tring *nr = xgrow(g->tr, &g->captr, g->ntr + 1, sizeof(tring));
+            if (!nr) goto done;
+            g->tr = nr;
+            tring *r = &g->tr[g->ntr++];
+            memset(r, 0, sizeof *r);
+            r->side = side, r->shape = q, r->lev = lv[s], r->n = n;
+            r->p = malloc(sizeof(pt) * (size_t)n);
+            r->anc = malloc(sizeof(int) * (size_t)n * IB_K);
+            r->aw = malloc(sizeof(double) * (size_t)n * IB_K);
+            if (!r->p || !r->anc || !r->aw) goto done;
+            for (int i = 0; i < n; i++) {
+                r->p[i] = sp->p[i];
+                near_anchors(&gr[side], side ? M->vb : M->va, sp->p[i], e2, r->anc + (size_t)i * IB_K, r->aw + (size_t)i * IB_K);
+            }
+        }
+    }
+    rc = 0;
+done:
+    grid_free(&gr[0]), grid_free(&gr[1]);
+    free(par), free(idx), free(lv), free(tone), free(keep), free(lum), free(area);
+    return rc;
+}
+
+/* the k-th smallest of v[0..n) (k from 0), v reordered so that none before it is larger and none
+ * after it smaller: Hoare's selection about the median of three, in a fixed order */
+static double kth_smallest(double *v, long n, long k) {
+    long lo = 0, hi = n - 1;
+    while (lo < hi) {
+        double a = v[lo], b = v[lo + (hi - lo) / 2], c = v[hi];
+        double pv = a < b ? (b < c ? b : a < c ? c : a) : (a < c ? a : b < c ? c : b);
+        long i = lo, j = hi;
+        while (i <= j) {
+            while (v[i] < pv) i++;
+            while (v[j] > pv) j--;
+            if (i <= j) {
+                double tmp = v[i];
+                v[i++] = v[j], v[j--] = tmp;
+            }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else return v[k];
+    }
+    return v[k];
+}
+
+/* the tones at u (motion_eval done), as the section's opening says: each key's tones carried to
+ * u and laid on a grid of cells in their key's order (each cell taking the last tone over it);
+ * level by level, the blended signed distance, cut where each piece keeps its share of area;
+ * each piece of a level a path in its own colour. */
+static int put_tone_layer(gap *g, sbuf *sb, double u, double tol) {
+    const drawing *A = g->A, *B = g->B;
+    const motion *M = &g->M;
+    double uc = clampd(u, 0, 1);
+    int rc = -1, tot = 0, capr = 0, capb = 0;
+    pt *cp = NULL, **ring = NULL;
+    int *off = NULL, *rn = NULL, *vv = NULL, *Sh[2] = {NULL, NULL}, *lab = NULL, *qu = NULL, *ul = NULL, *cell = NULL, *pc = NULL;
+    uint8_t *mk = NULL, *mab = NULL;
+    double *plev = NULL;
+    int cappc = 0;
+    double *Dk[2] = {NULL, NULL}, *Dp = NULL, *T = NULL, *Sv = NULL, *f = NULL, *dd = NULL, *zz = NULL, *Db = NULL;
+    if (!g->ntr) return 0;
+    off = malloc(sizeof(int) * (size_t)(g->ntr + 1));
+    if (!off) goto out;
+    for (int r = 0; r < g->ntr; r++) off[r] = tot, tot += g->tr[r].n;
+    cp = malloc(sizeof(pt) * (size_t)(tot + 1));
+    if (!cp) goto out;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int r = 0; r < g->ntr; r++) {
+        const tring *t = &g->tr[r];
+        for (int i = 0; i < t->n; i++) {
+            pt p = ride(M, t->anc + (size_t)i * IB_K, t->aw + (size_t)i * IB_K, t->side ? M->vb : M->va, t->p[i], M->x);
+            cp[off[r] + i] = p;
+            x0 = fmin(x0, p.x), y0 = fmin(y0, p.y), x1 = fmax(x1, p.x), y1 = fmax(y1, p.y);
+        }
+    }
+    double cs = g->step;
+    while ((x1 - x0) * (y1 - y0) > 4e6 * cs * cs) cs *= 2;
+    double reach = 0.02 * A->diag; /* how far a key's tone is felt outside it */
+    int margin = 3 + (int)ceil(reach / cs);
+    x0 -= margin * cs, y0 -= margin * cs, x1 += margin * cs, y1 += margin * cs;
+    int w = (int)ceil((x1 - x0) / cs) + 1, h = (int)ceil((y1 - y0) / cs) + 1, mx = w > h ? w : h;
+    size_t n = (size_t)w * h;
+    Sh[0] = calloc(n, sizeof(int)), Sh[1] = calloc(n, sizeof(int)), lab = malloc(sizeof(int) * n), qu = malloc(sizeof(int) * n), mk = malloc(n);
+    ul = malloc(sizeof(int) * n), cell = malloc(sizeof(int) * n), mab = malloc(n);
+    Dk[0] = malloc(sizeof(double) * n), Dk[1] = malloc(sizeof(double) * n), Dp = malloc(sizeof(double) * n);
+    T = malloc(sizeof(double) * n), Sv = malloc(sizeof(double) * n);
+    f = malloc(sizeof(double) * (size_t)(mx + 1)), dd = malloc(sizeof(double) * (size_t)(mx + 1)), zz = malloc(sizeof(double) * (size_t)(mx + 2));
+    vv = malloc(sizeof(int) * (size_t)(mx + 1));
+    if (!Sh[0] || !Sh[1] || !lab || !qu || !mk || !ul || !cell || !mab || !Dk[0] || !Dk[1] || !Dp || !T || !Sv || !f || !dd || !zz || !vv) goto out;
+    /* each key's tones in its order, each shape by its own fill rule: the cell takes the shape */
+    for (int r = 0; r < g->ntr;) {
+        const tring *t = &g->tr[r];
+        int e = r + 1;
+        while (e < g->ntr && g->tr[e].side == t->side && g->tr[e].shape == t->shape) e++;
+        if (e - r > capr) {
+            pt **r2 = realloc(ring, sizeof(pt *) * (size_t)(e - r));
+            if (!r2) goto out;
+            ring = r2;
+            int *n2 = realloc(rn, sizeof(int) * (size_t)(e - r));
+            if (!n2) goto out;
+            rn = n2, capr = e - r;
+        }
+        int nr = 0;
+        for (int q = r; q < e; q++) ring[nr] = cp + off[q], rn[nr++] = g->tr[q].n;
+        const b1u_svg_shape *sh = t->side ? &B->sh[t->shape] : &A->sh[t->shape];
+        if (fill_shape(Sh[t->side], w, h, x0, y0, cs, ring, rn, nr, sh->evenodd, t->shape + 1)) goto out;
+        r = e;
+    }
+    for (size_t q = 0; q < n; q++) Dp[q] = -TBIG;
+    for (int lev = 0; lev < g->nlev; lev++) {
+        size_t cnt[2] = {0, 0};
+        for (int side = 0; side < 2; side++) {
+            const uint8_t *lv = side ? g->areaB : g->areaA;
+            const int *S = Sh[side];
+            for (size_t q = 0; q < n; q++) mk[q] = S[q] && lv[S[q] - 1] > lev, cnt[side] += mk[q];
+            if (!side)
+                for (size_t q = 0; q < n; q++) mab[q] = mk[q];
+            else
+                for (size_t q = 0; q < n; q++) mab[q] |= (uint8_t)(mk[q] << 1);
+            if (cnt[side]) sdf_mask(mk, w, h, cs, Dk[side], T, f, dd, vv, zz);
+            for (size_t q = 0; q < n; q++) Dk[side][q] = cnt[side] ? fmin(Dk[side][q], reach) : reach;
+        }
+        if (!cnt[0] && !cnt[1]) break; /* and none darker */
+        double *D = Dk[0];
+        for (size_t q = 0; q < n; q++) D[q] = D[q] * (1 - uc) + Dk[1][q] * uc;
+        /* the pieces of tone at this level in either key (cells side by side), each with the
+         * cells nearer it than any other's: in each, the line where its area is its keys' areas
+         * blended by u. A piece only one key has shrinks away (or grows) evenly, and none takes
+         * another's area. */
+        int npu = 0, uh = 0, ut = 0;
+        for (size_t q = 0; q < n; q++) ul[q] = -1;
+        for (size_t q0 = 0; q0 < n; q0++) {
+            if (!mab[q0] || ul[q0] >= 0) continue;
+            if (npu + 1 > cappc) {
+                int nc = cappc ? 2 * cappc : 64;
+                int *p2 = realloc(pc, sizeof(int) * 4 * (size_t)nc);
+                if (!p2) goto out;
+                pc = p2;
+                double *l2 = realloc(plev, sizeof(double) * (size_t)nc);
+                if (!l2) goto out;
+                plev = l2, cappc = nc;
+            }
+            int *c4 = pc + 4 * npu; /* cells of A, of B, territory, start */
+            c4[0] = c4[1] = c4[2] = c4[3] = 0;
+            int h0 = ut;
+            ul[q0] = npu, qu[ut++] = (int)q0;
+            while (h0 < ut) {
+                int q = qu[h0++], i = q % w, j = q / w;
+                c4[0] += mab[q] & 1, c4[1] += mab[q] >> 1;
+                int nb4[4] = {i > 0 ? q - 1 : -1, i + 1 < w ? q + 1 : -1, j > 0 ? q - w : -1, j + 1 < h ? q + w : -1};
+                for (int z = 0; z < 4; z++)
+                    if (nb4[z] >= 0 && mab[nb4[z]] && ul[nb4[z]] < 0) ul[nb4[z]] = npu, qu[ut++] = nb4[z];
+            }
+            npu++;
+        }
+        /* every other cell to the piece that reaches it first, the pieces growing a cell a step */
+        for (uh = 0; uh < ut; uh++) {
+            int q = qu[uh], i = q % w, j = q / w;
+            int nb4[4] = {i > 0 ? q - 1 : -1, i + 1 < w ? q + 1 : -1, j > 0 ? q - w : -1, j + 1 < h ? q + w : -1};
+            for (int z = 0; z < 4; z++)
+                if (nb4[z] >= 0 && ul[nb4[z]] < 0) ul[nb4[z]] = ul[q], qu[ut++] = nb4[z];
+        }
+        /* the cells of each piece's own, together */
+        for (size_t q = 0; q < n; q++) pc[4 * ul[q] + 2]++;
+        for (int c = 0, s = 0; c < npu; c++) pc[4 * c + 3] = s, s += pc[4 * c + 2];
+        for (size_t q = 0; q < n; q++) {
+            int c = ul[q];
+            cell[pc[4 * c + 3]++] = (int)q;
+        }
+        for (int c = 0, s = 0; c < npu; c++) pc[4 * c + 3] = s, s += pc[4 * c + 2];
+        for (int c = 0; c < npu; c++) {
+            int s0 = pc[4 * c + 3], m = pc[4 * c + 2];
+            long k = (long)floor(pc[4 * c] * (1 - uc) + pc[4 * c + 1] * uc + 0.5);
+            if (k <= 0 || k >= m) { /* none, or all */
+                plev[c] = k <= 0 ? -TBIG : TBIG;
+                continue;
+            }
+            for (int z = 0; z < m; z++) Sv[z] = D[cell[s0 + z]];
+            double lo = kth_smallest(Sv, m, k - 1), hi = TBIG;
+            for (int z = (int)k; z < m; z++) hi = fmin(hi, Sv[z]);
+            plev[c] = 0.5 * (lo + hi);
+        }
+        for (size_t q = 0; q < n; q++) {
+            double lv = plev[ul[q]];
+            D[q] = lv <= -TBIG ? fmax(cs, Dp[q]) : fmax(D[q] - lv, Dp[q]);
+        }
+        for (int i = 0; i < w; i++) D[i] = fmax(D[i], cs), D[(size_t)(h - 1) * w + i] = fmax(D[(size_t)(h - 1) * w + i], cs);
+        for (int j = 0; j < h; j++) D[(size_t)j * w] = fmax(D[(size_t)j * w], cs), D[(size_t)j * w + w - 1] = fmax(D[(size_t)j * w + w - 1], cs);
+        memcpy(Dp, D, sizeof(double) * n);
+        /* the pieces of the level (cells joined side by side), each in the colour under it */
+        for (size_t q = 0; q < n; q++) lab[q] = -1;
+        int npc = 0;
+        for (size_t q0 = 0; q0 < n; q0++) {
+            if (D[q0] >= 0 || lab[q0] >= 0) continue;
+            int qh = 0, qt = 0, bi0 = w, bj0 = h, bi1 = -1, bj1 = -1;
+            double cA[5] = {0, 0, 0, 0, 0}, cB[5] = {0, 0, 0, 0, 0};
+            lab[q0] = npc, qu[qt++] = (int)q0;
+            while (qh < qt) {
+                int q = qu[qh++], i = q % w, j = q / w;
+                bi0 = i < bi0 ? i : bi0, bi1 = i > bi1 ? i : bi1, bj0 = j < bj0 ? j : bj0, bj1 = j > bj1 ? j : bj1;
+                for (int side = 0; side < 2; side++) {
+                    int s = Sh[side][q];
+                    const uint8_t *lvs = side ? g->areaB : g->areaA;
+                    if (!s || lvs[s - 1] != lev + 1) continue;
+                    const float *c = (side ? B : A)->sh[s - 1].fill_rgba;
+                    double *acc = side ? cB : cA;
+                    for (int z = 0; z < 4; z++) acc[z] += c[z];
+                    acc[4] += 1;
+                }
+                int nb4[4] = {i > 0 ? q - 1 : -1, i + 1 < w ? q + 1 : -1, j > 0 ? q - w : -1, j + 1 < h ? q + w : -1};
+                for (int z = 0; z < 4; z++)
+                    if (nb4[z] >= 0 && D[nb4[z]] < 0 && lab[nb4[z]] < 0) lab[nb4[z]] = npc, qu[qt++] = nb4[z];
+            }
+            /* the piece alone on a grid round it (other pieces left out) */
+            int bw = bi1 - bi0 + 3, bh = bj1 - bj0 + 3;
+            if ((long)bw * bh > capb) {
+                free(Db);
+                capb = bw * bh;
+                Db = malloc(sizeof(double) * (size_t)capb);
+                if (!Db) goto out;
+            }
+            for (int j = 0; j < bh; j++)
+                for (int i = 0; i < bw; i++) {
+                    int gi = bi0 - 1 + i, gj = bj0 - 1 + j;
+                    double v = cs;
+                    if (gi >= 0 && gj >= 0 && gi < w && gj < h && i > 0 && j > 0 && i < bw - 1 && j < bh - 1) {
+                        size_t q = (size_t)gj * w + gi;
+                        v = lab[q] == npc ? D[q] : D[q] < 0 ? cs : fmax(D[q], 1e-9);
+                    } else if (gi >= 0 && gj >= 0 && gi < w && gj < h) {
+                        size_t q = (size_t)gj * w + gi;
+                        v = D[q] < 0 ? cs : fmax(D[q], 1e-9);
+                    }
+                    Db[(size_t)j * bw + i] = v;
+                }
+            npc++;
+            const double *la = g->tcol + (size_t)lev * 10, *lb = la + 5;
+            double ka[4], kb[4], fc[4];
+            for (int z = 0; z < 4; z++) {
+                /* each key's colour here: its tones of this level under the piece, else its level's */
+                double ma = la[4] > 0 ? la[z] / la[4] : lb[z] / lb[4], mb = lb[4] > 0 ? lb[z] / lb[4] : ma;
+                ka[z] = cA[4] > 0 ? cA[z] / cA[4] : cB[4] > 0 && la[4] <= 0 ? cB[z] / cB[4] : ma;
+                kb[z] = cB[4] > 0 ? cB[z] / cB[4] : cA[4] > 0 && lb[4] <= 0 ? cA[z] / cA[4] : mb;
+                fc[z] = ka[z] + (kb[z] - ka[z]) * uc;
+            }
+            sb_str(sb, "<path d=\"");
+            size_t mark = sb->n;
+            if (put_zero_loops(g, sb, Db, bw, bh, x0 + (bi0 - 1) * cs, y0 + (bj0 - 1) * cs, cs, fmax(tol, 0.5 * cs))) goto out;
+            if (sb->n == mark) { /* nothing: take the element back */
+                sb->n = mark - 9;
+                sb->p[sb->n] = 0;
+            } else {
+                sb_str(sb, "\"");
+                put_paint(sb, "fill", fc);
+                sb_str(sb, " fill-rule=\"evenodd\"/>\n");
+            }
+        }
+    }
+    rc = 0;
+out:
+    free(off), free(cp), free(ring), free(rn), free(vv), free(Sh[0]), free(Sh[1]), free(lab), free(qu), free(mk);
+    free(ul), free(cell), free(mab), free(pc), free(plev);
+    free(Dk[0]), free(Dk[1]), free(Dp), free(T), free(Sv), free(f), free(dd), free(zz), free(Db);
+    return rc;
+}
+
 /* the in-between at u as SVG text */
 static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const char *note, size_t *len) {
     motion_eval(&g->M, u, arcs, shift);
@@ -4534,9 +5215,14 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         put_paint(&sb, "fill", c);
         sb_str(&sb, "/>\n");
     }
+    if (put_tone_layer(g, &sb, u, tol)) {
+        free(sb.p);
+        return NULL;
+    }
     for (int oi = 0; oi < g->tv.n; oi++) {
         const track *t = &g->tv.t[g->order[oi]];
         int n = t->n;
+        if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) continue; /* in the tones above */
         const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sbs = t->sb >= 0 ? &B->sh[t->sb] : NULL;
         const b1u_svg_shape *base = sa ? sa : sbs;
         if (!base) continue;
