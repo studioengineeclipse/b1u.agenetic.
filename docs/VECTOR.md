@@ -240,6 +240,18 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
     a still outline: a face turning under hair that stays, where the nearest line would
     pull each feature onto the hair.
 
+  Where a region holds still beside one that moves, the smooth field mixes the two motions:
+  an eye that slides with the face under hair that holds still lands part way, on a strand
+  of the hair, and would pair with it. So each small region of the first key (its points
+  within one and a half line spacings of a middle, the middles a lattice half a region
+  apart) tries the other motions the field gives round it, within four spacings. Each is
+  refined by a few steps of shifting the region onto its nearest like lines of the other
+  key, and scored by the share of the region's points that then lie on a line of the other
+  key running their way. A region that one of them lays on the other key better than the
+  field does, by three tenths of its points or more, takes that shift. A line takes the
+  shifts only where most of it was voted to move, so the tip of a strand that reaches into
+  an eye's region stays with its strand.
+
 Each line of the first key is then paired with the line of the second it lands on, a run
 of points at a time. A line keeps to one partner: points that land on a neighbouring line
 (the top of an eye on the lid above it) are moved onto the line most of it lands on. The

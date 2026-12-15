@@ -1942,6 +1942,168 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
 }
 
 /* the lines of A and B not yet paired, paired by geometry into tracks */
+/* where the field holds a region still beside one that moves, it mixes the two motions: an eye
+ * that slides with the face under hair that holds still lands part way, on the hair, and pairs
+ * with a strand. So each region of A (its samples within IB_VOTE_R line spacings of a middle,
+ * one middle to each cell of a lattice half a region wide) tries the motions the field gives
+ * round it (within four spacings: the most common to three steps, none beside a commoner one,
+ * and the region's own median), each refined by a few steps of shifting the region onto its
+ * nearest like lines of B, and is scored by the share of its samples that then lie within two
+ * steps of a like line of B running their way. A region that one of them lays on B better than
+ * the field does, by IB_VOTE_GAIN of its samples or more, takes that shift; each sample takes the
+ * best such region that holds it, and a line takes the shifts only where most of it was voted to
+ * move (the tip of a strand that reaches into an eye's region stays with its strand). */
+#define IB_VOTE_R 1.5
+#define IB_VOTE_GAIN 0.3
+enum { VF_NC = 8 };
+static int cmp_bin2(const void *a, const void *b) {
+    const int *x = a, *y = b;
+    return x[0] != y[0] ? (x[0] < y[0] ? -1 : 1) : x[1] != y[1] ? (x[1] < y[1] ? -1 : 1) : 0;
+}
+static int vote_field(const sset *A, const sset *B, const grid *gb, const int *clsA, const int *clsB, double step, double h, pt *y,
+                      const pt *rot) {
+    int n = A->n;
+    if (n < 8 || B->n < 8) return 0;
+    double r1 = IB_VOTE_R * h, r2 = 4 * h, capd = 6 * step, inl = 2 * step, bin = 3 * step;
+    grid ga, gc;
+    memset(&ga, 0, sizeof ga);
+    memset(&gc, 0, sizeof gc);
+    int *R = malloc(sizeof(int) * (size_t)n), *bk = malloc(sizeof(int) * (size_t)n * 2), *ub = malloc(sizeof(int) * (size_t)n * 3);
+    int *cent = NULL;
+    unsigned char *own = malloc((size_t)n);
+    double *bs = malloc(sizeof(double) * (size_t)n), *mx = malloc(sizeof(double) * (size_t)n), *my = malloc(sizeof(double) * (size_t)n);
+    pt *bc = malloc(sizeof(pt) * (size_t)n);
+    int rc = -1, ncent = 0;
+    if (!R || !bk || !ub || !own || !bs || !mx || !my || !bc) goto done;
+    if (grid_build(&ga, A->p, n, h) || grid_build(&gc, A->p, n, 0.5 * r1)) goto done;
+    /* the regions' middles: in each cell of the lattice, the sample nearest the cell's middle
+     * (the lower on a tie) */
+    cent = malloc(sizeof(int) * ((size_t)gc.gw * gc.gh + 1));
+    if (!cent) goto done;
+    for (int cell = 0; cell < gc.gw * gc.gh; cell++) {
+        int bi = -1;
+        double bd = 1e300;
+        pt mid = P(gc.x0 + (cell % gc.gw + 0.5) * gc.cs, gc.y0 + (cell / gc.gw + 0.5) * gc.cs);
+        for (int e = gc.start[cell]; e < gc.start[cell + 1]; e++) {
+            int j = gc.idx[e];
+            double d = pd2(A->p[j], mid);
+            if (d < bd || (d == bd && j < bi)) bd = d, bi = j;
+        }
+        if (bi >= 0) cent[ncent++] = bi;
+    }
+    /* how well the field lays each sample on B */
+    for (int i = 0; i < n; i++) {
+        own[i] = grid_nn(gb, B->p, B->t, clsB, clsA[i], y[i], prot(A->t[i], rot[i].x, rot[i].y), inl, 0.7) >= 0;
+        bs[i] = -1;
+    }
+    int rr = (int)ceil(r2 / ga.cs);
+    for (int cc = 0; cc < ncent; cc++) {
+        int ci = cent[cc], nr = 0, nk = 0, no = 0;
+        pt c0 = A->p[ci];
+        int cx = grid_cell(&ga, c0.x, ga.x0, ga.gw), cy = grid_cell(&ga, c0.y, ga.y0, ga.gh);
+        for (int yy = cy - rr; yy <= cy + rr; yy++) {
+            if (yy < 0 || yy >= ga.gh) continue;
+            for (int xx = cx - rr; xx <= cx + rr; xx++) {
+                if (xx < 0 || xx >= ga.gw) continue;
+                int cell = yy * ga.gw + xx;
+                for (int e = ga.start[cell]; e < ga.start[cell + 1]; e++) {
+                    int j = ga.idx[e];
+                    double d = pd2(A->p[j], c0);
+                    if (d > r2 * r2) continue;
+                    pt dv = psub(y[j], A->p[j]);
+                    bk[2 * nk] = (int)floor(dv.x / bin + 0.5), bk[2 * nk + 1] = (int)floor(dv.y / bin + 0.5), nk++;
+                    if (d <= r1 * r1) R[nr++] = j, no += own[j];
+                }
+            }
+        }
+        if (nr < 8 || (double)no / nr >= 1 - IB_VOTE_GAIN) continue;
+        /* the motions round it: each bin with its count (sorted by x, then y), then the most
+         * common of those no commoner bin is beside (on a tie, the earlier), then the region's
+         * own median */
+        pt cand[VF_NC + 1];
+        int nc = 0, nu = 0;
+        qsort(bk, (size_t)nk, 2 * sizeof(int), cmp_bin2);
+        for (int a = 0; a < nk;) {
+            int b = a + 1;
+            while (b < nk && bk[2 * b] == bk[2 * a] && bk[2 * b + 1] == bk[2 * a + 1]) b++;
+            ub[3 * nu] = bk[2 * a], ub[3 * nu + 1] = bk[2 * a + 1], ub[3 * nu + 2] = b - a, nu++;
+            a = b;
+        }
+        {
+            int top[VF_NC], tc[VF_NC], nt = 0;
+            for (int a = 0; a < nu; a++) {
+                int cnt = ub[3 * a + 2], peak = 1, lo = a, hi = a;
+                while (lo > 0 && ub[3 * (lo - 1)] >= ub[3 * a] - 1) lo--;
+                while (hi + 1 < nu && ub[3 * (hi + 1)] <= ub[3 * a] + 1) hi++;
+                for (int b = lo; b <= hi && peak; b++)
+                    if (b != a && abs(ub[3 * b + 1] - ub[3 * a + 1]) <= 1 && (ub[3 * b + 2] > cnt || (ub[3 * b + 2] == cnt && b < a))) peak = 0;
+                if (!peak) continue;
+                int at = nt < VF_NC ? nt++ : -1;
+                if (at < 0) { /* in place of the rarest, when commoner */
+                    int r = 0;
+                    for (int z = 1; z < VF_NC; z++)
+                        if (tc[z] < tc[r]) r = z;
+                    if (cnt > tc[r]) at = r;
+                }
+                if (at >= 0) top[at] = a, tc[at] = cnt;
+            }
+            for (int z = 0; z < nt; z++) cand[nc++] = P(ub[3 * top[z]] * bin, ub[3 * top[z] + 1] * bin);
+        }
+        for (int z = 0; z < nr; z++) mx[z] = y[R[z]].x - A->p[R[z]].x, my[z] = y[R[z]].y - A->p[R[z]].y;
+        qsort(mx, (size_t)nr, sizeof(double), cmp_dbl);
+        qsort(my, (size_t)nr, sizeof(double), cmp_dbl);
+        cand[nc++] = P(mx[nr / 2], my[nr / 2]);
+        /* each refined by shifting the region onto its nearest like lines of B, until it settles;
+         * one that settles where an earlier one did scores the same */
+        pt tr = rot[ci], bestc = P(0, 0), seen[VF_NC + 1];
+        int best = -1, ns = 0;
+        for (int k = 0; k < nc; k++) {
+            pt c = cand[k];
+            for (int it = 0; it < 4; it++) {
+                double sx = 0, sy = 0;
+                int m = 0;
+                for (int z = 0; z < nr; z++) {
+                    int i = R[z];
+                    pt q = padd(A->p[i], c);
+                    int j = grid_nn(gb, B->p, B->t, clsB, clsA[i], q, prot(A->t[i], tr.x, tr.y), capd, 0.7);
+                    if (j < 0) continue;
+                    sx += B->p[j].x - q.x, sy += B->p[j].y - q.y, m++;
+                }
+                if (m < 3) break;
+                pt dc = P(sx / m, sy / m);
+                c = padd(c, dc);
+                if (dc.x * dc.x + dc.y * dc.y < 0.01 * step * step) break;
+            }
+            int dup = 0;
+            for (int z = 0; z < ns && !dup; z++) dup = pd2(seen[z], c) < 0.25 * step * step;
+            if (dup) continue;
+            seen[ns++] = c;
+            int sc = 0;
+            for (int z = 0; z < nr; z++) {
+                int i = R[z];
+                sc += grid_nn(gb, B->p, B->t, clsB, clsA[i], padd(A->p[i], c), prot(A->t[i], tr.x, tr.y), inl, 0.7) >= 0;
+            }
+            if (sc > best) best = sc, bestc = c;
+        }
+        double fs = (double)best / nr;
+        if (fs < (double)no / nr + IB_VOTE_GAIN) continue;
+        for (int z = 0; z < nr; z++)
+            if (fs > bs[R[z]]) bs[R[z]] = fs, bc[R[z]] = bestc;
+    }
+    for (int q = 0; q < A->nsub; q++) {
+        int o = A->s0[q], cnt = A->sn[q], m = 0;
+        for (int k = 0; k < cnt; k++) m += bs[o + k] >= 0;
+        if (2 * m <= cnt) continue;
+        for (int k = 0; k < cnt; k++)
+            if (bs[o + k] >= 0) y[o + k] = padd(A->p[o + k], bc[o + k]);
+    }
+    rc = 0;
+done:
+    free(R), free(bk), free(ub), free(cent), free(own), free(bs), free(mx), free(my), free(bc);
+    grid_free(&ga), grid_free(&gc);
+    return rc;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -1990,6 +2152,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         for (int i = 0; i < SA.n; i++) y[i] = SA.p[i], rot[i] = P(1, 0);
     if (grid_build(&gb, SB.p, SB.n, fmax(4 * step, diag / 200))) goto done;
     double rsnap = fmax(3 * step, 0.012 * diag);
+    if (SA.n && SB.n && vote_field(&SA, &SB, &gb, clsA, clsB, step, h, y, rot)) goto done;
     for (int i = 0; i < SA.n; i++) {
         snap[i] = SB.n ? grid_nn(&gb, SB.p, SB.t, clsB, clsA[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5) : -1;
         mt[i] = 0;
