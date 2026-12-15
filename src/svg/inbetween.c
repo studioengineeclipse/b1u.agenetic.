@@ -1191,6 +1191,52 @@ done:
     return rc;
 }
 
+/* how much a placement y bends A's shapes: about every few samples of A, the similarity that best
+ * takes its neighbours (those within r of it in A) to where y put them, by least squares, and the
+ * mean squared distance it leaves; averaged over the samples with four neighbours or more. A part
+ * carried whole costs nothing; a line slid along itself past its neighbours, or a part torn from
+ * the lines round it, costs. ga is a grid over A's samples. */
+static double bend(const sset *A, const grid *ga, const pt *y, double r) {
+    int n = A->n, stride = 1 + n / 4000, rc = (int)ceil(r / ga->cs), cnt = 0;
+    double tot = 0, r2 = r * r;
+    if (!ga->gw) return 0;
+    for (int i = 0; i < n; i += stride) {
+        pt c = A->p[i];
+        int cx = grid_cell(ga, c.x, ga->x0, ga->gw), cy = grid_cell(ga, c.y, ga->y0, ga->gh), m = 0;
+        double sax = 0, say = 0, sbx = 0, sby = 0;
+        /* the neighbours' means, then their spread about them */
+        for (int pass = 0; pass < 2; pass++) {
+            double ma = m ? sax / m : 0, mb = m ? say / m : 0, mc = m ? sbx / m : 0, md = m ? sby / m : 0;
+            double spp = 0, sre = 0, sim = 0, sqq = 0;
+            for (int yy = cy - rc; yy <= cy + rc; yy++) {
+                if (yy < 0 || yy >= ga->gh) continue;
+                for (int xx = cx - rc; xx <= cx + rc; xx++) {
+                    if (xx < 0 || xx >= ga->gw) continue;
+                    int cell = yy * ga->gw + xx;
+                    for (int e = ga->start[cell]; e < ga->start[cell + 1]; e++) {
+                        int j = ga->idx[e];
+                        if (pd2(A->p[j], c) > r2) continue;
+                        if (!pass) {
+                            sax += A->p[j].x, say += A->p[j].y, sbx += y[j].x, sby += y[j].y, m++;
+                            continue;
+                        }
+                        double px = A->p[j].x - ma, py = A->p[j].y - mb, qx = y[j].x - mc, qy = y[j].y - md;
+                        spp += px * px + py * py, sre += px * qx + py * qy, sim += px * qy - py * qx, sqq += qx * qx + qy * qy;
+                    }
+                }
+            }
+            if (!pass) {
+                if (m < 4) break;
+                continue;
+            }
+            /* q = c p by least squares over complex c leaves sum |q|^2 - |sum conj(p) q|^2 / sum |p|^2 */
+            double res = spp > 1e-12 ? sqq - (sre * sre + sim * sim) / spp : sqq;
+            tot += fmax(res, 0) / m, cnt++;
+        }
+    }
+    return cnt ? tot / cnt : 0;
+}
+
 static int register_sets(const sset *A, const sset *B, double diag, double step, double h, simil *gs, pt *y, pt *rot) {
     grid gb, ga;
     memset(&ga, 0, sizeof ga);
@@ -1533,7 +1579,10 @@ static int register_sets(const sset *A, const sset *B, double diag, double step,
      * its joint); from the whole's similarity alone (a drawing redrawn a little differently all
      * over, where its dense lines would let the pieces lie on the wrong neighbours); and from
      * the whole's similarity and the blocks' flow (a face that slides across a turning head).
-     * The one that lays A on B best both ways is kept; on a tie the whole's, then the flow's. */
+     * Each is judged by how well it lays A on B both ways, plus half how much it bends A's shapes
+     * (within 3% of the diagonal): the flow and the pieces fit closer than the whole by bending
+     * more, and on traced keys that bending is a line sliding along itself or a feature carried
+     * onto the wrong part of the face. The lowest is kept; on a tie the whole's, then the flow's. */
     for (int i = 0; i < n; i++) {
         const simil *Tp = npc ? &T[pid[i]] : &s;
         double m = sqrt(Tp->lr * Tp->lr + Tp->li * Tp->li);
@@ -1562,6 +1611,9 @@ static int register_sets(const sset *A, const sset *B, double diag, double step,
         for (int i = 0; i < n; i++) y0[i] = padd(y0[i], dv[i]);
         refine_field(A, B, &gb, diag, step, y0, rb, yc, rx, ry, fx, fy, ox, oy, w, dd);
         f3 = both_ways(A, B, &gb, yc, diag, step);
+        double rbend = 0.03 * diag;
+        f1 += 0.5 * bend(A, &ga, y, rbend), f3 += 0.5 * bend(A, &ga, yc, rbend);
+        if (npc > 1) f2 += 0.5 * bend(A, &ga, yb, rbend);
         const pt *pick = NULL;
         double fb = f1;
         if (f3 <= fb) fb = f3, pick = yc;

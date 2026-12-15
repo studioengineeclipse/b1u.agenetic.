@@ -227,7 +227,9 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
 - otherwise by geometry. The first key is registered onto the second. A similarity for the
   whole drawing comes first, kept only if it fits better than no move. Then three
   placements are tried, each finished by a smooth displacement field refined coarse to
-  fine. The one that lays the two keys on each other best, both ways, is kept:
+  fine. Each is scored by how well it lays the two keys on each other, both ways, plus
+  half how much it bends the drawing; the lowest score is kept (the bend is explained
+  below the list):
   - the pieces of line, each placed by its own similarity. Placing starts from what has
     not moved. Each piece joined to a placed one is turned about the point where they
     meet, by the turn that lays it best on the other key (searched all round), and then
@@ -239,6 +241,32 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
     correlation, coarse to fine, and the flow is smoothed. This follows what moves inside
     a still outline: a face turning under hair that stays, where the nearest line would
     pull each feature onto the hair.
+
+  **The bend.** Around every few points of the first key, the similarity that best carries
+  its neighbours (within 3% of the diagonal) to where the placement put them is fitted by
+  least squares. The bend is the mean squared distance that fit leaves. A part carried
+  whole costs nothing. A line slid along itself past its neighbours costs, and so does a
+  feature torn from the lines round it.
+
+  Without the bend, the flow won on traced pencil keys because it fits closest. It fits
+  closest by sliding lines along themselves. In a blink with a head turn, it carried the
+  shut eye's fold onto the cheek and slid the jaw line 25 px down itself.
+
+  Measured on five consecutive key triplets of a reference clip, with the first and last
+  keys in-betweened and the middle drawing scored against the animator's own frame. With
+  the bend, the whole drawing's placement was kept on all five:
+
+  | | without the bend | with the bend |
+  |---|---|---|
+  | F-score at 2 px (summed over 5) | 3.224 | 3.235 |
+  | F-score at 4 px (summed) | 4.279 | 4.308 |
+  | chamfer distance (summed, px) | 10.44 | 10.38 |
+  | blink: left eye / right eye / nose (F at 2 px) | .461 / .502 / .401 | .607 / .602 / .721 |
+  | lines crossing in the in-betweens: blink / turn | 169 / 200 | 144 / 191 |
+
+  The flow is still kept where it fits far better without bending much. The synthetic face
+  that turns under still bangs is one: its flow fits to 0.09 against the whole's 15.3, and
+  bends about as little.
 
   Where a region holds still beside one that moves, the smooth field mixes the two motions:
   an eye that slides with the face under hair that holds still lands part way, on a strand
@@ -425,6 +453,9 @@ turns, so the same keys give the same bytes on every machine.
   corners stay while its middle moves. A lid drawn as light as the rest, or one folded so
   that its whole line shifts, pairs as any other line. On the traced pencil keys measured so
   far, the eyes do not pass these tests, and their in-betweens are as before.
+- On the reference blink with a head turn, the bend keeps the face in one piece, but the
+  middle drawing is still not the animator's. The far eye and the nose still cross each
+  other on the way, and the opening eye shows more of its iris than the animator's frame.
 - Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
   opens), the whole iris follows the pupil, but the field that carries the face takes part
   of that move onto the still lines beside it: the lower lid slides along itself, and its
