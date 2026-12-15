@@ -3964,6 +3964,110 @@ static void ib_poly(char *o, size_t cap, size_t *L, const double *xy, int n, int
     *L += (size_t)snprintf(o + *L, cap - *L, "%s\" %s/>\n", closed ? "Z" : "", paint);
 }
 
+/* an eye key's lid, centred on cx: its corners at (cx -+ 24, 150), its top `apex` over cx */
+static double ib_lid_y(double cx, double apex, double x) {
+    double t = (x - cx) / 24;
+    return 150 - (150 - apex) * (1 - t * t);
+}
+
+/* the part of the closed polygon xy (n points, at most 64) on or below the lid, closed along it;
+ * returns how many points went to out */
+static int ib_clip_below(const double *xy, int n, double cx, double apex, double *out) {
+    double p[2 * 128];
+    int kind[128], m = 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        double ax = xy[2 * i], ay = xy[2 * i + 1], bx = xy[2 * ((i + 1) % n)], by = xy[2 * ((i + 1) % n) + 1];
+        int ain = ay >= ib_lid_y(cx, apex, ax), bin = by >= ib_lid_y(cx, apex, bx);
+        if (ain) p[2 * m] = ax, p[2 * m + 1] = ay, kind[m++] = 0;
+        if (ain != bin) { /* where the edge crosses the lid, found by halving */
+            double lo = 0, hi = 1;
+            for (int it = 0; it < 50; it++) {
+                double t = (lo + hi) / 2, x = ax + (bx - ax) * t;
+                if ((ay + (by - ay) * t >= ib_lid_y(cx, apex, x)) == ain) lo = t;
+                else hi = t;
+            }
+            double x = ax + (bx - ax) * lo;
+            p[2 * m] = x, p[2 * m + 1] = ib_lid_y(cx, apex, x), kind[m++] = ain ? 1 : 2; /* 1: goes in under the lid, 2: comes out */
+        }
+    }
+    for (int i = 0; i < m; i++) {
+        out[2 * k] = p[2 * i], out[2 * k + 1] = p[2 * i + 1], k++;
+        if (kind[i] != 1) continue;
+        int j = (i + 1) % m;
+        while (kind[j] != 2) j = (j + 1) % m;
+        for (int t = 1; t < 12; t++) { /* along the lid to where it comes out */
+            double x = p[2 * i] + (p[2 * j] - p[2 * i]) * t / 12;
+            out[2 * k] = x, out[2 * k + 1] = ib_lid_y(cx, apex, x), k++;
+        }
+    }
+    return k;
+}
+
+/* a key of two eyes on a face that holds still, as an animator draws one. state 0: shut (a heavy
+ * line curving down between the corners, a short lash). 1: open (a heavy lid 20 high from corner
+ * to corner, a lash, a light lower lid, an iris and a pupil). 2: half open (the lid 9 high; under
+ * it, drawn first, the iris cut along the lid, and the pupil, which the lid just clears) */
+static char *ib_eye_key(int state) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 64], cut[2 * 128];
+    L += (size_t)snprintf(o + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                          "<rect width=\"100%%\" height=\"100%%\" fill=\"#fdfdfe\"/>\n");
+    const char *light = "fill=\"none\" stroke=\"#8a8890\" stroke-width=\"1.5\"", *heavy = "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"3\"";
+    const char *iris = "fill=\"#d9dcef\" stroke=\"#6a6870\" stroke-width=\"1.5\"", *pupil = "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"";
+    for (int i = 0; i <= 40; i++) {
+        double a = (200 + 140.0 * i / 40) * M_PI / 180;
+        xy[2 * i] = 200 + 120 * cos(a), xy[2 * i + 1] = 150 + 135 * sin(a);
+    }
+    ib_poly(o, cap, &L, xy, 41, 0, light);
+    static const double jaw[] = {82, 120, 88, 190, 120, 250, 200, 290, 280, 250, 312, 190, 318, 120};
+    ib_poly(o, cap, &L, jaw, 7, 0, light);
+    for (int k = 0; k < 5; k++) {
+        static const double bx[6] = {110, 150, 185, 215, 250, 290};
+        double s[6] = {bx[k], 40, (bx[k] + bx[k + 1]) / 2 + 6, 90, bx[k + 1] - 4, 112};
+        ib_poly(o, cap, &L, s, 3, 0, light);
+    }
+    static const double brows[] = {135, 108, 155, 101, 178, 104, 222, 104, 245, 101, 265, 108}, nose[] = {200, 165, 196, 190, 204, 192},
+                        mouth[] = {185, 230, 200, 233, 215, 230};
+    ib_poly(o, cap, &L, brows, 3, 0, light), ib_poly(o, cap, &L, brows + 6, 3, 0, light);
+    ib_poly(o, cap, &L, nose, 3, 0, light), ib_poly(o, cap, &L, mouth, 3, 0, light);
+    for (int e = 0; e < 2; e++) {
+        double cx = e ? 245 : 155, side = e ? 1 : -1, apex = state == 1 ? 130 : 141, ix = cx + 2 * side;
+        if (state == 2) {
+            for (int i = 0; i < 48; i++) xy[2 * i] = ix + 9 * cos(i * M_PI / 24), xy[2 * i + 1] = 145 + 12 * sin(i * M_PI / 24);
+            ib_poly(o, cap, &L, cut, ib_clip_below(xy, 48, cx, apex, cut), 1, iris);
+            for (int i = 0; i < 20; i++) xy[2 * i] = ix + 4 * cos(i * M_PI / 10), xy[2 * i + 1] = 147 + 5.5 * sin(i * M_PI / 10);
+            ib_poly(o, cap, &L, xy, 20, 1, pupil);
+        }
+        int nl = 25;
+        for (int i = 0; i < nl; i++) {
+            if (state) /* open or half open: a lid from corner to corner */
+                xy[2 * i] = cx - 24 + 2.0 * i, xy[2 * i + 1] = ib_lid_y(cx, apex, xy[2 * i]);
+            else { /* shut: a line curving down between the corners */
+                double a = (20 + 140.0 * i / 24) * M_PI / 180;
+                xy[2 * i] = cx + 22 * cos(a), xy[2 * i + 1] = 147 + 7 * sin(a);
+            }
+        }
+        ib_poly(o, cap, &L, xy, nl, 0, heavy);
+        int end = (state ? side > 0 : side < 0) ? nl - 1 : 0;
+        double lash[4] = {xy[2 * end], xy[2 * end + 1], xy[2 * end] + (state ? 8 : 7) * side, xy[2 * end + 1] - (state ? 8 : 4)};
+        ib_poly(o, cap, &L, lash, 2, 0, "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"2.6\"");
+        if (!state) continue;
+        for (int i = 0; i <= 12; i++) {
+            double a = (30 + 10.0 * i) * M_PI / 180;
+            xy[2 * i] = cx + 16 * cos(a), xy[2 * i + 1] = 150 + 6 * sin(a);
+        }
+        ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
+        if (state != 1) continue;
+        for (int i = 0; i < 48; i++) xy[2 * i] = ix + 9 * cos(i * M_PI / 24), xy[2 * i + 1] = 145 + 12 * sin(i * M_PI / 24);
+        ib_poly(o, cap, &L, xy, 48, 1, iris);
+        for (int i = 0; i < 20; i++) xy[2 * i] = ix + 4 * cos(i * M_PI / 10), xy[2 * i + 1] = 147 + 5.5 * sin(i * M_PI / 10);
+        ib_poly(o, cap, &L, xy, 20, 1, pupil);
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 static char *ib_read(const char *path, size_t *n) {
     uint8_t *t = b1u_read_file(path, n);
     return (char *)t;
@@ -4328,77 +4432,31 @@ static void test_inbetween(void) {
      * arching up over an iris and a pupil, a light lower lid) on a face that holds still. The lid
      * comes up over the eye a share of the way at a time, flattening, and what it uncovers shows
      * below it: at u = 0.25 the top of the lid is a quarter of the way up and less of the iris
-     * shows than at 0.5, where it is half way. Shutting, the lid comes down over the iris. */
+     * shows than at 0.5, where it is half way. Shutting, the lid comes down over the iris. Close
+     * to either key too: a corner of the lid that hardly moves must not time the iris under the
+     * lid's middle, which would show a scrap of it over the lid. And through a key drawn half
+     * open, its iris cut along the lid: from the shut key that iris is uncovered, its cut edge
+     * staying under the lid; on to the open key (and back) the iris is the open key's, whole,
+     * uncovered (or covered) by the lid, not the cut one stretched into it: its outline stays on
+     * the iris's ellipse, and the pupil stays over it. */
     {
-        char *key[2];
-        for (int q = 0; q < 2; q++) {
-            size_t cap = 64000, L = 0;
-            char *o2 = malloc(cap);
-            double xy[2 * 64];
-            L += (size_t)snprintf(o2 + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
-                                                   "<rect width=\"100%%\" height=\"100%%\" fill=\"#fdfdfe\"/>\n");
-            const char *light = "fill=\"none\" stroke=\"#8a8890\" stroke-width=\"1.5\"", *heavy = "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"3\"";
-            for (int i = 0; i <= 40; i++) {
-                double a = (200 + 140.0 * i / 40) * M_PI / 180;
-                xy[2 * i] = 200 + 120 * cos(a), xy[2 * i + 1] = 150 + 135 * sin(a);
-            }
-            ib_poly(o2, cap, &L, xy, 41, 0, light);
-            static const double jaw[] = {82, 120, 88, 190, 120, 250, 200, 290, 280, 250, 312, 190, 318, 120};
-            ib_poly(o2, cap, &L, jaw, 7, 0, light);
-            for (int k = 0; k < 5; k++) {
-                static const double bx[6] = {110, 150, 185, 215, 250, 290};
-                double s[6] = {bx[k], 40, (bx[k] + bx[k + 1]) / 2 + 6, 90, bx[k + 1] - 4, 112};
-                ib_poly(o2, cap, &L, s, 3, 0, light);
-            }
-            static const double brows[] = {135, 108, 155, 101, 178, 104, 222, 104, 245, 101, 265, 108}, nose[] = {200, 165, 196, 190, 204, 192},
-                                mouth[] = {185, 230, 200, 233, 215, 230};
-            ib_poly(o2, cap, &L, brows, 3, 0, light), ib_poly(o2, cap, &L, brows + 6, 3, 0, light);
-            ib_poly(o2, cap, &L, nose, 3, 0, light), ib_poly(o2, cap, &L, mouth, 3, 0, light);
-            for (int e = 0; e < 2; e++) {
-                double cx = e ? 245 : 155, side = e ? 1 : -1;
-                int nl = 25;
-                for (int i = 0; i < nl; i++) {
-                    if (q) /* open: a lid from corner to corner, 20 high */
-                        xy[2 * i] = cx - 24 + 2.0 * i, xy[2 * i + 1] = 150 - 20 * (1 - (i / 12.0 - 1) * (i / 12.0 - 1));
-                    else { /* shut: a line curving down between the corners */
-                        double a = (20 + 140.0 * i / 24) * M_PI / 180;
-                        xy[2 * i] = cx + 22 * cos(a), xy[2 * i + 1] = 147 + 7 * sin(a);
-                    }
-                }
-                ib_poly(o2, cap, &L, xy, nl, 0, heavy);
-                int end = (q ? side > 0 : side < 0) ? nl - 1 : 0;
-                double lash[4] = {xy[2 * end], xy[2 * end + 1], xy[2 * end] + (q ? 8 : 7) * side, xy[2 * end + 1] - (q ? 8 : 4)};
-                ib_poly(o2, cap, &L, lash, 2, 0, "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"2.6\"");
-                if (!q) continue;
-                for (int i = 0; i <= 12; i++) {
-                    double a = (30 + 10.0 * i) * M_PI / 180;
-                    xy[2 * i] = cx + 16 * cos(a), xy[2 * i + 1] = 150 + 6 * sin(a);
-                }
-                ib_poly(o2, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
-                for (int i = 0; i < 48; i++) xy[2 * i] = cx + 2 * side + 9 * cos(i * M_PI / 24), xy[2 * i + 1] = 145 + 12 * sin(i * M_PI / 24);
-                ib_poly(o2, cap, &L, xy, 48, 1, "fill=\"#d9dcef\" stroke=\"#6a6870\" stroke-width=\"1.5\"");
-                for (int i = 0; i < 20; i++) xy[2 * i] = cx + 2 * side + 4 * cos(i * M_PI / 10), xy[2 * i + 1] = 147 + 5.5 * sin(i * M_PI / 10);
-                ib_poly(o2, cap, &L, xy, 20, 1, "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"");
-            }
-            snprintf(o2 + L, cap - L, "</svg>\n");
-            key[q] = o2;
-        }
+        char *key[3] = {ib_eye_key(0), ib_eye_key(1), ib_eye_key(2)};
         b1u_ib_opts so = o;
         so.match = B1U_IB_MATCH_SHAPE;
         so.ease = B1U_IB_EVEN;
-        /* and close to either key too: a corner of the lid that hardly moves must not time the
-         * iris under the lid's middle, which would show a scrap of it above the lid */
         static const struct {
-            int open; /* 1: shut to open */
+            int ka, kb; /* the keys: 0 shut, 1 open, 2 half open */
             float u;
-            double lid; /* where the top of the lid is: 154 - 24 u opening, 130 + 24 u shutting */
-        } cs[5] = {{1, 0.25f, 148}, {1, 0.5f, 142}, {0, 0.5f, 142}, {1, 0.04f, 153.04}, {0, 0.96f, 153.04}};
-        double iris_top[5] = {0, 0, 0, 0, 0};
-        for (int c = 0; c < 5; c++) {
-            const char *ka = key[cs[c].open ? 0 : 1], *kb = key[cs[c].open ? 1 : 0];
+            double lid; /* where the top of the lid is: 154 shut, 141 half open, 130 open, blended */
+        } cs[8] = {{0, 1, 0.25f, 148}, {0, 1, 0.5f, 142}, {1, 0, 0.5f, 142}, {0, 1, 0.04f, 153.04}, {1, 0, 0.96f, 153.04},
+                   {0, 2, 0.5f, 147.5}, {2, 1, 0.5f, 135.5}, {1, 2, 0.5f, 135.5}};
+        static const char *kname[3] = {"shut", "open", "half-open"};
+        double iris_top[8];
+        for (int c = 0; c < 8; c++) {
+            const char *ka = key[cs[c].ka], *kb = key[cs[c].kb];
             char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, cs[c].u, &len, &st, err, sizeof err);
-            double lid = 1e9, lidlen = 0, ib[4] = {1e9, 1e9, -1e9, -1e9}, above = -1e9;
-            int niris = 0, nlid = 0;
+            double lid = 1e9, lidlen = 0, ib[4] = {1e9, 1e9, -1e9, -1e9}, above = -1e9, off = 0;
+            int niris = 0, nlid = 0, nrim = 0, last_iris = -1, first_pupil = -1;
             static double lxy[2 * 4096], cxy[2 * 4096];
             b1u_svg *s = mid ? b1u_svg_parse(mid, len, err, sizeof err) : NULL;
             if (s) {
@@ -4414,11 +4472,12 @@ static void test_inbetween(void) {
                         if (m.len > lidlen) lidlen = m.len, lid = bx[5], nlid = ib_points(&sh[i], lxy, 4096);
                     }
                     if (sh[i].fill && fabs(sh[i].fill_rgba[2] - 0xef / 255.0) < 0.02 && fabs(sh[i].fill_rgba[0] - 0xd9 / 255.0) < 0.02) {
-                        niris++;
+                        niris++, last_iris = i;
                         ib[0] = fmin(ib[0], bx[0]), ib[1] = fmin(ib[1], bx[1]), ib[2] = fmax(ib[2], bx[2]), ib[3] = fmax(ib[3], bx[3]);
                     }
                 }
-                /* how far any of the iris, its outline or the pupil lies over the lid's top edge */
+                /* how far any of the iris, its outline or the pupil lies over the lid's top edge;
+                 * and how far the iris's outline is off its ellipse (centre (153, 145), 9 by 12) */
                 for (int i = 0; i < ns; i++) {
                     double bx[6];
                     ib_extent(&sh[i], bx, 150, 160);
@@ -4426,6 +4485,7 @@ static void test_inbetween(void) {
                     int iris = sh[i].fill && fabs(sh[i].fill_rgba[0] - 0xd9 / 255.0) < 0.02 && fabs(sh[i].fill_rgba[2] - 0xef / 255.0) < 0.02;
                     int rim = sh[i].stroke && fabs(sh[i].stroke_rgba[0] - 0x6a / 255.0) < 0.02 && fabs(sh[i].stroke_rgba[2] - 0x70 / 255.0) < 0.02;
                     int pupil = sh[i].fill && sh[i].fill_rgba[0] < 0.15 && sh[i].fill_rgba[2] < 0.17;
+                    if (pupil && first_pupil < 0) first_pupil = i;
                     if (!iris && !rim && !pupil) continue;
                     int nc = ib_points(&sh[i], cxy, 4096);
                     for (int k = 0; k < nc; k++) {
@@ -4433,20 +4493,24 @@ static void test_inbetween(void) {
                         for (int j = 0; j < nlid; j++)
                             if (fabs(lxy[2 * j] - cxy[2 * k]) < 0.6) top = fmin(top, lxy[2 * j + 1]);
                         if (top < 1e8) above = fmax(above, top - 1.5 - cxy[2 * k + 1]);
+                        if (rim) off = fmax(off, 9 * fabs(hypot((cxy[2 * k] - 153) / 9, (cxy[2 * k + 1] - 145) / 12) - 1)), nrim++;
                     }
                 }
                 b1u_svg_shapes_free(sh, ns);
                 b1u_svg_free(s);
             }
             iris_top[c] = ib[1];
-            CHECK(mid && fabs(lid - cs[c].lid) < 1.5, "an eye %s, at u = %.2f: the top of its lid at y %.1f (%.0f: that share of the way)",
-                  cs[c].open ? "opening" : "shutting", cs[c].u, lid, cs[c].lid);
+            CHECK(mid && fabs(lid - cs[c].lid) < 1.5, "an eye from %s to %s, at u = %.2f: the top of its lid at y %.1f (%.1f: that share of the way)",
+                  kname[cs[c].ka], kname[cs[c].kb], cs[c].u, lid, cs[c].lid);
             CHECK(niris >= 1 && ib[1] >= lid - 1.0 && ib[3] > 155, "and the iris shows below the lid, cut by it: from y %.1f to %.1f (%d pieces)", ib[1], ib[3], niris);
             CHECK(nlid > 0 && above <= 0.3, "and nothing of it shows over the lid: at most %.2f over its top edge", above);
+            if (cs[c].ka && cs[c].kb)
+                CHECK(nrim > 0 && off < 0.6 && first_pupil > last_iris, "and the iris is one ellipse the lid cuts: its outline %.2f off it at most, the pupil %s it", off,
+                      first_pupil > last_iris ? "over" : "under");
             free(mid);
         }
         CHECK(iris_top[0] > iris_top[1] + 3, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
-        free(key[0]), free(key[1]);
+        free(key[0]), free(key[1]), free(key[2]);
     }
     rm_tree(dir);
     free(A), free(B);

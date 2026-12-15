@@ -377,6 +377,7 @@ typedef struct {
     int *anc;
     double *aw;
     unsigned char lid; /* a pair of lids (an eye that opens or shuts), paired along the eye */
+    int ord;           /* drawn where this shape of A is (a whole line drawn for the cut one of A), or -1 */
     double *rv;        /* a line one key has: per sample, when a lid sweeping over it uncovers it
                         * (appearing) or covers it (going), or -2 where none does */
     int nrv;
@@ -402,6 +403,7 @@ static track *tv_add(trackv *v) {
     track *t = &v->t[v->n++];
     memset(t, 0, sizeof *t);
     t->sa = t->sb = -1;
+    t->ord = -1;
     return t;
 }
 
@@ -2500,6 +2502,146 @@ done:
     return rc;
 }
 
+/* the lines a lid cuts. An animator draws what a lid covers cut off along it: a half-open eye's
+ * iris is its lower part, closed along the lid. Between that key and one where the iris shows
+ * whole, the in-between is the whole iris uncovered (or covered) by the lid as it moves, not the
+ * cut shape stretched into the whole one. A line is cut when a run of it at least a line
+ * spacing long (h), but not all of it, lies along its key's lid: within half the lid's width and
+ * a sample spacing of its middle. A cut line and the line of the other key that most of its
+ * uncut samples land on, carried by the field, are one line drawn twice when the smaller one's
+ * uncut samples lie on the larger, carried, within two sample spacings or a quarter of the
+ * snapping reach (whichever is more), nine in ten of them. Then the larger (the uncut one, or the one less cut)
+ * alone is drawn, as a line only its key has, and the lid's sweep uncovers or covers it
+ * (reveal_times). The smaller is dropped: A's makes no track (dropA), and the whole line of B is
+ * drawn where it was among A's shapes (ordB), so what A draws over it stays over it; B's is
+ * taken as reached. Returns -1 when out of memory. */
+static int cut_lines(const drawing *A, const drawing *B, const sset *SA, const sset *SB, int *clsA, int *clsB, double step, double h,
+                     double rsnap, const pt *y, const grid *gb, unsigned char *cov, unsigned char *dropA, int *ordB) {
+    int nla = 0, nlb = 0, rc = -1;
+    for (int i = 0; i < SA->n; i++) nla += clsA[i] == -2;
+    for (int j = 0; j < SB->n; j++) nlb += clsB[j] == -3;
+    if (!nla || !nlb) return 0;
+    int *la = malloc(sizeof(int) * (size_t)nla), *lb = malloc(sizeof(int) * (size_t)nlb), *nb = malloc(sizeof(int) * (size_t)(SA->n + 1));
+    unsigned char *nearA = calloc((size_t)SA->n + 1, 1), *nearB = calloc((size_t)SB->n + 1, 1);
+    unsigned char *cutA = calloc((size_t)SA->nsub + 1, 1), *cutB = calloc((size_t)SB->nsub + 1, 1), *usedB = calloc((size_t)SB->nsub + 1, 1);
+    int *vote = calloc((size_t)SB->nsub + 1, sizeof(int));
+    if (!la || !lb || !nb || !nearA || !nearB || !cutA || !cutB || !usedB || !vote) goto done;
+    nla = nlb = 0;
+    double lwA = 0, lwB = 0;
+    for (int i = 0; i < SA->n; i++)
+        if (clsA[i] == -2) la[nla++] = i, lwA = fmax(lwA, A->sh[A->sp[SA->sub[i]].shape].stroke_width);
+    for (int j = 0; j < SB->n; j++)
+        if (clsB[j] == -3) lb[nlb++] = j, lwB = fmax(lwB, B->sh[B->sp[SB->sub[j]].shape].stroke_width);
+    int need = (int)ceil(h / step);
+    if (need < 4) need = 4;
+    /* the lid's region: its samples' bounds, grown by their size (the eye under it) */
+    double bx[2][4];
+    for (int pass = 0; pass < 2; pass++) {
+        const sset *S = pass ? SB : SA;
+        const int *L = pass ? lb : la, *cls = pass ? clsB : clsA;
+        int nl = pass ? nlb : nla;
+        double d = 0.5 * (pass ? lwB : lwA) + step, d2 = d * d, *b = bx[pass];
+        unsigned char *nr = pass ? nearB : nearA, *cut = pass ? cutB : cutA;
+        b[0] = b[1] = 1e300, b[2] = b[3] = -1e300;
+        for (int k = 0; k < nl; k++) {
+            pt p = S->p[L[k]];
+            b[0] = fmin(b[0], p.x), b[1] = fmin(b[1], p.y), b[2] = fmax(b[2], p.x), b[3] = fmax(b[3], p.y);
+        }
+        double gx = fmax(b[2] - b[0], b[3] - b[1]);
+        b[0] -= gx, b[1] -= gx, b[2] += gx, b[3] += gx;
+        for (int i = 0; i < S->n; i++) {
+            if (cls[i] < 0 || S->p[i].x < b[0] || S->p[i].x > b[2] || S->p[i].y < b[1] || S->p[i].y > b[3]) continue;
+            for (int k = 0; k < nl; k++)
+                if (pd2(S->p[i], S->p[L[k]]) <= d2) {
+                    nr[i] = 1;
+                    break;
+                }
+        }
+        for (int s = 0; s < S->nsub; s++) {
+            int cnt = S->sn[s], o = S->s0[s], best = 0, run = 0;
+            if (!cnt || cls[o] < 0) continue;
+            for (int k = 0; k < (S->closed[s] ? 2 * cnt : cnt); k++) {
+                run = nr[o + k % cnt] ? run + 1 : 0;
+                if (run > best) best = run;
+            }
+            cut[s] = best >= need && best < cnt;
+        }
+    }
+    /* each line of A by the lid: the line of B most of its uncut samples land on */
+    for (int i = 0; i < SA->n; i++) {
+        nb[i] = -1;
+        pt p = SA->p[i];
+        if (clsA[i] < 0 || nearA[i] || p.x < bx[0][0] || p.x > bx[0][2] || p.y < bx[0][1] || p.y > bx[0][3]) continue;
+        nb[i] = grid_nn(gb, SB->p, NULL, clsB, clsA[i], y[i], P(0, 0), rsnap, 0);
+    }
+    double tol = fmax(2 * step, 0.25 * rsnap), tol2 = tol * tol;
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s], nv = 0, p = -1;
+        if (!cnt || clsA[o] < 0) continue;
+        for (int k = 0; k < cnt; k++)
+            if (nb[o + k] >= 0) {
+                int b = SB->sub[nb[o + k]];
+                if (++vote[b] > (p >= 0 ? vote[p] : 0)) p = b;
+                nv++;
+            }
+        for (int k = 0; k < cnt; k++)
+            if (nb[o + k] >= 0) vote[SB->sub[nb[o + k]]] = 0;
+        if (p < 0 || usedB[p] || 2 * nv < cnt / 4 || !(cutA[s] || cutB[p])) continue;
+        int po = SB->s0[p], pc = SB->sn[p];
+        if (!pc || clsB[po] < 0) continue;
+        /* which is larger: the uncut one, else the one enclosing more (both closed) or the longer */
+        int area = SA->closed[s] && SB->closed[p];
+        double za = 0, zb = 0;
+        for (int k = 0; k < cnt && area; k++) {
+            pt u = SA->p[o + k], v = SA->p[o + (k + 1) % cnt];
+            za += u.x * v.y - v.x * u.y;
+        }
+        for (int k = 0; k < pc && area; k++) {
+            pt u = SB->p[po + k], v = SB->p[po + (k + 1) % pc];
+            zb += u.x * v.y - v.x * u.y;
+        }
+        za = area ? fabs(za) : cnt, zb = area ? fabs(zb) : pc;
+        int keepB = cutA[s] != cutB[p] ? cutA[s] : zb > za;
+        /* the dropped line's uncut samples lie on the kept one, carried */
+        int on = 0, all = 0;
+        if (keepB)
+            for (int k = 0; k < cnt; k++) {
+                if (nearA[o + k]) continue;
+                all++;
+                for (int k2 = 0; k2 < pc; k2++)
+                    if (pd2(y[o + k], SB->p[po + k2]) <= tol2) {
+                        on++;
+                        break;
+                    }
+            }
+        else
+            for (int k2 = 0; k2 < pc; k2++) {
+                if (nearB[po + k2]) continue;
+                all++;
+                for (int k = 0; k < cnt; k++)
+                    if (pd2(y[o + k], SB->p[po + k2]) <= tol2) {
+                        on++;
+                        break;
+                    }
+            }
+        if (getenv("B1U_IB_LID"))
+            fprintf(stderr, "cut: A%d (%s, %d samples) ~ B%d (%s, %d): %d of %d on the %s one -> %s\n", s, cutA[s] ? "cut" : "whole", cnt, p,
+                    cutB[p] ? "cut" : "whole", pc, on, all, keepB ? "B" : "A", 10 * on >= 9 * all && all ? (keepB ? "B alone" : "A alone") : "paired as before");
+        if (!all || 10 * on < 9 * all) continue;
+        usedB[p] = 1;
+        for (int k = 0; k < cnt; k++) clsA[o + k] = -4;
+        for (int k = 0; k < pc; k++) {
+            clsB[po + k] = -5;
+            if (!keepB) cov[po + k] = 1;
+        }
+        if (keepB) dropA[s] = 1, ordB[p] = A->sp[s].shape;
+    }
+    rc = 0;
+done:
+    free(la), free(lb), free(nb), free(nearA), free(nearB), free(cutA), free(cutB), free(usedB), free(vote);
+    return rc;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -2508,9 +2650,9 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     int rc = -1;
     pt *y = NULL, *yb = NULL, *rot = NULL;
     int *snap = NULL, *clsA = NULL, *clsB = NULL;
-    unsigned char *cov = NULL, *mt = NULL, *lsub = NULL;
+    unsigned char *cov = NULL, *mt = NULL, *lsub = NULL, *dropA = NULL;
     pt *lpb = NULL;
-    int *lsh = NULL, *gcl = NULL;
+    int *lsh = NULL, *gcl = NULL, *ordB = NULL;
     grid gb, gy;
     memset(&gb, 0, sizeof gb);
     memset(&gy, 0, sizeof gy);
@@ -2532,7 +2674,10 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     lsh = malloc(sizeof(int) * (size_t)(SA.n + 1));
     gcl = calloc((size_t)SA.n + 1, sizeof(int));
     lsub = calloc((size_t)SA.nsub + 1, 1);
-    if (!y || !rot || !snap || !clsA || !clsB || !cov || !mt || !yb || !lpb || !lsh || !gcl || !lsub) goto done;
+    dropA = calloc((size_t)SA.nsub + 1, 1);
+    ordB = malloc(sizeof(int) * (size_t)(SB.nsub + 1));
+    if (!y || !rot || !snap || !clsA || !clsB || !cov || !mt || !yb || !lpb || !lsh || !gcl || !lsub || !dropA || !ordB) goto done;
+    for (int s = 0; s < SB.nsub; s++) ordB[s] = -1;
     /* a stroke pairs with strokes, a fill's outline with outlines of a like colour */
     for (int pass = 0; pass < 2; pass++) {
         const drawing *d = pass ? B : A;
@@ -2556,6 +2701,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     double rsnap = fmax(3 * step, 0.012 * diag);
     if (SA.n && SB.n && vote_field(&SA, &SB, &gb, clsA, clsB, step, h, y, rot)) goto done;
     if (SA.n && SB.n && lid_pairs(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, lpb, lsh, lsub, cov)) goto done;
+    if (SA.n && SB.n && cut_lines(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, &gb, cov, dropA, ordB)) goto done;
     for (int i = 0; i < SA.n; i++) {
         snap[i] = SB.n ? grid_nn(&gb, SB.p, SB.t, clsB, clsA[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5) : -1;
         mt[i] = 0;
@@ -2770,7 +2916,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     /* A's lines: pairs, or lines only A has */
     for (int s = 0; s < SA.nsub; s++) {
         int cnt = SA.sn[s], o = SA.s0[s];
-        if (!cnt) continue;
+        if (!cnt || dropA[s]) continue;
         int nm = 0;
         for (int k = 0; k < cnt; k++) nm += mt[o + k];
         const subp *q = &A->sp[s];
@@ -2856,6 +3002,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             t->kind = TK_APPEAR;
             t->closed = q->closed;
             t->sb = q->shape;
+            t->ord = ordB[s];
             for (int k = 0; k < cnt; k++) t->pb[k] = SB.p[o + k], t->pa[k] = yb[o + k];
             continue;
         }
@@ -2893,7 +3040,7 @@ done:
     sset_free(&SA), sset_free(&SB);
     grid_free(&gb), grid_free(&gy);
     free(y), free(yb), free(rot), free(snap), free(clsA), free(clsB), free(cov), free(mt);
-    free(lpb), free(lsh), free(gcl), free(lsub);
+    free(lpb), free(lsh), free(gcl), free(lsub), free(dropA), free(ordB);
     return rc;
 }
 
@@ -4119,7 +4266,7 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
         }
         for (int i = 0; i < n; i++) {
             const track *t = &g->tv.t[i];
-            key[2 * i] = t->lid ? A->nsh + B->nsh + i : t->kind == TK_APPEAR ? A->nsh + t->sb : t->sa; /* a lid over what it uncovers */
+            key[2 * i] = t->lid ? A->nsh + B->nsh + i : t->ord >= 0 ? t->ord : t->kind == TK_APPEAR ? A->nsh + t->sb : t->sa; /* a lid over what it uncovers */
             key[2 * i + 1] = i;
             if (t->n + 2 > maxn) maxn = t->n + 2;
         }
@@ -4196,10 +4343,10 @@ static int reveal_times(gap *g, track *t) {
                 pt dv = psub(s1, s0);
                 double L2 = pdot(dv, dv);
                 if (L2 < min2) continue;
-                double v = pdot(psub(q, s0), dv) / L2, w = fmax(1, 0.5 * le / sqrt(L2));
-                if (app ? v < -w || v > 1 : v < 0 || v > 1 + w) continue;
+                double v = pdot(psub(q, s0), dv) / L2, w = fmax(1, 0.5 * le / sqrt(L2)), e = g->step / sqrt(L2);
+                if (app ? v < -w || v > 1 + e : v < -e || v > 1 + w) continue;
                 double d = pd2(q, padd(s0, P(dv.x * v, dv.y * v)));
-                if (v >= 0 && v <= 1) {
+                if (v >= -e && v <= 1 + e) {
                     if (d < bd) bd = d, bv = v, found = 1;
                 } else if (d < xd)
                     xd = d, xv = v, xfound = 1;

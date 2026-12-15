@@ -309,6 +309,19 @@ uncovered is closed along the uncovered part, and its outline is drawn only ther
 are drawn last, over what they uncover. This holds with the head moving too, and over three
 keys (shut, half open, open) each gap opens its own share.
 
+A key drawn half open has its iris cut along the lid: the iris's lower part, closed where the
+lid crosses it. Between that key and the open one, the iris is one shape that the lid
+uncovers, not the cut shape stretched into the whole one, which would dent it as it goes. A
+line is cut when a run of it at least a line spacing long, but not all of it, lies along its
+key's lid (within half the lid's width and a sample spacing of the lid's middle). A cut line
+and the line of the other key it lands on are one line drawn twice when the smaller one's
+uncut part lies on the larger, carried by the face's move, nine in ten of its points within
+two sample spacings. Then only the larger (the uncut one, or the one cut less) is drawn, and
+the lid's sweep uncovers it (opening) or covers it (shutting). It is drawn where the cut one
+was among the shapes, so the pupil stays over the iris. From the shut key to the half-open
+one, the cut iris is uncovered like any other part only the half-open key has, and its cut
+edge, which lies where the lid stops, stays under the lid until the key.
+
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
 rotation and stretches by its share of its change of length, fitted by least squares. So:
@@ -387,7 +400,14 @@ turns, so the same keys give the same bytes on every machine.
     way up (148, then 142);
   - the iris shows below the lid, cut by it, down to its bottom (157);
   - less of the iris shows a quarter of the way than half way;
-  - shutting, half way, the lid is half way down and the iris shows below it.
+  - shutting, half way, the lid is half way down and the iris shows below it;
+  - near either key (4% and 96% of the way), the lid is within 1.5 of its place and nothing
+    of the iris or the pupil shows over it.
+- Through a key drawn half open (the lid 9 high, the iris cut along it), half way each time:
+  - from the shut key, the lid is at 147.5 and the iris's cut edge stays under it;
+  - on to the open key, and back, the lid is at 135.5 and the iris is one ellipse the lid
+    cuts: its outline within 0.6 of the ellipse (the cut iris stretched into the whole one
+    is 3.2 off), with the pupil over it.
 
 **Limits.**
 
@@ -405,6 +425,10 @@ turns, so the same keys give the same bytes on every machine.
   corners stay while its middle moves. A lid drawn as light as the rest, or one folded so
   that its whole line shifts, pairs as any other line. On the traced pencil keys measured so
   far, the eyes do not pass these tests, and their in-betweens are as before.
+- Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
+  opens), the whole iris follows the pupil, but the field that carries the face takes part
+  of that move onto the still lines beside it: the lower lid slides along itself, and its
+  end shows as a separate short piece.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 
