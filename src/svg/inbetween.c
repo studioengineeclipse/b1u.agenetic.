@@ -4313,6 +4313,27 @@ static pt circle_spline(const pt *K, int n, int k, double u, double tiny) {
 
 /* ---------------------------------------------------------------- a gap between two keys */
 
+/* a line's end that meets another line in a key, standing on it (a T) or meeting its end: where it
+ * is on that line, so that the in-betweens keep it there rather than poking through or stopping short */
+typedef struct {
+    int t, i, dir; /* the track, its end sample, and +1 where the line goes on from it to higher samples */
+    int key;       /* 0: in the first key, 1: in the second */
+    int s, j;      /* the line it meets, and the sample of that line nearest it */
+    int end;       /* that sample is by an end of the line: the two ends meet */
+    double la, ln; /* where the end is from that sample: along that line and across it */
+    double fw;     /* how much it counts: less the further the end is from it in the middle drawing */
+} junc;
+
+/* a junction in a drawing: the end it holds (2 * track, + 1 for the last), the line and sample it
+ * holds it to, how far that is from where the end is now, the line's normal there (the end is held
+ * across the line, free to slide along it) or (0, 0) (held to the point, where two ends meet), and
+ * how much it counts */
+typedef struct {
+    int a, s, j;
+    pt b, nrm;
+    double w;
+} jcon;
+
 /* a ring of a tone drawn as an area: its points in its key, and the vertices each rides */
 typedef struct {
     pt *p;
@@ -4329,7 +4350,7 @@ typedef struct {
     double step, h;
     int by_order;
     int npair, nappear, nvanish;
-    pt *buf, *sub; /* scratch */
+    pt *sub; /* scratch */
     uint8_t *pin, *vis;
     bezv bz;
     /* the tones drawn as areas (tone_build) */
@@ -4337,6 +4358,18 @@ typedef struct {
     tring *tr;              /* their rings, by group, key and shape */
     int ntr, captr, nlev;
     double *tcol; /* per level, each key's colour times area (4) and area */
+    /* the junctions (junctions_build), and a drawing's lines before they are put down (gap_frame) */
+    junc *jn;
+    int njn, capjn;
+    pt *pos;              /* every track's samples, from pos0[track] */
+    double *arc;          /* their lengths along the line from the first drawn (and even_carry's scratch) */
+    int *pos0, *lo, *hi;  /* the samples drawn: lo..hi */
+    unsigned char *drawn; /* per track: 0 not drawn, 1 drawn whole, 2 in part (a lid uncovers it) */
+    jcon *jc;             /* a drawing's junctions; per end of a track (two per track) the ones it */
+    int *jc0, *jcl, *jcp; /* is in (jcl from jc0[end] to jc0[end + 1]; jcp scratch), */
+    pt *jd;               /* its move, */
+    double *jf, *jw, *jl; /* what holds it where it is, the weight of its junctions, how far its move spreads */
+    unsigned char *jm;    /* and how: 0 not at all, 1 smoothly out from the end, 2 down a line one key has */
 } gap;
 
 static void gap_free(gap *g) {
@@ -4344,9 +4377,11 @@ static void gap_free(gap *g) {
     free(g->tv.t);
     free(g->order);
     motion_free(&g->M);
-    free(g->buf), free(g->sub), free(g->pin), free(g->vis), free(g->bz.b);
+    free(g->sub), free(g->pin), free(g->vis), free(g->bz.b);
     for (int i = 0; i < g->ntr; i++) free(g->tr[i].p), free(g->tr[i].anc), free(g->tr[i].aw);
     free(g->tr), free(g->areaA), free(g->areaB), free(g->tcol);
+    free(g->jn), free(g->pos), free(g->arc), free(g->pos0), free(g->lo), free(g->hi), free(g->drawn);
+    free(g->jc), free(g->jc0), free(g->jcl), free(g->jcp), free(g->jd), free(g->jf), free(g->jw), free(g->jl), free(g->jm);
     memset(g, 0, sizeof *g);
 }
 
@@ -4356,6 +4391,7 @@ static int cmp_pair_int(const void *x, const void *y) {
 }
 
 static int tone_build(gap *g);
+static int junctions_build(gap *g, int arcs);
 
 static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char *err, size_t errn) {
     memset(g, 0, sizeof *g);
@@ -4425,13 +4461,13 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
         qsort(key, (size_t)n, 2 * sizeof(int), cmp_pair_int);
         for (int i = 0; i < n; i++) g->order[i] = key[2 * i + 1];
         free(key);
-        g->buf = malloc(sizeof(pt) * (size_t)(maxn + 1));
         g->sub = malloc(sizeof(pt) * (size_t)(maxn + 3));
         g->pin = malloc((size_t)maxn + 3);
         g->vis = malloc((size_t)maxn + 3);
-        if (!g->buf || !g->sub || !g->pin || !g->vis) goto done;
+        if (!g->sub || !g->pin || !g->vis) goto done;
     }
     if (tone_build(g)) goto done;
+    if (junctions_build(g, o->arcs)) goto done;
     rc = 0;
 done:
     free(useA), free(useB), free(shB);
@@ -5308,6 +5344,360 @@ out:
     return rc;
 }
 
+/* ---------------------------------------------------------------- junctions */
+
+/* a track drawn as a line (not a tone drawn as an area): its stroke width in a key and the samples
+ * of it the key has (lo..hi); 0 where the key has none of it */
+static int line_in_key(const gap *g, const track *t, int key, int *lo, int *hi, double *w) {
+    const drawing *A = g->A, *B = g->B;
+    if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) return 0;
+    const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sb = t->sb >= 0 ? &B->sh[t->sb] : NULL;
+    const b1u_svg_shape *base = sa ? sa : sb;
+    if (!base || !base->stroke || (key == 0 ? t->kind == TK_APPEAR : t->kind == TK_VANISH)) return 0;
+    *lo = 0, *hi = t->n - 1;
+    if (key == 1 && t->kind == TK_PAIR && !t->closed) *lo = t->h0, *hi = t->t0;
+    *w = key == 1 && sb && sb->stroke ? sb->stroke_width : base->stroke_width;
+    return *hi > *lo;
+}
+
+/* the way a line runs at its sample j: from sp samples before it to sp after */
+static pt line_dir(const pt *q, int n, int closed, int lo, int hi, int j, int sp) {
+    if (closed && 2 * sp >= n) sp = (n - 1) / 2 > 0 ? (n - 1) / 2 : 1;
+    pt a = closed ? q[(j - sp + 2 * n) % n] : q[j - sp < lo ? lo : j - sp];
+    pt b = closed ? q[(j + sp) % n] : q[j + sp > hi ? hi : j + sp];
+    pt d = psub(b, a);
+    double l = plen(d);
+    return l > 1e-12 ? P(d.x / l, d.y / l) : P(1, 0);
+}
+
+/* keeping junctions: how much the motion holds an end both keys' halves draw where it puts it (as
+ * much as both keys together); the misses, in vertex spacings, from which a junction counts less and
+ * from which not at all, on a line both keys have (tight) and on a line one key has (loose); and how
+ * far line_dir looks each way along a line, in vertex spacings */
+static const double JN_STAY = 1, JN_TIGHT0 = 0.4, JN_TIGHT1 = 0.8, JN_LOOSE0 = 1.5, JN_LOOSE1 = 3, JN_SPAN = 0.25;
+
+/* the samples line_dir spans each way: a quarter of a vertex spacing, two at least */
+static int jspan(const gap *g) {
+    int sp = (int)(JN_SPAN * g->h / g->step + 0.5);
+    return sp < 2 ? 2 : sp;
+}
+
+/* a line one key has, carried by the vertices round each of its points (ride): the carries of
+ * neighbouring points, each fitted to its own few vertices, differ a little, and a line whose
+ * vertices move different ways can fold on itself. Each point is carried instead as a straight
+ * line through the carries along the line within a vertex spacing or so (weighted least squares,
+ * Gaussian, sigma half a vertex spacing) has it: a carry that slides, turns or stretches the line
+ * evenly is kept as it is. q: the points now; k: the key's points; ar: scratch. */
+static void even_carry(const gap *g, pt *q, const pt *k, int n, int closed, double *ar) {
+    if (n < 3) return;
+    double sg = 0.5 * g->h, i2 = 1 / (2 * sg * sg), cut = 3 * sg;
+    ar[0] = 0;
+    for (int i = 1; i < n; i++) ar[i] = ar[i - 1] + sqrt(pd2(k[i], k[i - 1]));
+    double L = ar[n - 1] + (closed ? sqrt(pd2(k[0], k[n - 1])) : 0);
+    pt *dv = (pt *)(ar + n); /* the carries, after the lengths */
+    for (int i = 0; i < n; i++) dv[i] = psub(q[i], k[i]);
+    for (int i = 0; i < n; i++) {
+        double sw = 0, ss = 0, s2 = 0, sx = 0, sy = 0, sxs = 0, sys_ = 0;
+        for (int dir = -1; dir <= 1; dir += 2)
+            for (int m = dir < 0 ? 0 : 1; m < n; m++) {
+                int j = i + dir * m;
+                if (closed) j = ((j % n) + n) % n;
+                else if (j < 0 || j >= n) break;
+                double s = dir * (closed ? fmin(fabs(ar[j] - ar[i]), L - fabs(ar[j] - ar[i])) : fabs(ar[j] - ar[i]));
+                if (fabs(s) > cut) break;
+                if (closed && 2 * m >= n) break;
+                double w = ib_exp(-s * s * i2);
+                sw += w, ss += w * s, s2 += w * s * s, sx += w * dv[j].x, sy += w * dv[j].y, sxs += w * s * dv[j].x, sys_ += w * s * dv[j].y;
+            }
+        double det = sw * s2 - ss * ss;
+        /* the line through them, at this point (s = 0): its intercept */
+        pt c = det > 1e-12 * sw * sw ? P((s2 * sx - ss * sxs) / det, (s2 * sy - ss * sys_) / det) : P(sx / sw, sy / sw);
+        q[i] = padd(k[i], c);
+    }
+}
+
+/* where track k's samples are in the drawing at u (the motion is at u): into pos */
+static void line_place(gap *g, int k, double u) {
+    const track *t = &g->tv.t[k];
+    pt *q = g->pos + g->pos0[k];
+    for (int i = 0; i < t->n; i++) q[i] = track_at(&g->M, t, i, u);
+    if (t->kind != TK_PAIR && t->mode) even_carry(g, q, t->kind == TK_APPEAR ? t->pb : t->pa, t->n, t->closed, g->arc);
+}
+
+/* a junction's miss in a drawing: from the end to where the junction has it (b), and the line's
+ * normal there (or (0, 0) where two ends meet); lo..hi: the samples of the line drawn */
+static pt junc_miss(const gap *g, const junc *J, int lo, int hi, pt *nrm) {
+    const track *s = &g->tv.t[J->s];
+    const pt *sq = g->pos + g->pos0[J->s];
+    pt c = line_dir(sq, s->n, s->closed, lo, hi, J->j, jspan(g)), o = sq[J->j], E = g->pos[g->pos0[J->t] + J->i];
+    *nrm = J->end ? P(0, 0) : P(-c.y, c.x);
+    return P(o.x + J->la * c.x - J->ln * c.y - E.x, o.y + J->la * c.y + J->ln * c.x - E.y);
+}
+
+/* q times v: v across the line (q's normal), or the whole of v (no normal: held to a point) */
+static pt jproj(pt n, pt v) {
+    if (n.x == 0 && n.y == 0) return v;
+    double d = n.x * v.x + n.y * v.y;
+    return P(n.x * d, n.y * d);
+}
+
+/* how much a junction whose end misses it by b (across the line, nrm) counts: a miss bigger than
+ * four tenths of a vertex spacing on a line both keys have (one and a half on a line one key has,
+ * which the motion only carries) counts less and less, and from twice that not at all: the lines
+ * have gone different ways there, not slipped */
+static double junc_fade(const gap *g, const junc *J, pt b, pt nrm) {
+    const track *t = &g->tv.t[J->t], *s = &g->tv.t[J->s];
+    int loose = t->kind != TK_PAIR || (J->end && s->kind != TK_PAIR); /* a line one key has gives way */
+    double r1 = loose ? JN_LOOSE0 : JN_TIGHT0, r2 = loose ? JN_LOOSE1 : JN_TIGHT1;
+    double z = (plen(jproj(nrm, b)) / g->h - r1) / (r2 - r1);
+    return z <= 0 ? 1 : z >= 1 ? 0 : 1 - z * z * (3 - 2 * z);
+}
+
+/* the junctions of each key: each end of a line within half its width and half the other's, and a
+ * sample spacing, of another line (the nearest); by an end of that line (two samples or less from
+ * it), the two ends meet */
+static int junctions_build(gap *g, int arcs) {
+    int nt = g->tv.n, tot = 0, rc = -1;
+    size_t ne = 2 * (size_t)nt + 1;
+    double *bb = malloc(sizeof(double) * 4 * (size_t)(nt + 1));
+    g->pos0 = malloc(sizeof(int) * (size_t)(nt + 1));
+    g->lo = malloc(sizeof(int) * (size_t)(nt + 1));
+    g->hi = malloc(sizeof(int) * (size_t)(nt + 1));
+    g->drawn = calloc((size_t)nt + 1, 1);
+    g->jc0 = malloc(sizeof(int) * (ne + 1));
+    g->jcp = malloc(sizeof(int) * ne);
+    g->jd = malloc(sizeof(pt) * ne);
+    g->jf = malloc(sizeof(double) * ne);
+    g->jw = malloc(sizeof(double) * ne);
+    g->jl = malloc(sizeof(double) * ne);
+    g->jm = malloc(ne);
+    if (!bb || !g->pos0 || !g->lo || !g->hi || !g->drawn || !g->jc0 || !g->jcp || !g->jd || !g->jf || !g->jw || !g->jl || !g->jm) goto done;
+    for (int k = 0; k < nt; k++) g->pos0[k] = tot, tot += g->tv.t[k].n;
+    g->pos = malloc(sizeof(pt) * (size_t)(tot + 1));
+    g->arc = malloc(sizeof(double) * 3 * (size_t)(tot + 1));
+    if (!g->pos || !g->arc) goto done;
+    for (int key = 0; key < 2; key++) {
+        for (int k = 0; k < nt; k++) { /* each line's bounds in the key */
+            const track *s = &g->tv.t[k];
+            double *b = bb + 4 * k, w;
+            int lo, hi;
+            b[0] = 1, b[2] = 0;
+            if (!line_in_key(g, s, key, &lo, &hi, &w)) continue;
+            const pt *q = key ? s->pb : s->pa;
+            b[0] = b[2] = q[lo].x, b[1] = b[3] = q[lo].y;
+            for (int i = lo + 1; i <= hi; i++)
+                b[0] = fmin(b[0], q[i].x), b[1] = fmin(b[1], q[i].y), b[2] = fmax(b[2], q[i].x), b[3] = fmax(b[3], q[i].y);
+        }
+        for (int k = 0; k < nt; k++) {
+            const track *t = &g->tv.t[k];
+            double wt;
+            int lo, hi;
+            if (t->closed || t->lid || !line_in_key(g, t, key, &lo, &hi, &wt)) continue;
+            const pt *q = key ? t->pb : t->pa;
+            for (int e = 0; e < 2; e++) {
+                pt E = q[e ? hi : lo];
+                double bd = 1e300;
+                int bs = -1, bj = 0;
+                for (int m = 0; m < nt; m++) {
+                    const double *b = bb + 4 * m;
+                    if (m == k || b[0] > b[2]) continue;
+                    const track *s = &g->tv.t[m];
+                    double ws;
+                    int slo, shi;
+                    line_in_key(g, s, key, &slo, &shi, &ws);
+                    double r = 0.5 * (wt + ws) + g->step;
+                    if (E.x < b[0] - r || E.x > b[2] + r || E.y < b[1] - r || E.y > b[3] + r) continue;
+                    const pt *sq = key ? s->pb : s->pa;
+                    int nseg = s->closed ? s->n : shi - slo;
+                    for (int a = 0; a < nseg; a++) {
+                        int i0 = s->closed ? a : slo + a, i1 = s->closed ? (a + 1) % s->n : i0 + 1;
+                        pt p0 = sq[i0], d = psub(sq[i1], p0);
+                        double l2 = d.x * d.x + d.y * d.y;
+                        double tau = clampd(l2 > 0 ? ((E.x - p0.x) * d.x + (E.y - p0.y) * d.y) / l2 : 0, 0, 1);
+                        double dd = pd2(E, P(p0.x + d.x * tau, p0.y + d.y * tau));
+                        if (dd < r * r && dd < bd) bd = dd, bs = m, bj = tau < 0.5 ? i0 : i1;
+                    }
+                }
+                if (bs < 0) continue;
+                const track *s = &g->tv.t[bs];
+                double ws;
+                int slo, shi;
+                line_in_key(g, s, key, &slo, &shi, &ws);
+                const pt *sq = key ? s->pb : s->pa;
+                pt c = line_dir(sq, s->n, s->closed, slo, shi, bj, jspan(g)), v = psub(E, sq[bj]);
+                junc *nj = xgrow(g->jn, &g->capjn, g->njn + 1, sizeof(junc));
+                if (!nj) goto done;
+                g->jn = nj;
+                junc *J = &g->jn[g->njn++];
+                J->t = k, J->i = e ? hi : lo, J->dir = e ? -1 : 1, J->key = key, J->s = bs, J->j = bj;
+                J->end = !s->closed && (bj - slo <= 2 || shi - bj <= 2);
+                J->la = v.x * c.x + v.y * c.y, J->ln = v.y * c.x - v.x * c.y;
+            }
+        }
+    }
+    g->jc = malloc(sizeof(jcon) * (size_t)(g->njn + 1));
+    g->jcl = malloc(sizeof(int) * 3 * (size_t)(g->njn + 1));
+    if (!g->jc || !g->jcl) goto done;
+    /* how much each counts, by its miss in the middle drawing (junc_fade): the same in every
+     * drawing. Measured in each drawing, it changes fast where the lines near each other fast, and
+     * the end jumps as its junction takes hold. */
+    if (g->njn) {
+        motion_eval(&g->M, 0.5, arcs, P(0, 0));
+        for (int k = 0; k < nt; k++) g->drawn[k] = 0;
+        for (int a = 0; a < g->njn; a++) g->drawn[g->jn[a].t] = g->drawn[g->jn[a].s] = 1;
+        for (int k = 0; k < nt; k++)
+            if (g->drawn[k]) line_place(g, k, 0.5);
+        for (int a = 0; a < g->njn; a++) {
+            junc *J = &g->jn[a];
+            double ws;
+            int slo, shi;
+            line_in_key(g, &g->tv.t[J->s], J->key, &slo, &shi, &ws);
+            pt nrm, b = junc_miss(g, J, slo, shi, &nrm);
+            J->fw = junc_fade(g, J, b, nrm);
+        }
+        for (int k = 0; k < nt; k++) g->drawn[k] = 0;
+    }
+    rc = 0;
+done:
+    free(bb);
+    return rc;
+}
+
+/* how much of the move of end e of track k a point of it x along the line (from its first drawn
+ * sample) takes: on a line both keys have, the move fades out smoothly over jl from the end, so the
+ * line keeps its shape away from it; a line one key has goes whole with its one held end, or
+ * stretches between two */
+static double jshare(const gap *g, int k, int e, double x) {
+    int m = g->jm[2 * k + e];
+    if (!m) return 0;
+    double L = g->arc[g->pos0[k] + g->hi[k]], s = e ? L - x : x;
+    if (m == 2) return L > 0 ? 1 - fmin(1, 4 * g->jw[2 * k + 1 - e]) * clampd(s / L, 0, 1) : 1;
+    if (g->jl[2 * k + e] <= 0) return 1;
+    double z = s / g->jl[2 * k + e];
+    return z >= 1 ? 0 : 1 - z * z * (3 - 2 * z);
+}
+
+/* the junctions in a drawing. Each end that meets a line in a key is held where that line now is:
+ * across it, at the key's distance from it (free to slide along it: the line's own points slide
+ * along it between the keys), or, where two ends meet, to the other end. The key counts as much as
+ * it is near: for an end both keys' halves draw, the first key less the further the drawing is
+ * from it; for an end only one key's half draws, that key wholly. A line both keys have holds its
+ * end where the motion puts it too, as much as both keys together, and as much again as a key that
+ * holds it to no line; a line one key has, only as much as a key holding it to no line. A junction
+ * the end misses by much in the middle drawing counts less, or not at all (junc_fade). The ends then
+ * go where they best meet all of that (least squares, the lines they meet moving with them; each end
+ * giving way a twentieth, so two ends that hold each other meet half way). */
+static void keep_junctions(gap *g, double uc) {
+    int nt = g->tv.n, nc = 0;
+    for (int x = 0; x < 2 * nt; x++) g->jd[x] = P(0, 0), g->jf[x] = g->jw[x] = g->jl[x] = 0, g->jm[x] = 0;
+    for (int a = 0; a < g->njn; a++) {
+        const junc *J = &g->jn[a];
+        const track *t = &g->tv.t[J->t], *s = &g->tv.t[J->s];
+        if (g->drawn[J->t] != 1 || g->drawn[J->s] != 1 || J->i != (J->dir > 0 ? g->lo[J->t] : g->hi[J->t])) continue;
+        if ((t->rv && t->nrv) || (s->rv && s->nrv)) continue; /* a lid times it: it keeps to that */
+        int slo = g->lo[J->s], shi = g->hi[J->s];
+        if (!s->closed && (J->j < slo || J->j > shi)) continue;
+        double w = 1;
+        if (t->kind == TK_PAIR && (J->dir > 0 ? t->h0 == 0 : t->t0 == t->n - 1)) w = J->key ? uc : 1 - uc;
+        pt nrm, b = junc_miss(g, J, slo, shi, &nrm);
+        w *= J->fw;
+        if (w <= 0) continue;
+        jcon *C = &g->jc[nc++];
+        C->a = 2 * J->t + (J->dir > 0 ? 0 : 1), C->s = J->s, C->j = J->j, C->b = b, C->nrm = nrm, C->w = w;
+        pt pb = jproj(nrm, b);
+        g->jd[C->a].x += w * pb.x, g->jd[C->a].y += w * pb.y, g->jw[C->a] += w;
+    }
+    if (!nc) return;
+    /* the lengths along the lines drawn */
+    for (int k = 0; k < nt; k++) {
+        if (!g->drawn[k]) continue;
+        const pt *q = g->pos + g->pos0[k];
+        double *ar = g->arc + g->pos0[k];
+        ar[g->lo[k]] = 0;
+        for (int i = g->lo[k] + 1; i <= g->hi[k]; i++) ar[i] = ar[i - 1] + sqrt(pd2(q[i], q[i - 1]));
+    }
+    /* what holds each end where it is, and how far its move spreads: over six times the move it is
+     * likely to make (four sample spacings at least), and not past the line's other end where that
+     * end is held too */
+    for (int k = 0; k < nt; k++) {
+        if (g->jw[2 * k] <= 0 && g->jw[2 * k + 1] <= 0) continue;
+        const track *t = &g->tv.t[k];
+        double L = g->arc[g->pos0[k] + g->hi[k]];
+        for (int e = 0; e < 2; e++) {
+            int x = 2 * k + e;
+            if (g->jw[x] <= 0) continue;
+            int both = t->kind == TK_PAIR && (e ? t->t0 == t->n - 1 : t->h0 == 0);
+            g->jf[x] = (both ? JN_STAY : 0) + fmax(0, 1 - g->jw[x]);
+            if (t->kind != TK_PAIR) {
+                g->jm[x] = 2;
+                continue;
+            }
+            double lf = fmax(6 * plen(g->jd[x]) / (g->jw[x] + g->jf[x]), 4 * g->step);
+            if (lf > L) lf = L + (lf - L) * (1 - fmin(1, 4 * g->jw[2 * k + 1 - e]));
+            g->jm[x] = 1, g->jl[x] = lf;
+        }
+    }
+    /* each end's junctions: those holding it, and those holding an end to its line near it */
+    int *c0 = g->jc0, *cl = g->jcl, *cp = g->jcp;
+    for (int x = 0; x <= 2 * nt; x++) c0[x] = 0;
+    for (int c = 0; c < nc; c++) {
+        const jcon *C = &g->jc[c];
+        c0[C->a + 1]++;
+        for (int e = 0; e < 2; e++)
+            if (g->jm[2 * C->s + e]) c0[2 * C->s + e + 1]++;
+    }
+    for (int x = 0; x < 2 * nt; x++) c0[x + 1] += c0[x], cp[x] = c0[x], g->jd[x] = P(0, 0);
+    for (int c = 0; c < nc; c++) {
+        const jcon *C = &g->jc[c];
+        cl[cp[C->a]++] = c;
+        for (int e = 0; e < 2; e++)
+            if (g->jm[2 * C->s + e]) cl[cp[2 * C->s + e]++] = c;
+    }
+    /* least squares, sweep by sweep (Gauss-Seidel, in a fixed order) */
+    for (int it = 0; it < 40; it++)
+        for (int x = 0; x < 2 * nt; x++) {
+            if (!g->jm[x]) continue;
+            double m00 = g->jf[x] + 0.05, m01 = 0, m11 = m00, r0 = 0, r1 = 0;
+            for (int z = c0[x]; z < c0[x + 1]; z++) {
+                const jcon *C = &g->jc[cl[z]];
+                double xs = g->arc[g->pos0[C->s] + C->j], f0 = jshare(g, C->s, 0, xs), f1 = jshare(g, C->s, 1, xs);
+                pt d0 = g->jd[2 * C->s], d1 = g->jd[2 * C->s + 1], v;
+                double f;
+                if (C->a == x) { /* this end's miss: the line's move there, and b */
+                    f = 1;
+                    v = P(C->b.x + f0 * d0.x + f1 * d1.x, C->b.y + f0 * d0.y + f1 * d1.y);
+                } else { /* an end held to this line near this end: its move, less the rest */
+                    int e = x - 2 * C->s;
+                    f = e ? f1 : f0;
+                    if (f <= 0) continue;
+                    pt da = g->jd[C->a], dot = e ? d0 : d1;
+                    double fo = e ? f0 : f1;
+                    v = P((da.x - fo * dot.x - C->b.x) / f, (da.y - fo * dot.y - C->b.y) / f);
+                }
+                double w = C->w * f * f, nx = C->nrm.x, ny = C->nrm.y;
+                if (nx == 0 && ny == 0) {
+                    m00 += w, m11 += w, r0 += w * v.x, r1 += w * v.y;
+                } else {
+                    double dv = nx * v.x + ny * v.y;
+                    m00 += w * nx * nx, m01 += w * nx * ny, m11 += w * ny * ny, r0 += w * nx * dv, r1 += w * ny * dv;
+                }
+            }
+            double det = m00 * m11 - m01 * m01;
+            g->jd[x] = P((m11 * r0 - m01 * r1) / det, (m00 * r1 - m01 * r0) / det);
+        }
+    /* the moves, spread along the lines */
+    for (int k = 0; k < nt; k++) {
+        if (!g->jm[2 * k] && !g->jm[2 * k + 1]) continue;
+        pt *q = g->pos + g->pos0[k];
+        const double *ar = g->arc + g->pos0[k];
+        pt d0 = g->jd[2 * k], d1 = g->jd[2 * k + 1];
+        for (int i = g->lo[k]; i <= g->hi[k]; i++) {
+            double f0 = jshare(g, k, 0, ar[i]), f1 = jshare(g, k, 1, ar[i]);
+            q[i].x += f0 * d0.x + f1 * d1.x, q[i].y += f0 * d0.y + f1 * d1.y;
+        }
+    }
+}
+
 /* the in-between at u as SVG text */
 static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const char *note, size_t *len) {
     motion_eval(&g->M, u, arcs, shift);
@@ -5334,21 +5724,34 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         free(sb.p);
         return NULL;
     }
-    for (int oi = 0; oi < g->tv.n; oi++) {
-        const track *t = &g->tv.t[g->order[oi]];
+    /* where each line is in this drawing; then the ends that meet lines kept on them */
+    for (int k = 0; k < g->tv.n; k++) {
+        track *t = &g->tv.t[k];
         int n = t->n;
+        g->drawn[k] = 0;
         if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) continue; /* in the tones above */
-        const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sbs = t->sb >= 0 ? &B->sh[t->sb] : NULL;
-        const b1u_svg_shape *base = sa ? sa : sbs;
-        if (!base) continue;
+        if (t->sa < 0 && t->sb < 0) continue;
         /* a line or a tone only one key has is in the drawings of its half of the move, whole,
          * as the in-betweener draws it (never drawn on, never faded); where a lid sweeps over it,
          * it shows as the lid uncovers it (or until the lid covers it). A tone shows whole, while
          * most of its outline is uncovered. */
-        if (t->kind != TK_PAIR && !t->rv && reveal_times(g, (track *)t)) continue;
+        if (t->kind != TK_PAIR && !t->rv && reveal_times(g, t)) continue;
         int nv = t->kind == TK_PAIR ? n : one_key_visible(t, uc, g->vis);
         if (!nv) continue;
-        for (int i = 0; i < n; i++) g->buf[i] = track_at(&g->M, t, i, u);
+        g->drawn[k] = (unsigned char)(nv < n ? 2 : 1);
+        g->lo[k] = 0, g->hi[k] = n - 1;
+        if (t->kind == TK_PAIR && !t->closed && uc >= 0.5) g->lo[k] = t->h0, g->hi[k] = t->t0;
+        line_place(g, k, u);
+    }
+    keep_junctions(g, uc);
+    for (int oi = 0; oi < g->tv.n; oi++) {
+        const track *t = &g->tv.t[g->order[oi]];
+        int n = t->n;
+        if (!g->drawn[g->order[oi]]) continue;
+        const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sbs = t->sb >= 0 ? &B->sh[t->sb] : NULL;
+        const b1u_svg_shape *base = sa ? sa : sbs;
+        int nv = t->kind == TK_PAIR ? n : one_key_visible(t, uc, g->vis);
+        const pt *q = g->pos + g->pos0[g->order[oi]];
         /* the paint, blended between the keys */
         double fc[4] = {0, 0, 0, 0}, scl[4] = {0, 0, 0, 0}, sw = 0;
         int fill = base->fill && t->closed, stroke = base->stroke != 0;
@@ -5369,11 +5772,11 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
             sb_str(&sb, "<path d=\"");
             size_t mark = sb.n;
             if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: in that key's half, whole */
-                put_range(g, &sb, g->buf, n, uc < 0.5 ? 0 : t->h0, uc < 0.5 ? n - 1 : t->t0, tol);
+                put_range(g, &sb, q, n, uc < 0.5 ? 0 : t->h0, uc < 0.5 ? n - 1 : t->t0, tol);
             else if (nv < n) /* the runs a lid has uncovered */
-                put_visible(g, &sb, g->buf, n, t->closed, split && part == 0, tol);
+                put_visible(g, &sb, q, n, t->closed, split && part == 0, tol);
             else
-                put_run(g, &sb, g->buf, n, t->closed, tol);
+                put_run(g, &sb, q, n, t->closed, tol);
             if (sb.n == mark) { /* nothing drawn: take the element back */
                 sb.n = mark - 9;
                 sb.p[sb.n] = 0;

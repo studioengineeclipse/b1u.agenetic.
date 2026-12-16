@@ -298,7 +298,12 @@ whole (a pencil key's shading is the exception: see **Tone** below). It is not d
 a pen writing, and not faded. It rides on the paired lines
 around it, in one piece: each point follows a similarity fitted to the nearest moving
 lines, across them more than along them, held near no turn and no change of size. So an
-eyelid drawn on one key stays on its eye, straight and its own length. Where a paired line
+eyelid drawn on one key stays on its eye, straight and its own length. Neighbouring points
+fit their similarities to slightly different lines, so their carries differ a little, and
+a line whose surroundings move different ways could fold on itself. So each point is
+carried as a straight line through the carries of its neighbours along the line (within
+about a vertex spacing) places it. A carry that slides, turns or evenly stretches the line
+is kept as it is. Where a paired line
 is longer in one key (a strand of hair that grows), the extra part is taken the same way: it
 rides the lines round it and is in that key's half, whole. Only the parts both keys have
 carry the mesh below, so a guess at where the other key would have a part never pulls on
@@ -439,6 +444,45 @@ rotation and stretches by its share of its change of length, fitted by least squ
 - a closed line that looks the same turned (a circle, an eye, a wheel) is started so that
   it turns with the lines around it, and does not pull against them.
 
+**Junctions.** In line art, ends of lines meet other lines: a strand standing on the
+hairline, a crease running into an outline, two strokes meeting end to end at a joint.
+Each line moves with its own vertices, so between the keys such an end can poke through
+the line it stands on, or stop short of it. On the reference clip, most of the places where
+an in-between's lines cross are such meetings in the keys. So:
+
+- in each key, an end of an open line that comes within half the two lines' widths, plus
+  a sample spacing, of another line is a junction. It records where the end is along that
+  line and across it. If it meets the other line within two samples of that line's end,
+  the two ends meet;
+- in each drawing, the end is held across the line it met, at the key's distance from it,
+  and free to slide along it (the line's own points slide along it between the keys).
+  Where two ends meet, it is held to the other end;
+- a key's junction counts as much as the drawing is near that key, for an end that both
+  keys' halves draw. A line both keys have also holds its end where the motion puts it, as
+  much as both keys together, so the end moves part of the way. That move fades out along
+  the line (over about six times its size, four sample spacings at least), so the line
+  keeps its shape away from the end. A line one key has moves whole with its one held end,
+  or stretches between two;
+- the ends go where they best meet all of this, by least squares, the lines they meet
+  moving with them. Lines that a lid times (uncovered as it sweeps) are left to the lid;
+- a junction that the end misses by much in the middle drawing counts less, and from
+  twice that not at all: the lines have gone different ways there rather than slipped
+  (from 0.4 to 0.8 vertex spacings on a line both keys have, and from 1.5 to 3 on a line
+  one key has, which the motion only carries). This is measured once, in the middle
+  drawing, so it is the same in every drawing. Measured in each drawing, it changes fast
+  where two lines close in fast, and an end jumped by 3 in two drawings as its junction
+  took hold.
+
+On the five triplets of the reference clip (the first and last keys of each in-betweened,
+on twos), the five in-betweens of each have 74 line ends poking 1.5 or more through a line,
+against 109 before (12, 21, 20, 12 and 9, against 19, 23, 34, 18 and 15). The middle drawing
+scores about the same against the animator's at 2 px (F .492, .581, .680, .613 and .882,
+against .496, .582, .673, .608 and .875). On ones, the line ends move as smoothly as
+before: an end's move changes by more than 2 from one drawing to the next 19 times over
+the five, as before (the same lines), and by more than 1 50 times, against 47. Lines fold
+on themselves 58 times over ten drawings of each triplet, against 63. It takes no longer:
+1.66 s for the reference blink's five in-betweens, against 1.63 s.
+
 **Arcs through the keys.** With three or more keys, a part held by no still line follows a
 circle spline through the keys' centres, so a breakdown bends its path.
 
@@ -491,6 +535,11 @@ turns, so the same keys give the same bytes on every machine.
   - halfway, the eye is within 0.5 of halfway;
   - the lid rides on the eye, within 2 of its place above it, its length within 0.6 of 30
     and straight.
+- Four stems standing on a bar that bends between the keys (each foot on the bar in both
+  keys, a little further along it in the second, the stem leaning): half way, the feet are
+  within 1.42 of the bar, and within 1.16 and 1.13 a quarter and three quarters of the way.
+  Carried with their stems alone, they are 2.54, 2.08 and 1.87 off. The second key is as
+  drawn.
 - An eye that opens, on a face that holds still: a shut eye (a heavy line curving down) to
   an open one (a heavy lid 20 high over an iris and a pupil, and a light lower lid):
   - a quarter of the way and half way, the top of the lid is within 1.5 of that share of the
@@ -569,6 +618,11 @@ turns, so the same keys give the same bytes on every machine.
   opens), the whole iris follows the pupil, but the field that carries the face takes part
   of that move onto the still lines beside it: the lower lid slides along itself, and its
   end shows as a separate short piece.
+- A junction holds a paired line's end only part of the way to the line it meets (the
+  motion's own place for the end counts as much), so the stems' feet above still miss the
+  bar by up to 1.4. Of the 74 ends still poking through a line on the reference clip, 52
+  are of lines only one key has: carried by the lines round them, they cross the line they
+  stand on a few pixels from the end that is held (3.3 at the median).
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 - Tone goes into levels by lightness alone. Colour pencil tones of different hues and the
@@ -1115,6 +1169,9 @@ job's JSON.
     - a broken key is refused;
   - a line only the second key has comes whole in its key's half, never drawn on, and a lid
     only one key has rides its eye, straight and its own length;
+  - stems standing on a bar that bends: their feet keep nearer the bar a quarter, half and
+    three quarters of the way than carried with their stems alone, and the second key is
+    as drawn;
   - three keys over 24 frames on ones, the middle one a breakdown:
     - 25 drawings, the keys as drawn;
     - the arc kept, slow out of the first key and into the last, and no cushion at the

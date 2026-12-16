@@ -4108,6 +4108,18 @@ static void ib_circle(char *o, size_t cap, double cx, double cy, double r, const
              cx, cy - r, cx + k, cy - r, cx + r, cy - k, cx + r, cy, paint);
 }
 
+/* the distance from (x, y) to the polyline xy (n points) */
+static double ib_to_poly(double x, double y, const double *xy, int n) {
+    double best = 1e300;
+    for (int i = 0; i + 1 < n; i++) {
+        double ax = xy[2 * i], ay = xy[2 * i + 1], dx = xy[2 * i + 2] - ax, dy = xy[2 * i + 3] - ay, l2 = dx * dx + dy * dy;
+        double t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        best = fmin(best, hypot(x - ax - t * dx, y - ay - t * dy));
+    }
+    return best;
+}
+
 /* a pendulum key: a ceiling bar, a rod from the pivot (200, 60), a ring bob 200 below at `deg` */
 static char *ib_pendulum(double deg) {
     char *o = calloc(1, 4096);
@@ -4315,6 +4327,56 @@ static void test_inbetween(void) {
                   "and straight, as long as drawn: %.2f long, ends %.2f apart (30)", l->len, hypot(l->x1 - l->x0, l->y1 - l->y0));
         }
         free(svg);
+    }
+    /* the end of a line that stands on another in both keys stays on it: four stems on a bar that
+     * bends between the keys, each foot on the bar in both (a little further along it in the
+     * second, the stem leaning). Each line moves with its own vertices, and a foot carried with its
+     * stem alone pokes through the bar or stops short of it; kept on the bar, it stays nearer */
+    {
+        static const char *pa[5] = {"M100 200 L500 200", "M160 200 L160 130", "M240 200 L240 130", "M330 200 L330 130", "M420 200 L420 130"};
+        static const char *pb[5] = {"M100 200 C150 300 300 300 500 200", "M166 261.15 L162 191.15", "M246 274.99 L242 204.99",
+                                    "M336 262.72 L332 192.72", "M426 233.39 L422 163.39"};
+        char K1[1024], K2[1024];
+        snprintf(K1, sizeof K1, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"400\" viewBox=\"0 0 600 400\">");
+        strcpy(K2, K1);
+        for (int i = 0; i < 5; i++) {
+            size_t l1 = strlen(K1), l2 = strlen(K2);
+            snprintf(K1 + l1, sizeof K1 - l1, "<path d=\"%s\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>", pa[i]);
+            snprintf(K2 + l2, sizeof K2 - l2, "<path d=\"%s\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/>", pb[i]);
+        }
+        strcat(K1, "</svg>"), strcat(K2, "</svg>");
+        float uu[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        double worst[4] = {1e9, 1e9, 1e9, 1e9};
+        int nstem[4] = {0, 0, 0, 0};
+        for (int q = 0; q < 4; q++) {
+            char *svg = b1u_ib_pair(K1, strlen(K1), K2, strlen(K2), &o, uu[q], &len, &st, err, sizeof err);
+            b1u_svg *s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+            int ns = 0, bi = -1;
+            b1u_svg_shape *sh = s ? b1u_svg_shapes(s, &ns) : NULL;
+            static double bar[2 * 4096], xy[2 * 4096];
+            double wide = 0;
+            for (int i = 0; i < ns; i++) { /* the bar: the widest line */
+                double bx[6];
+                ib_extent(&sh[i], bx, 0, 600);
+                if (sh[i].stroke && bx[2] - bx[0] > wide) wide = bx[2] - bx[0], bi = i;
+            }
+            int nb = bi >= 0 ? ib_points(&sh[bi], bar, 4096) : 0;
+            if (nb > 1) worst[q] = 0;
+            for (int i = 0; i < ns && nb > 1; i++) {
+                if (i == bi || !sh[i].stroke) continue;
+                int n = ib_points(&sh[i], xy, 4096);
+                if (n < 2) continue;
+                int f = xy[1] > xy[2 * n - 1] ? 0 : n - 1; /* the foot: the lower end */
+                worst[q] = fmax(worst[q], ib_to_poly(xy[2 * f], xy[2 * f + 1], bar, nb));
+                nstem[q]++;
+            }
+            b1u_svg_free(s);
+            free(svg);
+        }
+        CHECK(st.paired == 5 && nstem[0] == 4 && nstem[1] == 4 && nstem[2] == 4 && nstem[3] == 4, "the bar and four stems, paired: %d paired (%s)", st.paired, err);
+        CHECK(worst[1] < 1.8, "half way the feet keep to the bar: %.2f from it at worst (2.54 carried with the stems alone)", worst[1]);
+        CHECK(worst[0] < 1.4 && worst[2] < 1.4, "and a quarter and three quarters of the way: %.2f, %.2f (2.08, 1.87 carried alone)", worst[0], worst[2]);
+        CHECK(worst[3] < 0.1, "the second key as drawn, each foot on the bar: %.3f", worst[3]);
     }
     char dir[512];
     snprintf(dir, sizeof dir, "%s/b1u-ib-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
