@@ -4006,7 +4006,11 @@ static int ib_clip_below(const double *xy, int n, double cx, double apex, double
 /* a key of two eyes on a face that holds still, as an animator draws one. state 0: shut (a heavy
  * line curving down between the corners, a short lash). 1: open (a heavy lid 20 high from corner
  * to corner, a lash, a light lower lid, an iris and a pupil). 2: half open (the lid 9 high; under
- * it, drawn first, the iris cut along the lid, and the pupil, which the lid just clears) */
+ * it, drawn first, the iris cut along the lid, and the pupil, which the lid just clears). 3:
+ * squeezed shut, low (a heavy line nearly straight at y 154 to 155.5, where the lower lid is). 4:
+ * open with the lid's ends free (a heavy arch 18 either side of the middle, its top at 136 and its
+ * ends at 142, short of the corners and well above the squeezed line; a light lower lid below
+ * that line; the iris and pupil toward the outer corner, reaching 4 past the lid's end) */
 static char *ib_eye_key(int state) {
     size_t cap = 64000, L = 0;
     char *o = malloc(cap);
@@ -4033,6 +4037,26 @@ static char *ib_eye_key(int state) {
     ib_poly(o, cap, &L, nose, 3, 0, light), ib_poly(o, cap, &L, mouth, 3, 0, light);
     for (int e = 0; e < 2; e++) {
         double cx = e ? 245 : 155, side = e ? 1 : -1, apex = state == 1 ? 130 : 141, ix = cx + 2 * side;
+        if (state >= 3) {
+            int nl = 0;
+            if (state == 3)
+                for (int i = 0; i <= 24; i++) xy[2 * nl] = cx - 22 + 44.0 * i / 24, xy[2 * nl + 1] = 154 + 1.5 * sin(M_PI * i / 24), nl++;
+            else
+                for (int i = 0; i <= 18; i++) {
+                    double x = cx - 18 + 2.0 * i, t = (x - cx) / 18;
+                    xy[2 * nl] = x, xy[2 * nl + 1] = 142 - 6 * (1 - t * t), nl++;
+                }
+            ib_poly(o, cap, &L, xy, nl, 0, heavy);
+            if (state == 3) continue;
+            for (int i = 0; i <= 12; i++) xy[2 * i] = cx - 12 + 2.0 * i, xy[2 * i + 1] = 161 + 1.5 * sin(M_PI * i / 12);
+            ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
+            double jx = cx + 14 * side;
+            for (int i = 0; i < 48; i++) xy[2 * i] = jx + 8 * cos(i * M_PI / 24), xy[2 * i + 1] = 148 + 9 * sin(i * M_PI / 24);
+            ib_poly(o, cap, &L, xy, 48, 1, iris);
+            for (int i = 0; i < 20; i++) xy[2 * i] = jx + 3.5 * cos(i * M_PI / 10), xy[2 * i + 1] = 149 + 4.5 * sin(i * M_PI / 10);
+            ib_poly(o, cap, &L, xy, 20, 1, pupil);
+            continue;
+        }
         if (state == 2) {
             for (int i = 0; i < 48; i++) xy[2 * i] = ix + 9 * cos(i * M_PI / 24), xy[2 * i + 1] = 145 + 12 * sin(i * M_PI / 24);
             ib_poly(o, cap, &L, cut, ib_clip_below(xy, 48, cx, apex, cut), 1, iris);
@@ -4575,6 +4599,84 @@ static void test_inbetween(void) {
         }
         CHECK(iris_top[0] > iris_top[1] + 3, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
         free(key[0]), free(key[1]), free(key[2]);
+    }
+    /* an eye squeezed shut, its line low (where the lower lid is), that opens to one whose heavy lid
+     * ends short of the corners, well above the squeezed line: the whole lid moves, its ends nearly
+     * as far as its middle, not hinged at the corners. What lies between the two lines tells it from
+     * a line that moved whole: the iris is there in the open key, and nothing is in the shut one. So
+     * it is a lid. The iris is uncovered as the lid comes up, the part of it past the lid's end too
+     * (as that end passes), and never shows over the lid; shutting, the lid covers it. Taken as a
+     * line that moved whole, the iris would show whole from the middle drawing on, over the lid. */
+    {
+        char *ka = ib_eye_key(3), *kb = ib_eye_key(4);
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        static const struct {
+            int open;
+            float u;
+            double lid; /* the top of the lid over the eye's middle: 155.5 squeezed, 136 open, blended */
+        } cs[4] = {{1, 0.25f, 150.6}, {1, 0.5f, 145.75}, {0, 0.5f, 145.75}, {1, 0.04f, 154.65}};
+        double iris_top[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 4; c++) {
+            const char *a = cs[c].open ? ka : kb, *b = cs[c].open ? kb : ka;
+            char *mid = b1u_ib_pair(a, strlen(a), b, strlen(b), &so, cs[c].u, &len, &st, err, sizeof err);
+            double lid = 1e9, lidlen = 0, top = 1e9, above = -1e9, lx0 = 1e9, ly0 = 0, lx1 = -1e9, ly1 = 0;
+            int niris = 0, nlid = 0, npast = 0;
+            static double lxy[2 * 4096], cxy[2 * 4096];
+            b1u_svg *s = mid ? b1u_svg_parse(mid, len, err, sizeof err) : NULL;
+            if (s) {
+                int ns = 0;
+                b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+                for (int i = 0; i < ns; i++) {
+                    double bx[6];
+                    ib_extent(&sh[i], bx, 150, 160);
+                    if (bx[0] < 120 || bx[2] > 190 || bx[1] < 115 || bx[3] > 168) continue; /* the left eye */
+                    if (sh[i].stroke && sh[i].stroke_width > 2.8) { /* the lid: the longest heavy line */
+                        ib_meas m;
+                        ib_measure(&sh[i], &m);
+                        if (m.len > lidlen) lidlen = m.len, lid = bx[5], nlid = ib_points(&sh[i], lxy, 4096);
+                    }
+                }
+                for (int j = 0; j < nlid; j++) {
+                    if (lxy[2 * j] < lx0) lx0 = lxy[2 * j], ly0 = lxy[2 * j + 1];
+                    if (lxy[2 * j] > lx1) lx1 = lxy[2 * j], ly1 = lxy[2 * j + 1];
+                }
+                /* how far any of the iris, its outline or the pupil lies over the lid's top edge, or
+                 * past an end of the lid, over that end */
+                for (int i = 0; i < ns; i++) {
+                    double bx[6];
+                    ib_extent(&sh[i], bx, 150, 160);
+                    if (bx[0] < 120 || bx[2] > 190 || bx[1] < 115 || bx[3] > 168) continue;
+                    int iris = sh[i].fill && fabs(sh[i].fill_rgba[0] - 0xd9 / 255.0) < 0.02 && fabs(sh[i].fill_rgba[2] - 0xef / 255.0) < 0.02;
+                    int rim = sh[i].stroke && fabs(sh[i].stroke_rgba[0] - 0x6a / 255.0) < 0.02 && fabs(sh[i].stroke_rgba[2] - 0x70 / 255.0) < 0.02;
+                    int pupil = sh[i].fill && sh[i].fill_rgba[0] < 0.15 && sh[i].fill_rgba[2] < 0.17;
+                    if (!iris && !rim && !pupil) continue;
+                    if (iris) niris++, top = fmin(top, bx[1]);
+                    int nc = ib_points(&sh[i], cxy, 4096);
+                    for (int k = 0; k < nc && nlid; k++) {
+                        double x = cxy[2 * k], y = cxy[2 * k + 1], over = 1e9;
+                        if (x < lx0) over = ly0, npast++;
+                        else if (x > lx1) over = ly1, npast++;
+                        else
+                            for (int j = 0; j < nlid; j++)
+                                if (fabs(lxy[2 * j] - x) < 0.6) over = fmin(over, lxy[2 * j + 1]);
+                        if (over < 1e8) above = fmax(above, over - 1.5 - y);
+                    }
+                }
+                b1u_svg_shapes_free(sh, ns);
+                b1u_svg_free(s);
+            }
+            iris_top[c] = top;
+            CHECK(mid && fabs(lid - cs[c].lid) < 1.5, "a squeezed eye %s, its lid's ends free, at u = %.2f: the top of its lid at y %.1f (%.1f: that share of the way)",
+                  cs[c].open ? "opening" : "shutting", cs[c].u, lid, cs[c].lid);
+            if (cs[c].u > 0.1) CHECK(niris >= 1, "and the iris shows below the lid: %d pieces, its top at y %.1f", niris, top);
+            CHECK(nlid > 0 && above <= 0.3, "and nothing of it shows over the lid, past the lid's end included: at most %.2f over it (%d points past the end)", above,
+                  npast);
+            free(mid);
+        }
+        CHECK(iris_top[0] > iris_top[1] + 2, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
+        free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
      * lines: the patch the second key cuts in two turns into its two pieces as it rides the

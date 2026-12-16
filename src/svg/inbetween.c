@@ -2364,6 +2364,65 @@ static double lid_match(const sset *SA, const sset *SB, const int *ia, int nf, c
     return sd / nf;
 }
 
+/* what lies between two heavy lines paired corner to corner (A's carried by cf; ax the common
+ * axis, ctB B's centre): the light samples of each key (A's carried by cf too) strictly inside
+ * the band the lid sweeps, more than a spacing from both lines, binned along the axis. An eye
+ * that opens has its iris there in the open key and nothing in the shut one. */
+static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, const unsigned char *hvb, const int *ia, int nf, const int *ib, int b0,
+                     int b1, pt cf, pt ctB, pt ax, double step, int *nA, int *nB) {
+    *nA = *nB = 0;
+    pt nr = P(-ax.y, ax.x);
+    double t0 = 1e300, t1 = -1e300, u0 = 1e300, u1 = -1e300;
+    for (int k = 0; k < nf; k++) {
+        double t = pdot(psub(padd(SA->p[ia[k]], cf), ctB), ax);
+        t0 = fmin(t0, t), t1 = fmax(t1, t);
+    }
+    for (int k = b0; k < b1; k++) {
+        double t = pdot(psub(SB->p[ib[k]], ctB), ax);
+        u0 = fmin(u0, t), u1 = fmax(u1, t);
+    }
+    double lo = fmax(t0, u0), hi = fmin(t1, u1);
+    int nb = (int)((hi - lo) / step) + 1;
+    if (hi <= lo || nb < 3) return;
+    double *sa = malloc(sizeof(double) * 4 * (size_t)nb);
+    if (!sa) return;
+    double *ca = sa + nb, *sb = sa + 2 * nb, *cb = sa + 3 * nb;
+    for (int q = 0; q < nb; q++) sa[q] = ca[q] = sb[q] = cb[q] = 0;
+    for (int k = 0; k < nf; k++) {
+        pt v = psub(padd(SA->p[ia[k]], cf), ctB);
+        double t = pdot(v, ax);
+        if (t < lo || t > hi) continue;
+        int q = (int)((t - lo) / step);
+        if (q >= nb) q = nb - 1;
+        sa[q] += pdot(v, nr), ca[q] += 1;
+    }
+    for (int k = b0; k < b1; k++) {
+        pt v = psub(SB->p[ib[k]], ctB);
+        double t = pdot(v, ax);
+        if (t < lo || t > hi) continue;
+        int q = (int)((t - lo) / step);
+        if (q >= nb) q = nb - 1;
+        sb[q] += pdot(v, nr), cb[q] += 1;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        const sset *S = pass ? SB : SA;
+        const unsigned char *hv = pass ? hvb : hva;
+        pt off = pass ? P(0, 0) : cf;
+        for (int i = 0; i < S->n; i++) {
+            if (hv[i]) continue;
+            pt v = psub(padd(S->p[i], off), ctB);
+            double t = pdot(v, ax);
+            if (t < lo || t > hi) continue;
+            int q = (int)((t - lo) / step);
+            if (q >= nb) q = nb - 1;
+            if (!ca[q] || !cb[q]) continue;
+            double s = pdot(v, nr), a = sa[q] / ca[q], b = sb[q] / cb[q];
+            if (s > fmin(a, b) + step && s < fmax(a, b) - step) (pass ? (*nB)++ : (*nA)++);
+        }
+    }
+    free(sa);
+}
+
 /* the lids of an eye that opens or shuts. A key draws its lids heavy (wider and darker than most
  * of its lines), and a shut eye as one heavy line; between the keys the lid comes down over the
  * eye, flattening, and the shut line is where it ends. Heavy subpaths within 2.5 spacings of each
@@ -2379,7 +2438,11 @@ static double lid_match(const sset *SA, const sset *SB, const int *ia, int nf, c
  * reach apart moved with the face round it, and one whose corners (the outer sixths) moved more than
  * half as far as its furthest point moved whole (an outline that swung with a limb, or a line the
  * carry missed): both are left to the general pairing. One that bends about its corners is a lid
- * that opens or shuts, and is paired here along the eye. The partners go to
+ * that opens or shuts, and is paired here along the eye. So is one whose corners moved with it
+ * when what lies between the two lines says it is a lid: an eye drawn open with its lid's ends free
+ * (not meeting the lower lid) and squeezed shut low, where the lower lid is, has its whole lid
+ * come down. Then the band between the lines holds the iris in the open key and next to nothing in
+ * the shut one (a quarter as much at most), and the open key's line is the upper one. The partners go to
  * lpb (and the B shape of each to lsh), A's subpaths are marked in lsub, B's samples reached are
  * covered, and neither line is snapped by the general pairing: their classes are set apart (-2
  * for A's, -3 for B's). Returns -1 when out of memory. */
@@ -2490,7 +2553,10 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
                                   NULL, NULL, NULL, NULL, NULL, &lid_span, &lid_span_max, &lid_corner);
             if (sd < 0 || lid_span_max > 2 * lid_span) continue;
             double rh = fmax(3 * rsnap, 0.6 * lid_span);
-            if (dbg) fprintf(stderr, "lid: candidate A %d B %d: dist %.1f (reach %.1f) cos %.2f corners %.2f\n", f, g, sd, rh, c, lid_corner);
+            int bandA = 0, bandB = 0;
+            if (lid_corner > 0.5 || dbg)
+                lid_band(SA, SB, hva, hvb, ia + a0[f], nf, ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], step, &bandA, &bandB);
+            if (dbg) fprintf(stderr, "lid: candidate A %d B %d: dist %.1f (reach %.1f) cos %.2f corners %.2f band A %d B %d (span %.1f, step %.2f)\n", f, g, sd, rh, c, lid_corner, bandA, bandB, lid_span, step);
             if (sd >= rh) continue;
             if (nc + 1 > capc) {
                 capc = capc ? 2 * capc : 16;
@@ -2504,6 +2570,20 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
                 if (!ng2) goto cand_fail;
                 cfg = ng2;
             }
+            /* an eye drawn open with its lid's ends free (not meeting the lower lid at the corners)
+             * shuts with the whole lid coming down: its corners move as far as its middle. What the lid
+             * sweeps tells it from a line that moved whole: the band between the two holds the iris in
+             * the open key and nothing in the shut one */
+            int bmax = bandA > bandB ? bandA : bandB, bmin = bandA > bandB ? bandB : bandA;
+            /* and an eye opens upward: the open key's lid (the one with the iris under it) lies above the
+             * shut line on the page. A line that moved down onto the other key's (a brow that lowers over
+             * the eye) is no lid */
+            double ya = 0, yb = 0;
+            for (int k = a0[f]; k < a0[f + 1]; k++) ya += SA->p[ia[k]].y + cf[f].y;
+            for (int k = b0[g]; k < b0[g + 1]; k++) yb += SB->p[ib[k]].y;
+            ya /= nf, yb /= ng;
+            int up = bandB > bandA ? yb < ya : ya < yb;
+            if (lid_corner > 0.5 && bmax >= lid_span / step && 4 * bmin <= bmax && up) lid_corner = 0.5;
             cd[nc] = sd, cc[nc] = lid_corner, cfg[2 * nc] = f, cfg[2 * nc + 1] = g, nc++;
         }
     }
@@ -4383,10 +4463,16 @@ static void put_pt(sbuf *sb, pt p) {
  * way. A lid that opens uncovers the iris below it as it goes, and one that shuts covers it; a
  * sample short of where an opening lid sets off (by a sweep, or half the lid's length when that is
  * more) was under its fold all along (the lower iris of a shut eye) and shows from the first
- * in-between, and one as far past where a shutting lid stops shows until the last. A sweep that
+ * in-between, and one as far past where a shutting lid stops shows until the last. One a little
+ * past where an opening lid stops (three sample spacings), or as little short of where a shutting
+ * one sets off, is timed to that key: the iris's top, drawn up to the lid and under its line,
+ * shows only with the lid there. A sweep that
  * runs over the sample comes first: only a sample no sweep runs over takes that reach, so a short
- * sweep by a corner, reaching far back, never times a sample that the lid itself passes over.
- * -2: no lid sweeps over it, and the line keeps to its half of the move, whole. */
+ * sweep by a corner, reaching far back, never times a sample that the lid itself passes over. A
+ * sample past an end of the lid, along it (within a third of its length: the eye goes on past the
+ * lid's heavy line), is timed by that end's sweep. -2: no lid sweeps over it, and the line keeps to
+ * its half of the move, whole; so does a line the sweeps time less than half of (a strand whose
+ * tip reaches under a lid), rather than being uncovered piece by piece. */
 static int reveal_times(gap *g, track *t) {
     const motion *M = &g->M;
     int n = t->n, app = t->kind == TK_APPEAR;
@@ -4394,14 +4480,16 @@ static int reveal_times(gap *g, track *t) {
     if (!t->rv) return -1;
     t->nrv = 0;
     double tol2 = g->step * g->step, min2 = 4 * g->step * g->step;
+    int nconsid = 0;
     for (int i = 0; i < n; i++) {
         t->rv[i] = -2;
         if (!t->mode || t->mode[i] != 3) continue;
+        nconsid++;
         pt q = app ? t->pb[i] : t->pa[i];
         pt o = track_at_x(M, t, i, app ? 0 : 1, app ? M->va : M->vb);
         pt r = app ? psub(q, o) : psub(o, q);
-        double bd = tol2, bv = 0, xd = tol2, xv = 0;
-        int found = 0, xfound = 0;
+        double bd = tol2, bv = 0, xd = tol2, xv = 0, sdd = 1e300, sv = 0;
+        int found = 0, xfound = 0, sfound = 0;
         for (int k = 0; k < g->tv.n; k++) {
             const track *e = &g->tv.t[k];
             if (e->kind != TK_PAIR || !e->lid) continue;
@@ -4417,15 +4505,37 @@ static int reveal_times(gap *g, track *t) {
                 double L2 = pdot(dv, dv);
                 if (L2 < min2) continue;
                 double v = pdot(psub(q, s0), dv) / L2, w = fmax(1, 0.5 * le / sqrt(L2)), e = g->step / sqrt(L2);
-                if (app ? v < -w || v > 1 + e : v < -e || v > 1 + w) continue;
+                /* a little past where an opening lid stops, or short of where a shutting one sets off */
+                double lo = app ? -e : -3 * e, hi = app ? 1 + 3 * e : 1 + e;
+                if (app ? v < -w || v > hi : v < lo || v > 1 + w) continue;
                 double d = pd2(q, padd(s0, P(dv.x * v, dv.y * v)));
-                if (v >= -e && v <= 1 + e) {
+                if (v >= lo && v <= hi) {
                     if (d < bd) bd = d, bv = v, found = 1;
                 } else if (d < xd)
                     xd = d, xv = v, xfound = 1;
+                /* past either end of the lid, along it (within a third of its length): the eye goes on
+                 * beyond the lid's heavy line, and what is there is uncovered as the end's sweep passes */
+                if ((j == j0 || j == j1) && j1 > j0 && v >= lo && v <= hi) {
+                    int jn = j == j0 ? j0 + 1 : j1 - 1;
+                    const track *lt = &g->tv.t[k];
+                    pt oa = psub(lt->pa[j], lt->pa[jn]), ob = psub(lt->pb[j], lt->pb[jn]);
+                    pt out = padd(pmul(oa, 1 / fmax(plen(oa), 1e-9)), pmul(ob, 1 / fmax(plen(ob), 1e-9)));
+                    double ol = plen(out);
+                    if (ol > 1e-9) {
+                        pt at = padd(s0, P(dv.x * v, dv.y * v));
+                        double past = pdot(psub(q, at), out) / ol;
+                        if (past > 0 && past <= le / 3 && d < sdd) sdd = d, sv = v, sfound = 1;
+                    }
+                }
             }
         }
-        if (found || xfound) t->rv[i] = clampd(found ? bv : xv, 0, 1), t->nrv++;
+        if (found || sfound || xfound) t->rv[i] = clampd(found ? bv : sfound ? sv : xv, 0, 1), t->nrv++;
+    }
+    /* a line the lid sweeps over only in part (a strand whose tip reaches under a brow) keeps to its
+     * half of the move, whole: it is not uncovered piece by piece */
+    if (2 * t->nrv < nconsid) {
+        for (int i = 0; i < n; i++) t->rv[i] = -2;
+        t->nrv = 0;
     }
     return 0;
 }
@@ -4441,10 +4551,12 @@ static int one_key_visible(const track *t, double uc, unsigned char *vis) {
     return nv;
 }
 
-/* a run of points as path data, fitted with cubics */
-static void put_run(gap *g, sbuf *sb, const pt *q, int n, int closed, double tol) {
+/* a run of points as path data, fitted with cubics; ends: a closed run's first and last points
+ * kept as corners, so the edge from the last back to the first is straight */
+static void put_run_ends(gap *g, sbuf *sb, const pt *q, int n, int closed, int ends, double tol) {
     if (n < 2) return;
     memset(g->pin, 0, (size_t)n);
+    if (ends) g->pin[0] = g->pin[n - 1] = 1;
     fit_points(q, g->pin, n, closed, 0, tol, &g->bz);
     if (!g->bz.n) return;
     sb_str(sb, "M");
@@ -4466,6 +4578,8 @@ static void put_run(gap *g, sbuf *sb, const pt *q, int n, int closed, double tol
     if (closed) sb_str(sb, "Z");
 }
 
+static void put_run(gap *g, sbuf *sb, const pt *q, int n, int closed, double tol) { put_run_ends(g, sb, q, n, closed, 0, tol); }
+
 static pt at_frac(const pt *q, int n, double x) {
     if (x <= 0) return q[0];
     if (x >= n - 1) return q[n - 1];
@@ -4485,7 +4599,8 @@ static void put_range(gap *g, sbuf *sb, const pt *q, int n, double lo, double hi
 
 /* the runs of q that are drawn (g->vis), two samples or more, each from halfway to the hidden
  * sample before it to halfway to the one after: a closed line's runs may wrap past its start.
- * close: each run closed (a tone's uncovered part, closed along the lid that uncovers it) */
+ * close: each run closed (a tone's uncovered part, closed along the lid that uncovers it, the
+ * corners where the lid cuts its outline kept sharp, so the fill never rounds over the lid) */
 static void put_visible(gap *g, sbuf *sb, const pt *q, int n, int closed, int close, double tol) {
     int s = 0;
     if (closed)
@@ -4507,7 +4622,7 @@ static void put_visible(gap *g, sbuf *sb, const pt *q, int n, int closed, int cl
             if (closed || k > 0) g->sub[m++] = plerp(q[closed ? (first - 1 + n) % n : first - 1], q[first], 0.5);
             for (int z = k; z <= e; z++) g->sub[m++] = q[closed ? (s + z) % n : z];
             if (closed || e < n - 1) g->sub[m++] = plerp(q[last], q[closed ? (last + 1) % n : last + 1], 0.5);
-            put_run(g, sb, g->sub, m, close, tol);
+            put_run_ends(g, sb, g->sub, m, close, close, tol);
         }
         k = e + 1;
     }

@@ -328,15 +328,38 @@ reach or more on average. Its ends, near the corners of the eye, must move on av
 most half as far as its farthest point. A heavy line that moves whole, ends and all, is a feature moving
 with the face, and is paired as any other line.
 
+Unless what lies between the two lines says it is a lid. An eye drawn open with its lid's
+ends free (short of the lower lid) and squeezed shut low, where the lower lid is, has its
+whole lid come down, ends and all. Then the band between the two lines holds the iris in the
+open key and next to nothing in the shut one. So a pair whose ends move with it is a lid
+too when:
+
+- the open key has light lines in the band (inside it, more than a sample spacing from
+  either line), at least as many samples as the lid spans in sample spacings;
+- the shut key has at most a quarter as many there;
+- the open key's line is the upper one. An eye opens upward, so a line that comes down
+  over the eye from above it (a brow lowered as the eye squeezes) is no lid.
+
 A lid rides on the face as a line only one key has does, but it blends between its own two
 keys. Each point is carried with the face from both keys and mixed by the drawing's share of
 the move. So the lid comes up over the eye a share of the way at a time, flattening as it
 goes, and keeps its curve. It is not a tent of straight sides. What only the open key has
 under the lid (the iris, the pupil, the lower lid) shows where the lid has uncovered it:
-each point of it is drawn once the lid has swept past it, and not before. A fill partly
-uncovered is closed along the uncovered part, and its outline is drawn only there. The lids
-are drawn last, over what they uncover. This holds with the head moving too, and over three
-keys (shut, half open, open) each gap opens its own share.
+each point of it is drawn once the lid has swept past it, and not before. Besides:
+
+- a point past an end of the lid, along it (within a third of the lid's length), is drawn
+  once that end has swept past it. The eye goes on beyond the lid's heavy line;
+- a point a little past where an opening lid stops, up to three sample spacings (the top
+  of the iris, drawn up to the lid and under its line), shows only at the key. Shutting,
+  one a little short of where the lid sets off is covered from the first in-between;
+- a line the lid sweeps over in less than half of it (a strand of hair whose tip reaches
+  under a lid) is not uncovered piece by piece. It keeps to its half of the move, whole.
+
+A fill partly uncovered is closed by a straight edge between the two points where the lid
+crosses its outline, and the corners there are kept, so the fill never rounds up over the
+lid. Its outline is drawn only along the uncovered part. The lids are drawn last, over what
+they uncover. This holds with the head moving too, and over three keys (shut, half open,
+open) each gap opens its own share.
 
 A key drawn half open has its iris cut along the lid: the iris's lower part, closed where the
 lid crosses it. Between that key and the open one, the iris is one shape that the lid
@@ -482,6 +505,20 @@ turns, so the same keys give the same bytes on every machine.
   - on to the open key, and back, the lid is at 135.5 and the iris is one ellipse the lid
     cuts: its outline within 0.6 of the ellipse (the cut iris stretched into the whole one
     is 3.2 off), with the pupil over it.
+- An eye squeezed shut low (a heavy line nearly straight, where the lower lid is) to one
+  open with its lid's ends free (a heavy arch 18 either side of its middle, its ends 12
+  above the squeezed line, and the iris toward the outer corner, reaching 4 past the lid's
+  end):
+  - a quarter of the way and half way, the top of the lid is within 1.5 of that share of the
+    way up (150.6, then 145.75), and 4% of the way it is within 1.5 of its place;
+  - the iris shows below the lid, less of it a quarter of the way than half way;
+  - shutting, half way, the lid is half way down and the iris shows below it;
+  - opening or shutting, nothing of the iris or the pupil shows over the lid's top edge by
+    more than 0.3, past the lid's end included.
+  - Taken as lines that move whole (as before), the squeezed line slides down into the
+    open key's lower lid, and the open lid and the iris come whole at the middle drawing: a
+    quarter of the way there is no lid over the eye, and half way its top is at 133.3,
+    above where the open key has it (136).
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -509,12 +546,25 @@ turns, so the same keys give the same bytes on every machine.
 - A line the tracer breaks into many short pieces (an eye half hidden under hair) can pair
   piece by piece with the wrong pieces, and the pieces cross on the way.
 - A lid is found only where it is drawn heavier than most of the line, and only where its
-  corners stay while its middle moves. A lid drawn as light as the rest, or one folded so
-  that its whole line shifts, pairs as any other line. On the traced pencil keys measured so
-  far, the eyes do not pass these tests, and their in-betweens are as before.
-- On the reference blink with a head turn, the bend keeps the face in one piece, but the
-  middle drawing is still not the animator's. The far eye and the nose still cross each
-  other on the way, and the opening eye shows more of its iris than the animator's frame.
+  corners stay while its middle moves, or the band between its two lines shows an eye
+  opening or shutting. A lid drawn as light as the rest pairs as any other line, and so does
+  one whose heavy line is drawn in one stroke with another heavy line, as the two together
+  are not long and thin.
+- On the reference blink with a head turn (traced keys 3 and 5), the near eye, squeezed
+  shut in the first key and open in the second, is now found as a lid. Half way, its lid is
+  across the eye with the iris below it, as in the animator's frame; before, the eye was
+  already open there, its iris whole. The animator's frame has the iris under the
+  middle of the lid; ours has it where the open key has it, toward the outer corner, about 9
+  away, since only the open key has an iris. Scored as lines round that eye, the middle
+  drawing is more precise against the animator's (.481 to .518 within 2 px) but finds less
+  of it (.605 to .464): F at 2 px .536 to .490. Over the face, F at 2 px is .676 to .673,
+  and the five in-betweens cross 149 times, against 144, where the cut iris meets the lid.
+  The far eye is not found (its shut line is one stroke with the nose beside it, and its
+  open lid is heavy for 7 px), so it and the nose still cross each other on the way.
+- On the triplet before it (traced keys 1 and 3), the far eye's lid, open in the first key
+  and down in the last, is found the same way. Half way, it is half way down over the iris,
+  where the animator's middle drawing still has the eye open: the animator shuts it late.
+  That middle drawing scores .494 to .496 at 2 px, with 129 crossings, against 130.
 - Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
   opens), the whole iris follows the pupil, but the field that carries the face takes part
   of that move onto the still lines beside it: the lower lid slides along itself, and its
@@ -1063,7 +1113,8 @@ job's JSON.
     - the same bytes twice, and u = 1 is the second key;
     - straight lines (`--straight`) cut the corner;
     - a broken key is refused;
-  - a line only the second key has is drawn on from where it meets the drawing;
+  - a line only the second key has comes whole in its key's half, never drawn on, and a lid
+    only one key has rides its eye, straight and its own length;
   - three keys over 24 frames on ones, the middle one a breakdown:
     - 25 drawings, the keys as drawn;
     - the arc kept, slow out of the first key and into the last, and no cushion at the
@@ -1074,6 +1125,10 @@ job's JSON.
   - a ball with anticipation and overshoot: it backs off, passes the key and settles, and
     keeps its shape;
   - pictures of the pendulum traced as line art, paired by geometry, swing on the arc;
+  - eyes that open and shut: a shut eye to an open one, through a key drawn half open, and
+    an eye squeezed shut low to one open with its lid's ends free. The lid is that share of
+    the way, the iris shows below it as it uncovers it, and nothing of the iris or the
+    pupil shows over it (nor, for the squeezed eye, past its ends);
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's
