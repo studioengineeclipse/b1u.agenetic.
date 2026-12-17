@@ -2774,6 +2774,178 @@ done:
     return rc;
 }
 
+/* the squared gap between two boxes (x0, y0, x1, y1); 0 where they overlap */
+static double box_gap2(const double *p, const double *q) {
+    double dx = fmax(0, fmax(q[0] - p[2], p[0] - q[2])), dy = fmax(0, fmax(q[1] - p[3], p[1] - q[3]));
+    return dx * dx + dy * dy;
+}
+
+/* features the animator drew anew. A heavy line (a lid, a lash line, a pupil) with no
+ * counterpart in the other key, near a heavy line of the other key that has none either and is
+ * not the same line drawn twice, is a feature redrawn between the keys: an eye squeezed shut in
+ * one and open in the other with its lashes, iris and pupil, which the lids cannot pair (lid_pairs
+ * finds no lid in it), or a mouth that changes. The pairing still pairs the pieces round the two
+ * features with whatever light lines of the other lie nearest, and half way they lie across each
+ * other, a tangle. So the lines round the two are left unpaired: each key's drawing of the
+ * feature is drawn whole in its half of the move, carried by the motion round it, and it changes
+ * at the middle drawing, as an animator draws it.
+ *
+ * Heavy lines are joined into features (heavy_features). A feature has a counterpart where at
+ * least half its samples lie on a lid (lid_pairs) or a cut line (cut_lines), or (A's) are paired
+ * with a heavy line of B, or (B's) lie within two samples of where such a pair lands. Two
+ * features with none, each at least a line spacing (h) long, whose boxes (A's carried by the
+ * field) come within h of each other, are redrawn unless they are one line drawn twice (half the
+ * smaller one's samples or more within two sample spacings of the larger). Features with no
+ * counterpart within h of one of them join it, however short. A line is round a redrawn feature
+ * when most of its samples lie within h of its key's samples of the redrawn features. A line of
+ * A round one, whose partner (the line of B most of its paired samples land on) is round one
+ * too, is unpaired (mt cleared). Lids, and the lines cut_lines drops, are left as they are.
+ * Returns -1 when out of memory. */
+static int redrawn_features(const drawing *A, const drawing *B, const sset *SA, const sset *SB, const int *clsA, const int *clsB, double step,
+                            double h, const pt *y, const int *snap, unsigned char *mt, const unsigned char *lsub, const unsigned char *dropA) {
+    int rc = -1, zmin = (int)ceil(h / step), nmax = SA->n > SB->n ? SA->n : SB->n, seeds = 0;
+    double r2 = h * h, tol2 = 4 * step * step;
+    unsigned char *hva = heavy_samples(A, SA), *hvb = heavy_samples(B, SB);
+    int *fa = malloc(sizeof(int) * (size_t)(SA->n + 1)), *fb = malloc(sizeof(int) * (size_t)(SB->n + 1));
+    int *xa = malloc(sizeof(int) * (size_t)(SA->n + 1)), *xb = malloc(sizeof(int) * (size_t)(SB->n + 1)), *zl = malloc(sizeof(int) * (size_t)(nmax + 1));
+    int *oa = calloc((size_t)SA->nsub + 2, sizeof(int)), *ob = calloc((size_t)SB->nsub + 2, sizeof(int));
+    int *ka = calloc((size_t)SA->nsub + 1, sizeof(int)), *kb = calloc((size_t)SB->nsub + 1, sizeof(int)), *cb = calloc((size_t)SB->nsub + 1, sizeof(int));
+    unsigned char *hit = calloc((size_t)SB->n + 1, 1), *za = calloc((size_t)SA->nsub + 1, 1), *zb = calloc((size_t)SB->nsub + 1, 1);
+    unsigned char *ina = calloc((size_t)SA->nsub + 1, 1), *inb = calloc((size_t)SB->nsub + 1, 1);
+    double *bxa = malloc(sizeof(double) * 4 * (size_t)(SA->nsub + 1)), *bxb = malloc(sizeof(double) * 4 * (size_t)(SB->nsub + 1));
+    if (!hva || !hvb || !fa || !fb || !xa || !xb || !zl || !oa || !ob || !ka || !kb || !cb || !hit || !za || !zb || !ina || !inb || !bxa || !bxb) goto done;
+    if (heavy_features(SA, hva, step, fa) || heavy_features(SB, hvb, step, fb)) goto done;
+    /* each feature's samples, in order (o[f] .. o[f + 1] - 1 in x) */
+    for (int pass = 0; pass < 2; pass++) {
+        const sset *S = pass ? SB : SA;
+        const int *f = pass ? fb : fa;
+        int *o = pass ? ob : oa, *x = pass ? xb : xa;
+        for (int i = 0; i < S->n; i++)
+            if (f[i] >= 0) o[f[i] + 1]++;
+        for (int s = 0; s < S->nsub; s++) o[s + 1] += o[s];
+        for (int i = 0; i < S->n; i++)
+            if (f[i] >= 0) x[o[f[i]]++] = i;
+        for (int s = S->nsub; s > 0; s--) o[s] = o[s - 1];
+        o[0] = 0;
+    }
+    /* B's heavy samples that a heavy line of A is paired with, two samples either way */
+    for (int i = 0; i < SA->n; i++) {
+        if (!hva[i] || !mt[i] || snap[i] < 0 || !hvb[snap[i]]) continue;
+        int j0 = snap[i], s = SB->sub[j0], o = SB->s0[s], m = SB->per[s] > 0 ? SB->per[s] : SB->sn[s];
+        hit[j0] = 1;
+        for (int d = -2; d <= 2; d++) {
+            int k = j0 - o + d;
+            if (SB->per[s] > 0) k = (k % m + m) % m;
+            else if (k < 0 || k >= m) continue;
+            hit[o + k] = 1;
+        }
+    }
+    /* how much of each feature has a counterpart, and its box (A's carried) */
+    for (int pass = 0; pass < 2; pass++) {
+        const sset *S = pass ? SB : SA;
+        const int *o = pass ? ob : oa, *x = pass ? xb : xa;
+        int *kp = pass ? kb : ka;
+        double *bx = pass ? bxb : bxa;
+        for (int f = 0; f < S->nsub; f++) {
+            double *b = bx + 4 * f;
+            b[0] = b[1] = 1e300, b[2] = b[3] = -1e300;
+            for (int k = o[f]; k < o[f + 1]; k++) {
+                int i = x[k];
+                pt q = pass ? SB->p[i] : y[i];
+                kp[f] += pass ? (clsB[i] < 0 || hit[i]) : (clsA[i] < 0 || (mt[i] && snap[i] >= 0 && hvb[snap[i]]));
+                b[0] = fmin(b[0], q.x), b[1] = fmin(b[1], q.y), b[2] = fmax(b[2], q.x), b[3] = fmax(b[3], q.y);
+            }
+        }
+    }
+    /* the redrawn pairs */
+    for (int f = 0; f < SA->nsub; f++) {
+        int nf = oa[f + 1] - oa[f];
+        if (nf < zmin || 2 * ka[f] >= nf) continue;
+        for (int g = 0; g < SB->nsub; g++) {
+            int ng = ob[g + 1] - ob[g];
+            if (ng < zmin || 2 * kb[g] >= ng || box_gap2(bxa + 4 * f, bxb + 4 * g) > r2) continue;
+            /* one line drawn twice: the smaller one's samples on the larger */
+            int sa = nf <= ng, ns = sa ? nf : ng, within = 0;
+            const int *x0 = sa ? xa + oa[f] : xb + ob[g], *x1 = sa ? xb + ob[g] : xa + oa[f];
+            int n1 = sa ? ng : nf;
+            for (int k = 0; k < ns; k++) {
+                pt q = sa ? y[x0[k]] : SB->p[x0[k]];
+                for (int k2 = 0; k2 < n1; k2++)
+                    if (pd2(q, sa ? SB->p[x1[k2]] : y[x1[k2]]) <= tol2) {
+                        within++;
+                        break;
+                    }
+            }
+            if (2 * within >= ns) continue;
+            za[f] = zb[g] = 1, seeds++;
+        }
+    }
+    if (!seeds) {
+        rc = 0;
+        goto done;
+    }
+    /* features with no counterpart near one of them join it */
+    for (int f = 0; f < SA->nsub; f++) {
+        if (za[f] != 1) continue;
+        for (int g = 0; g < SB->nsub; g++) {
+            int ng = ob[g + 1] - ob[g];
+            if (ng && !zb[g] && 2 * kb[g] < ng && box_gap2(bxa + 4 * f, bxb + 4 * g) <= r2) zb[g] = 2;
+        }
+    }
+    for (int g = 0; g < SB->nsub; g++) {
+        if (zb[g] != 1) continue;
+        for (int f = 0; f < SA->nsub; f++) {
+            int nf = oa[f + 1] - oa[f];
+            if (nf && !za[f] && 2 * ka[f] < nf && box_gap2(bxa + 4 * f, bxb + 4 * g) <= r2) za[f] = 2;
+        }
+    }
+    /* the lines round them, each key in its own drawing: most samples within h of the features */
+    for (int pass = 0; pass < 2; pass++) {
+        const sset *S = pass ? SB : SA;
+        const int *o = pass ? ob : oa, *x = pass ? xb : xa;
+        const unsigned char *z = pass ? zb : za;
+        unsigned char *in = pass ? inb : ina;
+        int nz = 0;
+        double b[4] = {1e300, 1e300, -1e300, -1e300};
+        for (int f = 0; f < S->nsub; f++)
+            if (z[f])
+                for (int k = o[f]; k < o[f + 1]; k++) {
+                    pt q = S->p[zl[nz++] = x[k]];
+                    b[0] = fmin(b[0], q.x), b[1] = fmin(b[1], q.y), b[2] = fmax(b[2], q.x), b[3] = fmax(b[3], q.y);
+                }
+        for (int s = 0; s < S->nsub; s++) {
+            int cnt = S->sn[s], so = S->s0[s], c = 0;
+            for (int k = 0; k < cnt; k++) {
+                pt q = S->p[so + k];
+                if (q.x < b[0] - h || q.x > b[2] + h || q.y < b[1] - h || q.y > b[3] + h) continue;
+                for (int m = 0; m < nz; m++)
+                    if (pd2(q, S->p[zl[m]]) <= r2) {
+                        c++;
+                        break;
+                    }
+            }
+            in[s] = cnt && 2 * c > cnt;
+        }
+    }
+    /* A's lines round them whose partners are round them too: unpaired */
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s], D = -1, dc = 0;
+        if (!cnt || !ina[s] || lsub[s] || dropA[s]) continue;
+        for (int k = 0; k < cnt; k++)
+            if (mt[o + k]) cb[SB->sub[snap[o + k]]]++;
+        for (int k = 0; k < cnt; k++)
+            if (mt[o + k] && cb[SB->sub[snap[o + k]]] > dc) D = SB->sub[snap[o + k]], dc = cb[D];
+        for (int k = 0; k < cnt; k++)
+            if (mt[o + k]) cb[SB->sub[snap[o + k]]] = 0;
+        if (D >= 0 && inb[D]) memset(mt + o, 0, (size_t)cnt);
+    }
+    rc = 0;
+done:
+    free(hva), free(hvb), free(fa), free(fb), free(xa), free(xb), free(zl), free(oa), free(ob), free(ka), free(kb), free(cb);
+    free(hit), free(za), free(zb), free(ina), free(inb), free(bxa), free(bxb);
+    return rc;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -3005,6 +3177,9 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * stretches more in one part than another keeps that */
     if (order_runs(&SA, &SB, snap, mt)) goto done;
     if (evenout_runs(&SA, &SB, snap, mt, h / step)) goto done;
+    /* a feature drawn anew (an eye shut in one key, open in the other, that is no lid): the
+     * lines round it are not paired across it */
+    if (SA.n && SB.n && redrawn_features(A, B, &SA, &SB, clsA, clsB, step, h, y, snap, mt, lsub, dropA)) goto done;
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {
         if (!mt[i]) continue;

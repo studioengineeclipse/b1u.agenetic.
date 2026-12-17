@@ -379,6 +379,44 @@ was among the shapes, so the pupil stays over the iris. From the shut key to the
 one, the cut iris is uncovered like any other part only the half-open key has, and its cut
 edge, which lies where the lid stops, stays under the lid until the key.
 
+**Features drawn anew.** Sometimes the animator does not move a feature from one key to the
+next but draws it anew. An eye squeezed shut in one key (a short heavy lid, the iris peeking
+under it) is open in the next (a long heavy lash line, the iris, a pupil), drawn so
+differently that the two heavy lines are no lid: one spans more than twice the other, or
+they lie apart. Or an ear is redrawn as the head turns. The lines round such a feature still
+pair with whatever lines of the other key lie nearest, and half way they make a tangle: the
+shut lid and the iris under it pulled onto the open iris, crossing it. So:
+
+- each key's heavy lines are joined into features, as for lids. A feature has a counterpart
+  when half of it or more lies on a lid or a cut line, or is paired with a heavy line of the
+  other key;
+- two features without one, each at least a line spacing long, that come within a line
+  spacing of each other (the first key's carried by the face's move) are a feature drawn
+  anew. They are not if they are one line drawn twice: half the shorter one or more within
+  two sample spacings of the other. Smaller features without a counterpart near either of
+  them join them;
+- a line is round the feature when most of it lies within a line spacing of the feature's
+  heavy lines in its own key. A line of the first key round it, paired with a line round it
+  in the second, is left unpaired.
+
+Each key's drawing of the feature is then drawn whole in its half of the move, carried by
+the face round it, and the feature changes at the middle drawing: a cut from one drawing to
+the other, never the two pulled across each other. No half-open drawing is invented between
+them. Where the face's move lays the heavy lines on each other, they are counterparts: an
+open eye shutting, its lash line carried down onto the squeezed lid, turns from one drawing
+into the other.
+
+On the five triplets of the reference clip (the first and last keys in-betweened, on twos),
+lines are left unpaired in all five: round the near eye (keys 1 to 3; 2 to 4, with the brow;
+4 to 6, as it opens from squeezed shut), round the far eye (3 to 5) and round the ear as the
+head turns (5 to 7). The middle drawing scores a little lower against the animator's own (F
+at 2 px .491, .579, .678, .611 and .870, against .492, .581, .680, .613 and .882). Where
+the animator drew the feature half way, the middle drawing now shows one key's drawing
+whole. In the in-betweens, line ends touching a line fall from 669 to 648. Line ends poking
+1.5 or more through a line go from 74 to 76: two fewer in 2 to 4, four more in 3 to 5. Those
+four are at two places where two lines lie along each other, away from the eye that changed,
+and a hundredth of a pixel tips them either way.
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by

@@ -4010,8 +4010,12 @@ static int ib_clip_below(const double *xy, int n, double cx, double apex, double
  * squeezed shut, low (a heavy line nearly straight at y 154 to 155.5, where the lower lid is). 4:
  * open with the lid's ends free (a heavy arch 18 either side of the middle, its top at 136 and its
  * ends at 142, short of the corners and well above the squeezed line; a light lower lid below
- * that line; the iris and pupil toward the outer corner, reaching 4 past the lid's end) */
-static char *ib_eye_key(int state) {
+ * that line; the iris and pupil toward the outer corner, reaching 4 past the lid's end). 5:
+ * squeezed, drawn as an animator draws it anew (a short heavy lid 18 long, the bottom of the
+ * iris peeking under it). 6: open, drawn anew (a heavy lash line arching 40 long over the eye,
+ * the iris looking aside under it, a heavy bar of a pupil, a light lower lid). dx: the eyes
+ * moved along the face */
+static char *ib_eye_key_at(int state, double dx) {
     size_t cap = 64000, L = 0;
     char *o = malloc(cap);
     double xy[2 * 64], cut[2 * 128];
@@ -4036,7 +4040,31 @@ static char *ib_eye_key(int state) {
     ib_poly(o, cap, &L, brows, 3, 0, light), ib_poly(o, cap, &L, brows + 6, 3, 0, light);
     ib_poly(o, cap, &L, nose, 3, 0, light), ib_poly(o, cap, &L, mouth, 3, 0, light);
     for (int e = 0; e < 2; e++) {
-        double cx = e ? 245 : 155, side = e ? 1 : -1, apex = state == 1 ? 130 : 141, ix = cx + 2 * side;
+        double cx = (e ? 245 : 155) + dx, side = e ? 1 : -1, apex = state == 1 ? 130 : 141, ix = cx + 2 * side;
+        if (state == 5) {
+            for (int i = 0; i < 10; i++) {
+                double t = (2.0 * i - 9) / 9;
+                xy[2 * i] = cx - 9 + 2.0 * i, xy[2 * i + 1] = 147 - 0.5 * (1 - t * t);
+            }
+            ib_poly(o, cap, &L, xy, 10, 0, heavy);
+            for (int i = 0; i <= 12; i++) xy[2 * i] = cx + 5 * cos(M_PI * i / 12), xy[2 * i + 1] = 148.5 + 3 * sin(M_PI * i / 12);
+            ib_poly(o, cap, &L, xy, 13, 0, light);
+            continue;
+        }
+        if (state == 6) {
+            for (int i = 0; i <= 20; i++) {
+                double t = (2.0 * i - 20) / 20;
+                xy[2 * i] = cx - 20 + 2.0 * i, xy[2 * i + 1] = 142 - 10 * (1 - t * t);
+            }
+            ib_poly(o, cap, &L, xy, 21, 0, heavy);
+            double jx = cx + 4 * side, bar[4] = {jx, 142, jx, 150};
+            for (int i = 0; i < 48; i++) xy[2 * i] = jx + 8 * cos(i * M_PI / 24), xy[2 * i + 1] = 146 + 5 * sin(i * M_PI / 24);
+            ib_poly(o, cap, &L, xy, 48, 1, light);
+            ib_poly(o, cap, &L, bar, 2, 0, heavy);
+            for (int i = 0; i <= 12; i++) xy[2 * i] = cx - 12 + 2.0 * i, xy[2 * i + 1] = 157 + 1.2 * sin(M_PI * i / 12);
+            ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
+            continue;
+        }
         if (state >= 3) {
             int nl = 0;
             if (state == 3)
@@ -4090,6 +4118,35 @@ static char *ib_eye_key(int state) {
     }
     snprintf(o + L, cap - L, "</svg>\n");
     return o;
+}
+
+static char *ib_eye_key(int state) { return ib_eye_key_at(state, 0); }
+
+/* the left eye's stroked lines in an SVG text (the lines wholly in its box), sampled into xy (at
+ * most max points); returns how many. *len: their length */
+static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *len) {
+    static double pts[2 * 8192];
+    char err[256];
+    int k = 0, ns = 0;
+    *len = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        double bx[6];
+        if (!sh[i].stroke) continue;
+        ib_extent(&sh[i], bx, 0, 0);
+        if (bx[0] < 120 || bx[2] > 190 || bx[1] < 115 || bx[3] > 170) continue;
+        int np = ib_points(&sh[i], pts, 8192);
+        for (int j = 0; j < np && k < max; j++, k++) {
+            double step = j ? hypot(pts[2 * j] - pts[2 * j - 2], pts[2 * j + 1] - pts[2 * j - 1]) : 0;
+            if (step < 3) *len += step; /* not across a move to another piece */
+            xy[2 * k] = pts[2 * j], xy[2 * k + 1] = pts[2 * j + 1];
+        }
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return k;
 }
 
 static char *ib_read(const char *path, size_t *n) {
@@ -4739,6 +4796,48 @@ static void test_inbetween(void) {
         }
         CHECK(iris_top[0] > iris_top[1] + 2, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
         free(ka), free(kb);
+    }
+    /* an eye the animator drew anew: squeezed shut in one key (a short heavy lid, the bottom of the
+     * iris peeking under it), open in the next (a heavy lash line arching over the eye, the iris
+     * looking aside, a heavy bar of a pupil, a lower lid). The two heavy lines are no lid (one spans
+     * more than twice the other) and have no counterparts. Paired line by line, the squeezed lid
+     * and the iris under it are pulled onto the open iris, and half way they make a broken iris
+     * that crosses it. So each key's eye is drawn whole in its half of the move, where its key
+     * drew it (the face holds still), and the eye changes at the middle drawing. Eyes that only
+     * move stay paired. */
+    {
+        char *ka = ib_eye_key(5), *kb = ib_eye_key(6);
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        static double ea[2 * 8192], eb[2 * 8192], em[2 * 8192];
+        double la = 0, lb = 0;
+        int na = ib_eye_lines(ka, strlen(ka), ea, 8192, &la), nb = ib_eye_lines(kb, strlen(kb), eb, 8192, &lb);
+        static const float us[4] = {0.25f, 0.4f, 0.6f, 0.75f};
+        for (int c = 0; c < 4; c++) {
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, us[c], &len, &st, err, sizeof err);
+            double lm = 0, off = 0, lk = us[c] < 0.5 ? la : lb;
+            int nm = mid ? ib_eye_lines(mid, len, em, 8192, &lm) : 0, nk = us[c] < 0.5 ? na : nb;
+            const double *ek = us[c] < 0.5 ? ea : eb;
+            for (int i = 0; i < nm; i++) {
+                double bd = 1e18;
+                for (int j = 0; j < nk; j++) bd = fmin(bd, (em[2 * i] - ek[2 * j]) * (em[2 * i] - ek[2 * j]) + (em[2 * i + 1] - ek[2 * j + 1]) * (em[2 * i + 1] - ek[2 * j + 1]));
+                off = fmax(off, sqrt(bd));
+            }
+            CHECK(mid && nm > 0 && off < 0.5 && fabs(lm / lk - 1) < 0.1, "an eye drawn anew, at u = %.2f: the %s key's eye, whole: its lines %.2f off it at worst, %.0f%% of its length",
+                  us[c], us[c] < 0.5 ? "first" : "second", off, 100 * lm / lk);
+            free(mid);
+        }
+        CHECK(st.vanishing == 4 && st.appearing >= 8, "the squeezed eyes' lines are not paired across: %d lines only in the first key, %d only in the second", st.vanishing,
+              st.appearing);
+        free(ka), free(kb);
+        for (int state = 5; state <= 6; state++) {
+            char *ma = ib_eye_key_at(state, 0), *mb = ib_eye_key_at(state, 3);
+            char *mid = b1u_ib_pair(ma, strlen(ma), mb, strlen(mb), &so, 0.5f, &len, &st, err, sizeof err);
+            CHECK(mid && st.appearing == 0 && st.vanishing == 0 && st.paired == (state == 5 ? 15 : 19), "an eye %s that moves stays paired: %d lines paired, %d and %d in one key only",
+                  state == 5 ? "squeezed" : "open", st.paired, st.vanishing, st.appearing);
+            free(mid), free(ma), free(mb);
+        }
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
      * lines: the patch the second key cuts in two turns into its two pieces as it rides the
