@@ -123,7 +123,15 @@ static void gen_bezier(const pt *d, int first, int last, const double *u, pt t1,
     double det = c00 * c11 - c01 * c01;
     double al = det != 0 ? (x0 * c11 - x1 * c01) / det : 0, ar = det != 0 ? (c00 * x1 - c01 * x0) / det : 0;
     double seg = plen(psub(p3, p0)), eps = 1e-6 * seg;
-    if (al < eps || ar < eps || al > 2 * seg + 1 || ar > 2 * seg + 1) al = ar = seg / 3;
+    /* handles that reach so far along the chord that the curve goes back along it in the middle
+     * (a hook where the line doubles back, or a loop) are no fit, as handles that point backward
+     * are none: then the shorter handles below, and the span is split if they miss. The curve's
+     * way along the chord moves as the quadratic with Bernstein coefficients a1, seg - a1 - a2,
+     * a2 (a1, a2: how far the handles reach along it), which goes below zero when the middle one
+     * is negative and its square exceeds a1 * a2 */
+    double a1 = seg > 0 ? al * pdot(t1, psub(p3, p0)) / seg : 0, a2 = seg > 0 ? -ar * pdot(t2, psub(p3, p0)) / seg : 0, m = a1 + a2 - seg;
+    int back = a1 > 0 && a2 > 0 && m > 0 && m * m > a1 * a2;
+    if (al < eps || ar < eps || al > 2 * seg + 1 || ar > 2 * seg + 1 || back) al = ar = seg / 3;
     bz[0] = p0;
     bz[1] = padd(p0, pmul(t1, al));
     bz[2] = padd(p3, pmul(t2, ar));

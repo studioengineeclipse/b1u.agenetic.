@@ -4149,6 +4149,37 @@ static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *
     return k;
 }
 
+/* the cubics of an SVG text that go back along their chord: a hook where the line doubles back,
+ * or a loop (the way along the chord, a quadratic in Bernstein form a1, chord - a1 - a2, a2,
+ * goes below zero); -1 if it does not parse */
+static int ib_hooks(const char *svg, size_t n) {
+    char err[256];
+    int ns = 0, hooks = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return -1;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        double px = 0, py = 0, fx = 0, fy = 0;
+        for (int c = 0; c < sh[i].ncmd; c++) {
+            const b1u_path_cmd *k = &sh[i].cmd[c];
+            if (k->op == B1U_PATH_CUBIC) {
+                double cx = k->p[4] - px, cy = k->p[5] - py, seg = hypot(cx, cy);
+                if (seg > 1e-9) {
+                    double a1 = ((k->p[0] - px) * cx + (k->p[1] - py) * cy) / seg, a2 = ((k->p[4] - k->p[2]) * cx + (k->p[5] - k->p[3]) * cy) / seg;
+                    double m = a1 + a2 - seg;
+                    hooks += a1 > 0 && a2 > 0 && m > 0 && m * m > a1 * a2;
+                }
+                px = k->p[4], py = k->p[5];
+            } else if (k->op == B1U_PATH_MOVE) px = fx = k->p[0], py = fy = k->p[1];
+            else if (k->op == B1U_PATH_LINE) px = k->p[0], py = k->p[1];
+            else px = fx, py = fy;
+        }
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return hooks;
+}
+
 static char *ib_read(const char *path, size_t *n) {
     uint8_t *t = b1u_read_file(path, n);
     return (char *)t;
@@ -4826,6 +4857,9 @@ static void test_inbetween(void) {
             }
             CHECK(mid && nm > 0 && off < 0.5 && fabs(lm / lk - 1) < 0.1, "an eye drawn anew, at u = %.2f: the %s key's eye, whole: its lines %.2f off it at worst, %.0f%% of its length",
                   us[c], us[c] < 0.5 ? "first" : "second", off, 100 * lm / lk);
+            /* the curves written for the moved lines never double back (a hook at a turn) */
+            int hooks = mid ? ib_hooks(mid, len) : -1;
+            CHECK(hooks == 0, "and no curve in the drawing goes back along itself: %d do", hooks);
             free(mid);
         }
         CHECK(st.vanishing == 4 && st.appearing >= 8, "the squeezed eyes' lines are not paired across: %d lines only in the first key, %d only in the second", st.vanishing,

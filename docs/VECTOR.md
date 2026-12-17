@@ -67,7 +67,10 @@ and colour otherwise.
    and runs along the frame are pinned to it exactly. Corners are kept where the outline
    turns more than about 63° at a three-step scale. Between corners, four binomial passes
    smooth the outline. Schneider's method fits cubic Béziers within `--tolerance` pixels
-   (0.6).
+   (0.6). A cubic whose handles reach so far along its chord that it would go back along
+   itself (a hook where the outline turns, or a loop) is not taken: short handles are
+   tried, and the span is split if they miss. On six frames of the reference clip this
+   took out six hooks, up to 0.23 back; the drawn frames changed in a few pixels.
 6. **Paint.** A region's paint comes from its inside pixels (not its edge pixels) in
    sRGB. A plane is fitted to them, and its main direction is taken. When the colour
    changes by more than three levels across the region, the region gets a
@@ -543,7 +546,13 @@ circle spline through the keys' centres, so a breakdown bends its path.
 - `--png` draws each drawing; `--video out.gif|.avi|.y4m` renders the sequence.
 - Paint is blended between the keys. The paper stays where it is.
 - `--tolerance` sets how closely the written curves follow the moved lines (0.1 drawing
-  units).
+  units). No written curve goes back along itself: a cubic that would (a hook where a line
+  turns sharply) is fitted again with short handles, or split. On the five triplets of the
+  reference clip, the five in-betweens of each had about 250 such hooks, up to 1.55 back;
+  now one is left, going back by less than a hundredth. The middle drawings score as
+  before against the animator's (F at 2 px .490, .579, .676, .610 and .869, against .491,
+  .579, .678, .611 and .870). Line ends poking through a line go from 76 to 75, and those
+  touching one from 648 to 638.
 
 It is deterministic. It uses only + − × ÷ and square roots, with its own series for
 turns, so the same keys give the same bytes on every machine.
@@ -606,6 +615,22 @@ turns, so the same keys give the same bytes on every machine.
     open key's lower lid, and the open lid and the iris come whole at the middle drawing: a
     quarter of the way there is no lid over the eye, and half way its top is at 133.3,
     above where the open key has it (136).
+- An eye drawn anew: squeezed shut in one key (a short heavy lid, the bottom of the iris
+  peeking under it) and open in the next (a heavy lash line arching 40 over it, the iris to
+  one side with a heavy bar of a pupil, a lower lid), in-betweened on even spacing with the
+  lines paired by shape:
+  - a quarter and 0.4 of the way, the eye is the first key's, whole: its lines within 0.09
+    of it, their length within 0.1%. At 0.6 and three quarters it is the second key's
+    (within 0.08, the same length);
+  - the squeezed eyes' 4 lines (the face has two eyes) are only in the first key's half,
+    the open eyes' 8 or more only in the second's;
+  - either key's eye moved 3 to the right pairs whole with itself: 15 and 19 lines paired,
+    none left over;
+  - no curve in the drawing goes back along itself.
+  - Paired line by line instead, the drawing is 1.5 to 2.3 off either key's eye. With the
+    curves written as before, the curve under each lid (the drawing has two eyes) had a
+    hook where it starts, and a quarter of the way the eye was 0.21 off the first key's and
+    4% too long.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
