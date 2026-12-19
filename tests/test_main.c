@@ -4122,13 +4122,13 @@ static char *ib_eye_key_at(int state, double dx) {
 
 static char *ib_eye_key(int state) { return ib_eye_key_at(state, 0); }
 
-/* the left eye's stroked lines in an SVG text (the lines wholly in its box), sampled into xy (at
- * most max points); returns how many. *len: their length */
-static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *len) {
+/* the stroked lines of an SVG text wholly in the box b (x0, y0, x1, y1), sampled into xy (at most
+ * max points); returns how many. *len: their length, *nl: how many lines */
+static int ib_box_lines(const char *svg, size_t n, const double *b, double *xy, int max, double *len, int *nl) {
     static double pts[2 * 8192];
     char err[256];
     int k = 0, ns = 0;
-    *len = 0;
+    *len = 0, *nl = 0;
     b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
     if (!s) return 0;
     b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
@@ -4136,7 +4136,8 @@ static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *
         double bx[6];
         if (!sh[i].stroke) continue;
         ib_extent(&sh[i], bx, 0, 0);
-        if (bx[0] < 120 || bx[2] > 190 || bx[1] < 115 || bx[3] > 170) continue;
+        if (bx[0] < b[0] || bx[2] > b[2] || bx[1] < b[1] || bx[3] > b[3]) continue;
+        (*nl)++;
         int np = ib_points(&sh[i], pts, 8192);
         for (int j = 0; j < np && k < max; j++, k++) {
             double step = j ? hypot(pts[2 * j] - pts[2 * j - 2], pts[2 * j + 1] - pts[2 * j - 1]) : 0;
@@ -4147,6 +4148,55 @@ static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *
     b1u_svg_shapes_free(sh, ns);
     b1u_svg_free(s);
     return k;
+}
+
+/* the left eye's stroked lines in an SVG text (the lines wholly in its box) */
+static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *len) {
+    static const double box[4] = {120, 115, 190, 170};
+    int nl = 0;
+    return ib_box_lines(svg, n, box, xy, max, len, &nl);
+}
+
+/* a fold (a collar's or a sleeve's): a line that runs out along a gentle curve, turns round and
+ * runs back 4 below it, moved dy down; its points into xy, how many returned. The first 65 run
+ * out to the middle of the turn */
+static int ib_fold_pts(double *xy, double dy) {
+    int n = 0;
+    for (int i = 0; i <= 60; i++) xy[2 * n] = 240 + i, xy[2 * n + 1] = 200 + dy + 6 * sin(M_PI * i / 60), n++;
+    for (int i = 1; i < 8; i++) {
+        double a = -M_PI / 2 + M_PI * i / 8;
+        xy[2 * n] = 300 + 2 * cos(a), xy[2 * n + 1] = 202 + dy + 2 * sin(a), n++;
+    }
+    for (int i = 0; i <= 60; i++) xy[2 * n] = 300 - i, xy[2 * n + 1] = 204 + dy + 6 * sin(M_PI * (60 - i) / 60), n++;
+    return n;
+}
+
+/* a drawing that holds still (the top of a head, hair, eyes, a neck, a collar) with a fold below
+ * it: drawn as one line in the first key, and in the second as two, broken in its turn (as a
+ * tracer may break it), and moved dy down */
+static char *ib_fold_key(int second, double dy) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 160];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    L += (size_t)snprintf(o + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                          "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
+    for (int i = 0; i <= 48; i++) xy[2 * i] = 200 + 80 * cos(M_PI + M_PI * i / 48), xy[2 * i + 1] = 150 + 80 * sin(M_PI + M_PI * i / 48);
+    ib_poly(o, cap, &L, xy, 49, 0, ink);
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i <= 12; i++) xy[2 * i] = 150 + 50 * k + 2.5 * i, xy[2 * i + 1] = 85 + 40 * i / 12.0 - 25 * sin(M_PI * i / 12);
+        ib_poly(o, cap, &L, xy, 13, 0, ink);
+    }
+    static const double eyes[] = {160, 140, 185, 138, 215, 138, 240, 140}, neck[] = {182, 228, 178, 295, 218, 228, 222, 295},
+                        collar[] = {120, 250, 160, 262, 178, 262, 222, 262, 240, 262, 280, 250};
+    ib_poly(o, cap, &L, eyes, 2, 0, ink), ib_poly(o, cap, &L, eyes + 4, 2, 0, ink);
+    ib_poly(o, cap, &L, neck, 2, 0, ink), ib_poly(o, cap, &L, neck + 4, 2, 0, ink);
+    ib_poly(o, cap, &L, collar, 3, 0, ink), ib_poly(o, cap, &L, collar + 6, 3, 0, ink);
+    int n = ib_fold_pts(xy, second ? dy : 0);
+    if (second) ib_poly(o, cap, &L, xy, 65, 0, ink), ib_poly(o, cap, &L, xy + 2 * 65, n - 65, 0, ink);
+    else ib_poly(o, cap, &L, xy, n, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
 }
 
 /* the cubics of an SVG text that go back along their chord: a hook where the line doubles back,
@@ -4872,6 +4922,38 @@ static void test_inbetween(void) {
                   state == 5 ? "squeezed" : "open", st.paired, st.vanishing, st.appearing);
             free(mid), free(ma), free(mb);
         }
+    }
+    /* a fold that the second key draws as two lines, broken in its turn (a tracer breaks lines
+     * where it will), and moved 3 down. Snapped sample by sample, both its runs went onto one of
+     * the two (they lie 4 apart), out along it and back, which the pairing rightly drops (a line
+     * folded over itself): the fold was gone at the middle drawing, and the second key's two
+     * pieces came in there, a line spacing's fraction off where they belong. Fitted again on its
+     * own (refit_lines), it lies on both, and it moves down whole, one line all the way */
+    {
+        static double fx[2 * 8192], fe[2 * 160];
+        static const double fbox[4] = {230, 190, 310, 220};
+        static const float us[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_fold_key(0, 3), *kb = ib_fold_key(1, 3);
+        double lk = 0;
+        int ne = ib_fold_pts(fe, 0);
+        for (int i = 1; i < ne; i++) lk += hypot(fe[2 * i] - fe[2 * i - 2], fe[2 * i + 1] - fe[2 * i - 1]);
+        for (int c = 0; c < 3; c++) {
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, us[c], &len, &st, err, sizeof err);
+            double lm = 0, off = 0;
+            int nl = 0, nm = mid ? ib_box_lines(mid, len, fbox, fx, 8192, &lm, &nl) : 0;
+            ib_fold_pts(fe, 3 * us[c]);
+            for (int i = 0; i < nm; i++) off = fmax(off, ib_to_poly(fx[2 * i], fx[2 * i + 1], fe, ne));
+            CHECK(mid && st.paired == 11 && st.vanishing == 0 && st.appearing == 0,
+                  "a fold the other key draws as two lines pairs with both, at u = %.2f: %d lines paired, %d and %d in one key only", us[c], st.paired, st.vanishing,
+                  st.appearing);
+            CHECK(nl == 1 && off < 0.5 && fabs(lm / lk - 1) < 0.05, "and it moves whole, one line: %d drawn, %.2f off where it belongs at worst, %.0f%% of its length", nl,
+                  off, 100 * lm / lk);
+            free(mid);
+        }
+        free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
      * lines: the patch the second key cuts in two turns into its two pieces as it rides the

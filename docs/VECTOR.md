@@ -420,6 +420,52 @@ whole. In the in-betweens, line ends touching a line fall from 669 to 648. Line 
 four are at two places where two lines lie along each other, away from the eye that changed,
 and a hundredth of a pixel tips them either way.
 
+**Lines the pairing loses.** Some lines of the first key lie on a line of the second and are
+still left unpaired, so they pop at the middle drawing: the first key's line goes and the
+second's comes in. Two causes:
+
+- the second key draws the line in pieces, broken where the first key's is not (a tracer
+  breaks lines where it will). A thin fold whose two sides lie a few pixels apart is the
+  plain case. Its points snap side by side onto the second key's two lines, but a line keeps
+  to one partner, so the side that landed on the other line is moved onto the partner, 4
+  away. The fold then runs out along one line and back, a run folded back on itself, and
+  is dropped whole;
+- the field carries the line a pairing reach or more off its counterpart, as a jaw that
+  turns with the head beside a neck that holds still.
+
+So each line of the first key that would vanish (too little of it paired) is fitted again
+on its own. From where the field carried it, the similarity that lays it best on the second
+key's points that no paired line reached is found by a few rounds of taking, for each of its
+points, the nearest such point running its way, then fitting (turned 30° at most, scaled by
+0.8 to 1.25). Where 80% or more of the line then lies within 1.5 sample spacings of those
+points, and half of it within 0.75, it pairs with them where it lies on them. Longer lines
+go first, and what one takes the next cannot. The lines round a feature drawn anew are left
+out, in both keys, so the feature still changes whole at the middle drawing: fitted, parts
+of a squeezed-shut eye went onto the open one, and the eye half turned and half popped.
+
+And a line of the first key that does vanish now lets go of the second key's points it had
+reached. Before, they were drawn by neither line from the middle drawing to the key: gaps
+in the far eye's upper arc and in a hair clip, 3 to 5.
+
+On the five triplets of the reference clip (the first and last keys in-betweened, on twos):
+
+| | before | after |
+|---|---|---|
+| ink of the first key gone at the middle drawing (px) | 680, 735, 728, 515, 712 | 545, 680, 524, 378, 309 |
+| ink of the second key in from the middle drawing (px) | 1,878, 2,007, 2,119, 1,381, 1,202 | 1,796, 1,955, 1,975, 1,251, 836 |
+| middle drawing against the animator's, F at 2 px | .490, .579, .676, .610, .869 | .498, .578, .683, .608, .866 |
+| line ends poking 1.5 or more through a line / touching one | 75 / 638 | 77 / 638 |
+
+The collar's fold (5 to 7) now moves from key to key instead of switching. Scored in a small
+box round each of the 63 lines fitted again, against the animator's middle drawing, 20 are
+nearer it than before, 22 the same and 21 further, most by a hundredth or two. The far moves
+hold up: the seven short lines moved more than half their length (7 to 17), taken out again,
+score lower round them every time (round a lock of hair .24 against .40, round a strand by
+the ear .35 against .48). The largest losses (.10) are where the two keys draw a feature
+differently and not heavily, so it now changes over the move rather than at the middle
+drawing. A nose angular in one key and round in the next (5 to 7) is half way between, more
+pointed than the animator's, which is already round there (.90 against 1.00 round it).
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -631,6 +677,12 @@ turns, so the same keys give the same bytes on every machine.
     curves written as before, the curve under each lid (the drawing has two eyes) had a
     hook where it starts, and a quarter of the way the eye was 0.21 off the first key's and
     4% too long.
+- A fold (out 60 along a gentle curve, round and back 4 below) that the second key draws as
+  two lines broken in its turn, and moves 3 down, under a drawing that holds still, on even
+  spacing with the lines paired by shape: all 11 lines pair, none in one key only, and a
+  quarter, half and three quarters of the way the fold is one line, 0.16, 0.22 and 0.27 off
+  where it belongs, its whole length. Before, the fold was gone from the middle drawing and
+  the second key's two lines were there instead, 1.56 off.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -652,9 +704,15 @@ turns, so the same keys give the same bytes on every machine.
   (`--mode color`) in-between poorly, because thin lines break into fragments.
 - Geometry pairing follows a drawing that moves, turns, or bends at its joints, and
   features that move inside a still outline. It cannot tell which lines match when the
-  keys differ by more than their placement, such as a head turned from front to profile,
-  or lines that split or merge. Such lines are each in their own key's half of the
-  drawings. Give the keys matching ids, or draw a breakdown between them.
+  keys differ by more than their placement, such as a head turned from front to profile.
+  A line one key draws in pieces pairs when it fits on them, but a line the two keys draw
+  over different stretches (a jaw line that runs higher in one key and lower in the
+  other) does not. Such lines are each in their own key's half of the drawings. Give the
+  keys matching ids, or draw a breakdown between them.
+- On the reference blink with a head turn (keys 3 and 5), 1,975 px of the second key's
+  lines still come in at the middle drawing. About 7% of it is round the far eye, found
+  drawn anew. The rest is the eyes opening, the mouth opening, the hair's whorl and the
+  tips of the bangs redrawn, and the jaw and neck drawn over different stretches.
 - A line the tracer breaks into many short pieces (an eye half hidden under hair) can pair
   piece by piece with the wrong pieces, and the pieces cross on the way.
 - A lid is found only where it is drawn heavier than most of the line, and only where its

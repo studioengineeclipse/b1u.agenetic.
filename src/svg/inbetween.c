@@ -2800,9 +2800,11 @@ static double box_gap2(const double *p, const double *q) {
  * when most of its samples lie within h of its key's samples of the redrawn features. A line of
  * A round one, whose partner (the line of B most of its paired samples land on) is round one
  * too, is unpaired (mt cleared). Lids, and the lines cut_lines drops, are left as they are.
- * Returns -1 when out of memory. */
+ * The lines round redrawn features are marked in rda (A's) and rdb (B's), which the caller
+ * zeroes. Returns -1 when out of memory. */
 static int redrawn_features(const drawing *A, const drawing *B, const sset *SA, const sset *SB, const int *clsA, const int *clsB, double step,
-                            double h, const pt *y, const int *snap, unsigned char *mt, const unsigned char *lsub, const unsigned char *dropA) {
+                            double h, const pt *y, const int *snap, unsigned char *mt, const unsigned char *lsub, const unsigned char *dropA,
+                            unsigned char *rda, unsigned char *rdb) {
     int rc = -1, zmin = (int)ceil(h / step), nmax = SA->n > SB->n ? SA->n : SB->n, seeds = 0;
     double r2 = h * h, tol2 = 4 * step * step;
     unsigned char *hva = heavy_samples(A, SA), *hvb = heavy_samples(B, SB);
@@ -2939,10 +2941,129 @@ static int redrawn_features(const drawing *A, const drawing *B, const sset *SA, 
             if (mt[o + k]) cb[SB->sub[snap[o + k]]] = 0;
         if (D >= 0 && inb[D]) memset(mt + o, 0, (size_t)cnt);
     }
+    memcpy(rda, ina, (size_t)SA->nsub), memcpy(rdb, inb, (size_t)SB->nsub);
     rc = 0;
 done:
     free(hva), free(hvb), free(fa), free(fb), free(xa), free(xb), free(zl), free(oa), free(ob), free(ka), free(kb), free(cb);
     free(hit), free(za), free(zb), free(ina), free(inb), free(bxa), free(bxb);
+    return rc;
+}
+
+/* a line of A pairs when 35% or more of its samples (two at least) landed on lines of B */
+static int line_pairs(int nm, int cnt) { return nm >= (cnt * 35 + 99) / 100 && nm >= 2; }
+
+/* lines of A that would vanish (too little of them landed on B), fitted again each on its own:
+ * from where the field carried the line, the similarity that lays it best on the samples of B
+ * that no line of A reached (a few rounds of taking for each sample the nearest such sample
+ * running its way, then fitting), turned 30 degrees at most and scaled by 0.8 to 1.25. Where 80%
+ * or more of the line then lies within 1.5 sample spacings of them, and half of it within 0.75,
+ * the line pairs with them where it lies on them: a line the other key drew in pieces (each too
+ * short to hold a run), or one the field carried a line spacing or more off its counterpart, as
+ * a jaw that turns with the head beside a neck that holds still. The longer lines are fitted
+ * first; what a fitted line takes is taken. The lines round a feature drawn anew (rda, rdb:
+ * redrawn_features) are left out in both keys, so the feature still changes whole at the middle
+ * drawing; and a line stays as it is where the fit would move its middle more than three line
+ * spacings. */
+#define IB_TAKEN (-1000)
+static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int *clsA, const int *clsB, const unsigned char *cov,
+                       const unsigned char *lsub, const unsigned char *dropA, const unsigned char *rda, const unsigned char *rdb, double step,
+                       double h, pt *y, const pt *rot, int *snap, unsigned char *mt) {
+    int rc = -1, nc = 0, maxn = 0, need = (int)ceil(h / step);
+    if (need < 3) need = 3;
+    int *cw = malloc(sizeof(int) * (size_t)(SB->n + 1)), *ord = malloc(sizeof(int) * (size_t)(SA->nsub + 1)), *jj = NULL;
+    pt *qa = NULL, *qb = NULL;
+    double *w = NULL, *dd = NULL;
+    if (!cw || !ord) goto done;
+    /* B's samples free to take: none that a line of A which pairs reached, nor a lid's or a cut
+     * line's, nor one of a line round a feature drawn anew */
+    for (int j = 0; j < SB->n; j++) cw[j] = cov[j] || rdb[SB->sub[j]] ? IB_TAKEN : clsB[j];
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s], nm = 0;
+        if (!cnt) continue;
+        for (int k = 0; k < cnt; k++) nm += mt[o + k];
+        if (lsub[s] || (!dropA[s] && line_pairs(nm, cnt))) {
+            for (int k = 0; k < cnt; k++)
+                if (mt[o + k]) cw[snap[o + k]] = IB_TAKEN;
+            continue;
+        }
+        if (dropA[s] || rda[s] || cnt < need || clsA[o] < 0) continue;
+        ord[nc++] = s;
+        if (cnt > maxn) maxn = cnt;
+    }
+    if (!nc) {
+        rc = 0;
+        goto done;
+    }
+    /* the longest first, ties by index */
+    for (int a = 1; a < nc; a++) {
+        int v = ord[a], b = a;
+        while (b > 0 && (SA->sn[ord[b - 1]] < SA->sn[v] || (SA->sn[ord[b - 1]] == SA->sn[v] && ord[b - 1] > v))) ord[b] = ord[b - 1], b--;
+        ord[b] = v;
+    }
+    qa = malloc(sizeof(pt) * (size_t)(maxn + 1)), qb = malloc(sizeof(pt) * (size_t)(maxn + 1));
+    w = malloc(sizeof(double) * (size_t)(maxn + 1)), dd = malloc(sizeof(double) * (size_t)(maxn + 1));
+    jj = malloc(sizeof(int) * (size_t)(maxn + 1));
+    if (!qa || !qb || !w || !dd || !jj) goto done;
+    double r0 = 3 * h, racc = 1.5 * step;
+    for (int z = 0; z < nc; z++) {
+        int s = ord[z], cnt = SA->sn[s], o = SA->s0[s], ok = 1;
+        simil c = {1, 0, 0, 0};
+        double r = r0;
+        for (int it = 0; it < 12 && ok; it++) {
+            double m = sqrt(c.lr * c.lr + c.li * c.li), cr = c.lr / m, ci = c.li / m;
+            int n2 = 0;
+            for (int k = 0; k < cnt; k++) {
+                int i = o + k;
+                pt q = sim_apply(&c, y[i]), t = prot(prot(SA->t[i], rot[i].x, rot[i].y), cr, ci);
+                int j = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, r, 0.6);
+                if (j < 0) continue;
+                qa[n2] = y[i], qb[n2] = SB->p[j], dd[n2] = sqrt(pd2(q, SB->p[j])), n2++;
+            }
+            if (n2 < 5 || 2 * n2 < cnt) {
+                ok = 0;
+                break;
+            }
+            memcpy(w, dd, sizeof(double) * (size_t)n2);
+            qsort(w, (size_t)n2, sizeof(double), cmp_dbl);
+            double cut = 2.5 * w[n2 / 2] + step;
+            for (int k = 0; k < n2; k++) w[k] = dd[k] <= cut ? 1 : 0;
+            c = procrustes(qa, qb, w, n2, 0.8, 1.25);
+            r = fmax(2 * step, cut);
+        }
+        if (!ok) continue;
+        double m = sqrt(c.lr * c.lr + c.li * c.li), cr = c.lr / m, ci = c.li / m;
+        if (c.lr <= 0 || fabs(c.li) > 0.5 * m) continue;
+        /* the line's middle moved no more than three line spacings */
+        double mx = 0, my = 0;
+        for (int k = 0; k < cnt; k++) {
+            pt q = sim_apply(&c, y[o + k]);
+            mx += q.x - y[o + k].x, my += q.y - y[o + k].y;
+        }
+        mx /= cnt, my /= cnt;
+        if (mx * mx + my * my > r0 * r0) continue;
+        /* how much of it lies on B's free samples */
+        int on = 0;
+        for (int k = 0; k < cnt; k++) {
+            int i = o + k;
+            pt q = sim_apply(&c, y[i]), t = prot(prot(SA->t[i], rot[i].x, rot[i].y), cr, ci);
+            jj[k] = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, racc, 0.6);
+            if (jj[k] >= 0) dd[on++] = sqrt(pd2(q, SB->p[jj[k]]));
+        }
+        if (10 * on < 8 * cnt) continue;
+        qsort(dd, (size_t)on, sizeof(double), cmp_dbl);
+        if (dd[on / 2] > 0.75 * step) continue;
+        for (int k = 0; k < cnt; k++) {
+            int i = o + k;
+            y[i] = sim_apply(&c, y[i]);
+            mt[i] = jj[k] >= 0;
+            if (jj[k] >= 0) snap[i] = jj[k];
+        }
+        for (int k = 0; k < cnt; k++)
+            if (jj[k] >= 0) cw[jj[k]] = IB_TAKEN;
+    }
+    rc = 0;
+done:
+    free(cw), free(ord), free(jj), free(qa), free(qb), free(w), free(dd);
     return rc;
 }
 
@@ -3179,7 +3300,24 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     if (evenout_runs(&SA, &SB, snap, mt, h / step)) goto done;
     /* a feature drawn anew (an eye shut in one key, open in the other, that is no lid): the
      * lines round it are not paired across it */
-    if (SA.n && SB.n && redrawn_features(A, B, &SA, &SB, clsA, clsB, step, h, y, snap, mt, lsub, dropA)) goto done;
+    {
+        unsigned char *rda = calloc((size_t)SA.nsub + 1, 1), *rdb = calloc((size_t)SB.nsub + 1, 1);
+        int bad = !rda || !rdb;
+        if (!bad && SA.n && SB.n) bad = redrawn_features(A, B, &SA, &SB, clsA, clsB, step, h, y, snap, mt, lsub, dropA, rda, rdb);
+        /* lines of A that would vanish: fitted again on their own (refit_lines) */
+        if (!bad && SA.n && SB.n) bad = refit_lines(&SA, &SB, &gb, clsA, clsB, cov, lsub, dropA, rda, rdb, step, h, y, rot, snap, mt);
+        free(rda), free(rdb);
+        if (bad) goto done;
+    }
+    /* a line of A too little of which landed on B vanishes (below): what it reached of B is B's
+     * own, drawn as a line only B has, not left to a line that is gone (else that part of B is
+     * drawn by nothing until the key) */
+    for (int s = 0; s < SA.nsub; s++) {
+        int cnt = SA.sn[s], o = SA.s0[s], nm = 0;
+        if (!cnt || lsub[s]) continue;
+        for (int k = 0; k < cnt; k++) nm += mt[o + k];
+        if (nm && !line_pairs(nm, cnt)) memset(mt + o, 0, (size_t)cnt);
+    }
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {
         if (!mt[i]) continue;
@@ -3254,7 +3392,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             t->t0 = cnt - 1;
             continue;
         }
-        if (nm < (cnt * 35 + 99) / 100 || nm < 2) {
+        if (!line_pairs(nm, cnt)) {
             t->kind = TK_VANISH;
             for (int k = 0; k < cnt; k++) t->pb[k] = y[o + k];
             continue;
