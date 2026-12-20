@@ -377,6 +377,9 @@ typedef struct {
     int *anc;
     double *aw;
     unsigned char lid; /* a pair of lids (an eye that opens or shuts), paired along the eye */
+    unsigned char ring; /* a closed line of the first key paired along part of its length only:
+                         * opened at its stretch without a partner (the samples after t0), drawn
+                         * whole and closed in the first key's half */
     int ord;           /* drawn where this shape of A is (a whole line drawn for the cut one of A), or -1 */
     double *rv;        /* a line one key has: per sample, when a lid sweeping over it uncovers it
                         * (appearing) or covers it (going), or -2 where none does */
@@ -3542,6 +3545,42 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             while (t->h0 < cnt - 1 && !mt[o + t->h0]) t->h0++;
             while (t->t0 > 0 && !mt[o + t->t0]) t->t0--;
             if (t->t0 < t->h0) t->h0 = 0, t->t0 = cnt - 1;
+        } else if (!A->sh[q->shape].fill) {
+            /* a ring paired along part of its length only (with an open line, or with part of a
+             * line): its samples without a partner went where the field put them and were drawn
+             * to the second key, which has nothing there, and went only at the key (a ring the
+             * second key draws as a C was pressed into a D, the bar across the C's mouth gone at
+             * once at the key). So it is opened at its longest stretch without a partner, four
+             * samples or more, and the samples beside that stretch pressed onto one end of an
+             * open line of B go with it (all but the one furthest from it). That stretch is then
+             * the first key's alone, as the ends of a line paired along part of it are: it rides
+             * the lines round it and goes at the middle drawing, and the first key's half draws
+             * the ring whole and closed */
+            int bl = 0, bs = -1;
+            for (int k = 0; k < cnt; k++) {
+                if (mt[o + k] || !mt[o + (k + cnt - 1) % cnt]) continue;
+                int l = 0;
+                while (l < cnt && !mt[o + (k + l) % cnt]) l++;
+                if (l > bl) bl = l, bs = k;
+            }
+            if (bs >= 0 && bl >= 4 && bl < cnt) {
+                for (int side = 0; side < 2; side++)
+                    for (;;) {
+                        int c = side ? (bs + bl) % cnt : (bs + cnt - 1) % cnt, c2 = side ? (bs + bl + 1) % cnt : (bs + cnt - 2) % cnt;
+                        if (bl + 2 >= cnt || !mt[o + c] || !mt[o + c2] || snap[o + c] != snap[o + c2]) break;
+                        int sj = SB.sub[snap[o + c]], j = snap[o + c] - SB.s0[sj];
+                        if (SB.per[sj] > 0 || (j != 0 && j != SB.sn[sj] - 1)) break;
+                        if (!side) bs = c;
+                        bl++;
+                    }
+                int st = (bs + bl) % cnt;
+                pt *ra = malloc(sizeof(pt) * 2 * (size_t)cnt);
+                if (!ra) goto done;
+                for (int k = 0; k < cnt; k++) ra[k] = t->pa[(st + k) % cnt], ra[cnt + k] = t->pb[(st + k) % cnt];
+                memcpy(t->pa, ra, sizeof(pt) * (size_t)cnt), memcpy(t->pb, ra + cnt, sizeof(pt) * (size_t)cnt);
+                free(ra);
+                t->closed = 0, t->ring = 1, t->t0 = cnt - 1 - bl;
+            }
         }
     }
     /* B's lines (or parts) that no line of A reached: lines only B has */
@@ -5915,7 +5954,7 @@ static int junctions_build(gap *g, int arcs) {
             const track *t = &g->tv.t[k];
             double wt;
             int lo, hi;
-            if (t->closed || t->lid || !line_in_key(g, t, key, &lo, &hi, &wt)) continue;
+            if (t->closed || t->lid || (t->ring && key == 0) || !line_in_key(g, t, key, &lo, &hi, &wt)) continue; /* a ring has no ends */
             const pt *q = key ? t->pb : t->pa;
             for (int e = 0; e < 2; e++) {
                 pt E = q[e ? hi : lo];
@@ -6194,7 +6233,9 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
             int pf = fill && part == 0, ps = stroke && (!split || part == 1);
             sb_str(&sb, "<path d=\"");
             size_t mark = sb.n;
-            if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: in that key's half, whole */
+            if (t->ring && uc < 0.5) /* the first key's ring, whole and closed */
+                put_run(g, &sb, q, n, 1, tol);
+            else if (t->kind == TK_PAIR && !t->closed) /* the ends one key has: in that key's half, whole */
                 put_range(g, &sb, q, n, uc < 0.5 ? 0 : t->h0, uc < 0.5 ? n - 1 : t->t0, tol);
             else if (nv < n) /* the runs a lid has uncovered */
                 put_visible(g, &sb, q, n, t->closed, split && part == 0, tol);

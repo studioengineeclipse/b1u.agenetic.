@@ -4227,6 +4227,31 @@ static char *ib_mouth_key(int second) {
     return o;
 }
 
+/* a ring of radius 12 about (200 + dx, 175): whole (49 points, the last on the first), or open on
+ * its right, 120 degrees of it gone (41 points); its points into xy, how many returned */
+static int ib_ring_pts(double *xy, int open, double dx) {
+    int n = 0;
+    for (int i = 0; i <= (open ? 40 : 48); i++) {
+        double a = open ? M_PI / 3 + (4 * M_PI / 3) * i / 40 : 2 * M_PI * i / 48;
+        xy[2 * n] = 200 + dx + 12 * cos(a), xy[2 * n + 1] = 175 + 12 * sin(a), n++;
+    }
+    return n;
+}
+
+/* a drawing that holds still (ib_still_head) with a ring below it (ib_ring_pts): closed in the
+ * first key, open and 10 to the right in the second */
+static char *ib_ring_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 49];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    int n = ib_ring_pts(xy, second, second ? 10 : 0);
+    ib_poly(o, cap, &L, xy, second ? n : n - 1, !second, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* the cubics of an SVG text that go back along their chord: a hook where the line doubles back,
  * or a loop (the way along the chord, a quadratic in Bernstein form a1, chord - a1 - a2, a2,
  * goes below zero); -1 if it does not parse */
@@ -5012,6 +5037,43 @@ static void test_inbetween(void) {
         }
         CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 1, "and only its corner is drawn anew: %d lines paired, %d only in the first key, %d only in the second",
               st.paired, st.vanishing, st.appearing);
+        free(ka), free(kb);
+    }
+    /* a ring the second key draws open (a C, the third of it on its right gone), 10 to the right,
+     * in a drawing that holds still. Paired along the C, the ring's right side was pressed onto
+     * the C's two ends and drawn closed across them, a D, up to the second key, where the bar
+     * across the C's mouth went at once. Opened where it has no partner (and where it was pressed
+     * onto the C's ends), the ring is the first key's, whole and closed, till the middle drawing,
+     * and a C from there, its mouth on the right 60 degrees wide or more, closing in from the 300
+     * degrees of the ring that pair to the second key's 240; on the ring, moved its share of the
+     * 10, all the way */
+    {
+        static double rx[2 * 8192];
+        static const double rbox[4] = {180, 155, 230, 195};
+        static const float us[4] = {0.25f, 0.4f, 0.6f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_ring_key(0), *kb = ib_ring_key(1);
+        for (int c = 0; c < 4; c++) {
+            int second = us[c] >= 0.5f;
+            double re[2 * 49], lm = 0, off = 0, gap = M_PI, cx = 200 + 10 * us[c];
+            int ne = ib_ring_pts(re, 0, 10 * us[c]);
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, us[c], &len, &st, err, sizeof err);
+            int nl = 0, nm = mid ? ib_box_lines(mid, len, rbox, rx, 8192, &lm, &nl) : 0, hooks = mid ? ib_hooks(mid, len) : -1;
+            for (int i = 0; i < nm; i++) {
+                off = fmax(off, ib_to_poly(rx[2 * i], rx[2 * i + 1], re, ne));
+                gap = fmin(gap, fabs(atan2(rx[2 * i + 1] - 175, rx[2 * i] - cx)));
+            }
+            int shape = second ? gap > M_PI / 6 && lm > 0.95 * 16 * M_PI && lm < 20 * M_PI : fabs(lm / (24 * M_PI) - 1) < 0.05;
+            CHECK(mid && nm > 0 && nl == 1 && off < 1 && shape && hooks == 0,
+                  "a ring the second key opens, at u = %.2f: %s, %.1f to the right: %d lines drawn, %.2f off the ring at worst, %.0f degrees of it, its mouth %.0f "
+                  "degrees wide, %d curves go back",
+                  us[c], second ? "a C" : "the first key's ring", 10 * us[c], nl, off, lm / 12 * 180 / M_PI, 2 * gap * 180 / M_PI, hooks);
+            free(mid);
+        }
+        CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 0, "and it pairs with the C: %d lines paired, %d only in the first key, %d only in the second", st.paired,
+              st.vanishing, st.appearing);
         free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as

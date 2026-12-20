@@ -500,6 +500,32 @@ the eye. Three are new, in the fringe (4 to 6, up to 3.7), which crosses itself 
 before as after. The ends touching a line that come and go all touch
 it exactly (0.00 deep): they are junctions held, not crossings.
 
+**Rings paired along part of their length.** A closed line pairs point by point as any other,
+but a line keeps to one partner, so a ring whose partner is an open line, or part of a line,
+has points left without one. They went where the field put them, and the ring was drawn
+closed through them up to the second key, which has nothing there: they went only at the
+key. A ring the second key draws as a C, its right third gone, was pressed into a D, the bar
+across the C's mouth drawn till the key (3.95 off the ring three quarters of the way). On the
+reference blink (3 to 5), the near eye's outline, a ring in the first key, pairs with most of
+the second key's eye line. The rest of the ring was carried onto a small closed shape beside
+it, which the second key draws as a line of its own, so from the middle drawing the two lay
+over each other, a long loop stretched across, and the ring's part of it went at the key.
+
+So a ring paired along part of its length is opened at its longest stretch without a partner,
+four points or more, together with the points beside that stretch that the pairing pressed
+onto one end of an open line (all but the one furthest from it). That stretch is then the
+first key's alone, as the ends of a line paired along part of it are: it rides the lines round
+it and goes at the middle drawing. The first key's half draws the ring whole and closed.
+
+The ring that opens into a C is now the first key's ring till the middle drawing, within 0.51
+of it, and a C from there, within 0.19 of the ring moved, its mouth 94° wide at 0.6 of the way
+and 105° at three quarters: it closes in from the 300° of the ring that pair to the second
+key's 240°. On the reference clip, one ring is opened (the near eye, 3 to 5). Of the ink drawn
+one frame before the second key (on ones), the part more than 2 px from any of the key's falls
+there from 102 to 61 px (the five triplets: 58, 81, 61, 15 and 75). The middle drawing scores
+.677 against the animator's, from .682 (the stretched loop lay over some of the animator's
+lines). Line ends poking through a line go from 20 to 19 there, and touching one from 151 to 145.
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -724,6 +750,13 @@ turns, so the same keys give the same bytes on every machine.
   the 14, within 0.72 of it, 97% to 100% of its length, and no curve goes back along itself.
   Only the second key's corner is drawn as a line of its own. Before, the corner swung round
   through the lip, 7.47 to 9.38 off.
+- A ring (radius 12) that the second key draws open, a C with its right third gone, 10 to the
+  right, under a drawing that holds still, on even spacing with the lines paired by shape: a
+  quarter and 0.4 of the way it is the first key's ring, whole and closed, within 0.30 and 0.51
+  of it moved that share of the 10; at 0.6 and three quarters it is a C on the ring so moved,
+  within 0.19 and 0.17, its mouth on the right 94° and 105° wide. One line, no curve going back
+  along itself, and the ring pairs with the C. Before, the ring was pressed into a D, its mouth
+  shut up to the key, 1.06 to 3.95 off the ring.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -782,9 +815,12 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 65 ends still poking through a line on the reference clip, 40
+  bar by up to 1.4. Of the 64 ends still poking through a line on the reference clip, 39
   are of lines only one key has: carried by the lines round them, they cross the line they
-  stand on a few pixels from the end that is held (3.35 at the median).
+  stand on a few pixels from the end that is held (3.3 at the median).
+- Some ink still goes at the keys: of the ink drawn one frame before the second key (on
+  ones), 290 px over the reference clip's five triplets lies more than 2 px from any of the
+  key's, and 31 px of the frame after the first key (1 to 3) from any of that key's.
 - A line's end drawn anew because it turns over is carried by the lines round it, as a line
   only one key has is, not by the line it continues. Beside eyes that hold still, the
   mouth's turned-up corner moves less than its lip: at the middle drawing its tip is 1.3
