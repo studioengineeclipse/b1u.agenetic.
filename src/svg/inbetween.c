@@ -3170,6 +3170,15 @@ done:
     return rc;
 }
 
+/* the samples a run of a line of cnt samples on one line of the other key needs to be kept: a
+ * line spacing (h) of them, or most of a short line; three at least */
+static int run_need(int cnt, double h, double step) {
+    int minrun = (int)ceil(h / step), need = (cnt * 6 + 9) / 10;
+    if (minrun < 3) minrun = 3;
+    if (need > minrun) need = minrun;
+    return need < 3 ? 3 : need;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -3237,10 +3246,8 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     /* a line's samples are kept on B only in runs that stay on one line of B for at least a
      * line spacing (h): a sample that jumps to a neighbouring line of B is noise, not a match */
     {
-        int minrun = (int)ceil(h / step);
-        if (minrun < 3) minrun = 3;
         for (int s = 0; s < SA.nsub; s++) {
-            int cnt = SA.sn[s], o = SA.s0[s];
+            int cnt = SA.sn[s], o = SA.s0[s], need = run_need(cnt, h, step);
             for (int k = 0; k < cnt;) {
                 if (snap[o + k] < 0) {
                     k++;
@@ -3253,9 +3260,6 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                     if (j < 0 && e - last > 2) break;
                     if (j >= 0) last = e;
                 }
-                int need = (cnt * 6 + 9) / 10; /* a short line: most of it */
-                if (need > minrun) need = minrun;
-                if (need < 3) need = 3;
                 int ok = last - k + 1 >= need;
                 for (int z = k; z <= last; z++)
                     if (snap[o + z] >= 0) mt[o + z] = (unsigned char)ok;
@@ -3283,10 +3287,18 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * B than the one most of the line's samples snapped to goes to that line instead, when it is
      * within twice the snapping reach there (the top of an eye is not the lid drawn just over it,
      * though the field leaned the eye's top up onto the lid). Where that line is further (a line
-     * of A that B draws as two, split at a junction) it stays. */
+     * of A that B draws as two, split at a junction) it stays. And a sample so moved that joins
+     * no run on that line long enough to keep (run_need; gaps of two or fewer bridged) goes back
+     * where it was: the few samples at the end of a piece of B that B's main line reached across
+     * a gap, moved onto it, were left alone on it when the main line's own run went (a stretch of
+     * the line pressed onto a short stroke), and the line was drawn on to them and back, a knot
+     * (the top of a head in c35 5 to 7) */
     {
-        int *cs = malloc(sizeof(int) * 2 * (size_t)(SA.n + 1));
-        if (!cs) goto done;
+        int *cs = malloc(sizeof(int) * 2 * (size_t)(SA.n + 1)), *old = malloc(sizeof(int) * (size_t)(SA.n + 1));
+        if (!cs || !old) {
+            free(cs), free(old);
+            goto done;
+        }
         for (int s = 0; s < SA.nsub; s++) {
             int cnt = SA.sn[s], o = SA.s0[s], nd = 0;
             for (int k = 0; k < cnt; k++) {
@@ -3301,6 +3313,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             for (int z = 1; z < nd; z++)
                 if (cs[2 * z + 1] > dc || (cs[2 * z + 1] == dc && cs[2 * z] < D)) D = cs[2 * z], dc = cs[2 * z + 1];
             int bo = SB.s0[D], bn = SB.sn[D];
+            for (int k = 0; k < cnt; k++) old[o + k] = -1;
             for (int k = 0; k < cnt; k++) {
                 int i = o + k;
                 if (!mt[i] || SB.sub[snap[i]] == D) continue;
@@ -3311,10 +3324,48 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                     double d = pd2(SB.p[j], y[i]);
                     if (d < bd && fabs(pdot(SB.t[j], ta)) >= 0.5) bd = d, bj = j;
                 }
-                if (bj >= 0) snap[i] = bj;
+                if (bj >= 0) old[i] = snap[i], snap[i] = bj;
+            }
+            /* the runs on D, a closed line read from its longest gap or else from a change of
+             * partner (as order_runs reads it): the moves into one too short go back */
+            int need = run_need(cnt, h, step), k0 = 0;
+            if (SA.per[s] > 0) {
+                int bl = 0;
+                k0 = -1;
+                for (int k = 0; k < cnt; k++) {
+                    if (mt[o + k] || !mt[o + (k + cnt - 1) % cnt]) continue;
+                    int l = 0;
+                    while (l < cnt && !mt[o + (k + l) % cnt]) l++;
+                    if (l > bl) bl = l, k0 = k;
+                }
+                for (int k = 0; k < cnt && k0 < 0; k++) {
+                    int kp = (k + cnt - 1) % cnt;
+                    if (mt[o + k] && mt[o + kp] && SB.sub[snap[o + k]] != SB.sub[snap[o + kp]]) k0 = k;
+                }
+                if (k0 < 0) continue;
+            }
+            for (int q = 0; q < cnt;) {
+                int k = (k0 + q) % cnt;
+                if (!mt[o + k] || SB.sub[snap[o + k]] != D) {
+                    q++;
+                    continue;
+                }
+                int lq = q;
+                for (int e = q + 1; e < cnt; e++) {
+                    int ke = (k0 + e) % cnt;
+                    if (mt[o + ke] && SB.sub[snap[o + ke]] != D) break;
+                    if (!mt[o + ke] && e - lq > 2) break;
+                    if (mt[o + ke]) lq = e;
+                }
+                if (lq - q + 1 < need)
+                    for (int z = q; z <= lq; z++) {
+                        int i = o + (k0 + z) % cnt;
+                        if (old[i] >= 0) snap[i] = old[i];
+                    }
+                q = lq + 1;
             }
         }
-        free(cs);
+        free(cs), free(old);
     }
     /* each kept run laid along its line of B in order: the samples' partners chosen again by
      * dynamic programming, B's index moving on by 0, 1 or 2 samples for each sample of A (one

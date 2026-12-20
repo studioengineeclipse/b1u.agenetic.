@@ -526,6 +526,31 @@ there from 102 to 61 px (the five triplets: 58, 81, 61, 15 and 75). The middle d
 .677 against the animator's, from .682 (the stretched loop lay over some of the animator's
 lines). Line ends poking through a line go from 20 to 19 there, and touching one from 151 to 145.
 
+**Samples left alone on a line.** A line pairs with one line of the other key where it can: a
+sample that landed on another line than the one most of the line's samples landed on moves to
+that line when it is within twice the snapping reach there. On the reference clip (5 to 7) the
+top of the head is one long line in the first key, and three pieces in the second: a W of hair
+at the left, a short Γ stroke, and a piece at the right. Most of the line's samples first
+landed on the Γ, so the samples at the W's end, which the Γ's leg reaches across a gap, were
+moved onto the leg. Then the Γ's own run went (twenty pixels of the line pressed onto six of
+the stroke), and the three moved samples were left alone on the leg, about 10 px on from where
+the field put them. The line ran on to them and back: a knot in the top of the head from the
+middle drawing to the key.
+
+Now a sample moved onto the line most of its line landed on goes back where it was when it
+joins no run there long enough to keep: the same length a run needs to be kept at first (a
+line spacing, or most of a short line), gaps of two samples or fewer bridged. A closed line is
+read from its longest gap, as runs are ordered. The top of the head is now one clean curve
+through the middle drawing (the second key's tracing has no line across most of it, so that
+ink still goes at the key, as before). On the reference clip, the knot in the head and more
+like it go: a Z where a line near the bottom of the frame ran over itself (1 to 3), a hook at
+a line's end and a kink where another turns (3 to 5), and a tail on a line by the eye (5 to
+7). Over the five in-betweens of each triplet, the places where a line turns back more than
+120° within 2 px fall from 213 to 194 (71 to 67, 28, 42 to 35, 34 and 38 to 30). The middle
+drawings score .509, .584, .679, .610 and .868 against the animator's, from .507, .589, .677,
+.610 and .870. Line ends poking through a line go from 64 to 63. Ink of the frame before the
+second key (on ones) more than 2 px from any of the key's goes from 290 to 263 px.
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -757,6 +782,12 @@ turns, so the same keys give the same bytes on every machine.
   within 0.19 and 0.17, its mouth on the right 94° and 105° wide. One line, no curve going back
   along itself, and the ring pairs with the C. Before, the ring was pressed into a D, its mouth
   shut up to the key, 1.06 to 3.95 off the ring.
+- A line 36.5 long under a drawing that holds still, which the second key draws in three
+  pieces: its first 4, a bar 1.5 long just below it 13 further on with a leg down to the left
+  (a Γ), and its last 4, on even spacing with the lines paired by shape. At a quarter, half and
+  three quarters of the way the line is drawn once, never going back along itself, 36.7, 37.0
+  and 37.5 long. Before, the samples at the first piece's end were left alone on the Γ's leg:
+  the line went back on itself by 1.05 and 2.57 at half and three quarters, 41.1 and 43.5 long.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -815,12 +846,14 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 64 ends still poking through a line on the reference clip, 39
+  bar by up to 1.4. Of the 63 ends still poking through a line on the reference clip, 40
   are of lines only one key has: carried by the lines round them, they cross the line they
   stand on a few pixels from the end that is held (3.3 at the median).
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
-  ones), 290 px over the reference clip's five triplets lies more than 2 px from any of the
-  key's, and 31 px of the frame after the first key (1 to 3) from any of that key's.
+  ones), 263 px over the reference clip's five triplets lies more than 2 px from any of the
+  key's, and 31 px of the frame after the first key (1 to 3) from any of that key's. The
+  largest single piece is a line the second key's tracing dropped (the top of the head, 5 to 7): a
+  line one key has along a stretch the other does not draw is drawn to the key.
 - A line's end drawn anew because it turns over is carried by the lines round it, as a line
   only one key has is, not by the line it continues. Beside eyes that hold still, the
   mouth's turned-up corner moves less than its lip: at the middle drawing its tip is 1.3

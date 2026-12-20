@@ -4252,6 +4252,53 @@ static char *ib_ring_key(int second) {
     return o;
 }
 
+/* a drawing that holds still (ib_still_head) with a line 36.5 long at y 180 below it, from x 150;
+ * the second key draws it in three pieces: its first 4, a bar 1.5 long 2 below it 13 further on
+ * with a leg 11 long down to the left from the bar's left end (a Γ), and its last 4 */
+static char *ib_gamma_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    double a = 57 * M_PI / 180;
+    double line[] = {150, 180, 186.5, 180}, x[] = {150, 180, 154, 180}, z[] = {182.5, 180, 186.5, 180},
+           g[] = {168.5, 182, 167, 182, 167 - 11 * cos(a), 182 + 11 * sin(a)};
+    if (!second) ib_poly(o, cap, &L, line, 2, 0, ink);
+    else ib_poly(o, cap, &L, x, 2, 0, ink), ib_poly(o, cap, &L, g, 3, 0, ink), ib_poly(o, cap, &L, z, 2, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* the stroked lines of an SVG text that run from x <= xa to x >= xb within y 165 to 200: how many;
+ * the first one's length and how far it goes back along x at worst (followed from its left end) */
+static int ib_long_line(const char *svg, size_t n, double xa, double xb, double *len, double *back) {
+    static double pts[2 * 8192];
+    char err[256];
+    int ns = 0, nl = 0;
+    *len = 0, *back = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        double bx[6];
+        if (!sh[i].stroke) continue;
+        ib_extent(&sh[i], bx, 0, 0);
+        if (bx[0] > xa || bx[2] < xb || bx[1] < 165 || bx[3] > 200) continue;
+        if (nl++) continue;
+        int np = ib_points(&sh[i], pts, 8192), rev = np > 1 && pts[0] > pts[2 * np - 2];
+        double mx = -1e300;
+        for (int j = 0; j < np; j++) {
+            int q = rev ? np - 1 - j : j;
+            if (j) *len += hypot(pts[2 * q] - pts[2 * (rev ? q + 1 : q - 1)], pts[2 * q + 1] - pts[2 * (rev ? q + 1 : q - 1) + 1]);
+            mx = fmax(mx, pts[2 * q]);
+            *back = fmax(*back, mx - pts[2 * q]);
+        }
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return nl;
+}
+
 /* the cubics of an SVG text that go back along their chord: a hook where the line doubles back,
  * or a loop (the way along the chord, a quadratic in Bernstein form a1, chord - a1 - a2, a2,
  * goes below zero); -1 if it does not parse */
@@ -5074,6 +5121,34 @@ static void test_inbetween(void) {
         }
         CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 0, "and it pairs with the C: %d lines paired, %d only in the first key, %d only in the second", st.paired,
               st.vanishing, st.appearing);
+        free(ka), free(kb);
+    }
+    /* a line the second key draws in three pieces, the middle one a short bar just below it with
+     * a leg down to the left (a Γ: ib_gamma_key). Most of the line's samples first landed on the
+     * Γ, so the samples at the first piece's end, which the Γ's leg reaches across a gap, were
+     * moved onto the leg; the Γ's own run then went (a stretch of the line pressed onto a few of
+     * its points), and the moved ones were left on the leg alone, the line knotted where it ran
+     * on to them and back. A sample moved onto the line most of it landed on goes back where it
+     * was when it joins no run there a line spacing long: the line is drawn once, never going
+     * back on itself, no longer than a gentle sag makes it */
+    {
+        char *ka = ib_gamma_key(0), *kb = ib_gamma_key(1);
+        static const float gu[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        for (int c = 0; c < 3; c++) {
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, gu[c], &len, &st, err, sizeof err);
+            double gl = 0, back = 0;
+            int nl = mid ? ib_long_line(mid, len, 152, 184.5, &gl, &back) : 0;
+            CHECK(mid && nl == 1 && back < 0.25 && gl < 1.06 * 36.5,
+                  "a line the second key draws in pieces round a short stroke, at u = %.2f: drawn %d times, going back %.2f along itself at worst, %.1f long (%.1f "
+                  "from end to end)",
+                  gu[c], nl, back, gl, 36.5);
+            free(mid);
+        }
+        CHECK(st.paired == 11, "and it pairs with the pieces: %d lines paired, %d only in the first key, %d only in the second", st.paired, st.vanishing,
+              st.appearing);
         free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
