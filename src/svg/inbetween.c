@@ -1701,8 +1701,8 @@ static int align_run(const sset *SB, const pt *y, const int *ia, const double *s
 }
 
 /* every run of A's kept samples on one line of B (gaps of two or fewer inside it bridged) laid
- * along that line in order (align_run) */
-static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, unsigned char *mt, double step) {
+ * along that line in order (align_run); only the lines of A marked in only, when it is given */
+static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, unsigned char *mt, double step, const unsigned char *only) {
     int *ia = malloc(sizeof(int) * (size_t)(SA->n + 1)), *out = malloc(sizeof(int) * (size_t)(SA->n + 1));
     double *sv = malloc(sizeof(double) * (size_t)(SA->n + 1));
     if (!ia || !out || !sv) {
@@ -1711,6 +1711,7 @@ static int align_runs(const sset *SA, const sset *SB, const pt *y, int *snap, un
     }
     for (int sa = 0; sa < SA->nsub; sa++) {
         int cnt = SA->sn[sa], o = SA->s0[sa];
+        if (only && !only[sa]) continue;
         for (int k = 0; k < cnt;) {
             if (!mt[o + k]) {
                 k++;
@@ -1897,8 +1898,9 @@ done:
 
 /* every run of A's kept samples on one line of B (gaps of two or fewer bridged), its places along
  * B smoothed by a local straight-line fit over a Gaussian of 2 hs samples (hs: the line spacing in
- * samples), kept in order; a closed line paired round the whole of a closed line goes evenly round */
-static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char *mt, double hs) {
+ * samples), kept in order; a closed line paired round the whole of a closed line goes evenly round.
+ * Only the lines of A marked in only, when it is given. */
+static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char *mt, double hs, const unsigned char *only) {
     double sg = 2 * hs;
     int R = (int)ceil(3 * sg);
     double *sv = malloc(sizeof(double) * (size_t)(SA->n + 1)), *sm = malloc(sizeof(double) * (size_t)(SA->n + 1));
@@ -1911,6 +1913,7 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
     for (int d = 0; d <= R; d++) gw[d] = ib_exp(-(double)d * d / (2 * sg * sg));
     for (int sa = 0; sa < SA->nsub; sa++) {
         int cnt = SA->sn[sa], o = SA->s0[sa];
+        if (only && !only[sa]) continue;
         for (int k = 0; k < cnt;) {
             if (!mt[o + k]) {
                 k++;
@@ -1996,6 +1999,103 @@ static int evenout_runs(const sset *SA, const sset *SB, int *snap, unsigned char
         }
     }
     free(sv), free(sm), free(gw), free(bv), free(bc);
+    return 0;
+}
+
+/* a line's end that turns over between the keys (a mouth's corner drawn turned down in one key and
+ * up in the other): the field and the pairing lay that end on the other key's end all the same,
+ * and the in-betweens swing it round through the line it joins, kinked. So each run of A's kept
+ * samples on one line of B (gaps of two or fewer bridged; a closed line read from its longest gap,
+ * or else from where its partner changes; a closed line paired all round one line has no ends) is
+ * laid on its partners by a similarity, each sample weighted by how far its partner moves on along
+ * B (samples the pairing pressed onto one place count little). A stretch of three samples or more
+ * at either end of the run whose tangents, so turned, run against their partners' (the cosine,
+ * taken the run's way along B, below -IB_FLIP), with the samples next to it still turned by more
+ * than 60 degrees, is no longer paired: that end is drawn anew (it goes, and the other key's end
+ * comes), not swung round. A stretch inside a run is left (there the line folds, and keeping the
+ * order along B presses it flat). The lines of A it cuts are marked in chg. */
+#define IB_FLIP 0.7
+static int unflip_runs(const sset *SA, const sset *SB, const int *snap, unsigned char *mt, unsigned char *chg) {
+    int maxn = 0;
+    for (int s = 0; s < SA->nsub; s++)
+        if (SA->sn[s] > maxn) maxn = SA->sn[s];
+    pt *qa = malloc(sizeof(pt) * (size_t)(maxn + 1)), *qb = malloc(sizeof(pt) * (size_t)(maxn + 1));
+    double *w = malloc(sizeof(double) * (size_t)(maxn + 1));
+    int *ks = malloc(sizeof(int) * (size_t)(maxn + 1));
+    unsigned char *fl = malloc((size_t)maxn + 1);
+    if (!qa || !qb || !w || !ks || !fl) {
+        free(qa), free(qb), free(w), free(ks), free(fl);
+        return -1;
+    }
+    for (int sa = 0; sa < SA->nsub; sa++) {
+        int cnt = SA->sn[sa], o = SA->s0[sa], st = 0;
+        if (cnt < 6) continue;
+        if (SA->per[sa] > 0) {
+            int bl = 0, bs = -1;
+            for (int k = 0; k < cnt; k++) {
+                if (mt[o + k] || !mt[o + (k + cnt - 1) % cnt]) continue;
+                int l = 0;
+                while (l < cnt && !mt[o + (k + l) % cnt]) l++;
+                if (l > bl) bl = l, bs = k;
+            }
+            for (int k = 0; k < cnt && bs < 0; k++) {
+                int kp = (k + cnt - 1) % cnt;
+                if (mt[o + k] && mt[o + kp] && SB->sub[snap[o + k]] != SB->sub[snap[o + kp]]) bs = k;
+            }
+            if (bs < 0) continue;
+            st = bs;
+        }
+        for (int q = 0; q < cnt;) {
+            int k = (st + q) % cnt;
+            if (!mt[o + k]) {
+                q++;
+                continue;
+            }
+            int sbj = SB->sub[snap[o + k]], bo = SB->s0[sbj], bcl = SB->per[sbj] > 0, bn = bcl ? SB->per[sbj] : SB->sn[sbj];
+            int n = 0, lq = q;
+            double s0 = snap[o + k] - bo, prev = s0;
+            ks[n] = k, qa[n] = SA->p[o + k], qb[n] = SB->p[snap[o + k]], w[n] = 1, n++;
+            for (int e = q + 1; e < cnt; e++) {
+                int ke = (st + e) % cnt;
+                if (mt[o + ke] && SB->sub[snap[o + ke]] == sbj) {
+                    double v = snap[o + ke] - bo;
+                    if (bcl) {
+                        while (v - prev > bn / 2.0) v -= bn;
+                        while (prev - v > bn / 2.0) v += bn;
+                    }
+                    ks[n] = ke, qa[n] = SA->p[o + ke], qb[n] = SB->p[snap[o + ke]], w[n] = fmin(fabs(v - prev), 2) + 0.05, n++;
+                    prev = v, lq = e;
+                } else if (mt[o + ke] || e - lq > 2)
+                    break;
+            }
+            q = lq + 1;
+            if (n < 6 || fabs(prev - s0) < 2) continue;
+            double sgn = prev > s0 ? 1 : -1;
+            simil S = procrustes(qa, qb, w, n, 0.5, 2);
+            double m = sqrt(S.lr * S.lr + S.li * S.li), cr = S.lr / m, ci = S.li / m;
+            /* 2: turned over; 1: turned by more than 60 degrees */
+            for (int z = 0; z < n; z++) {
+                int i = o + ks[z];
+                double d = sgn * pdot(prot(SA->t[i], cr, ci), SB->t[snap[i]]);
+                fl[z] = d < -IB_FLIP ? 2 : d < 0.5 ? 1 : 0;
+            }
+            /* the stretch turned over at the run's start (to z) and at its end (from e) */
+            int z = 0, e = n;
+            while (z < n && fl[z] == 2) z++;
+            if (z < 3) z = 0;
+            else
+                while (z < n && fl[z]) z++;
+            while (e > z && fl[e - 1] == 2) e--;
+            if (n - e < 3) e = n;
+            else
+                while (e > z && fl[e - 1]) e--;
+            if (z == 0 && e == n) continue;
+            for (int x = 0; x < n; x++)
+                if (x < z || x >= e) mt[o + ks[x]] = 0;
+            chg[sa] = 1;
+        }
+    }
+    free(qa), free(qb), free(w), free(ks), free(fl);
     return 0;
 }
 
@@ -3220,7 +3320,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * the line (so the line would fold over itself between the keys) is laid in its place. Only
      * the runs that go along their line of B in one order are kept, before and after. */
     if (order_runs(&SA, &SB, snap, mt)) goto done;
-    if (align_runs(&SA, &SB, y, snap, mt, step)) goto done;
+    if (align_runs(&SA, &SB, y, snap, mt, step, NULL)) goto done;
     /* each kept run grown along its line of B, sample by sample, while the next sample of A,
      * carried by the run's own motion (the similarity of its last few samples), lands within
      * half the snapping reach of the next samples of that same line: a strand that holds still
@@ -3297,7 +3397,17 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * one side and spread on the other, by the pull of a line near it), while a line that
      * stretches more in one part than another keeps that */
     if (order_runs(&SA, &SB, snap, mt)) goto done;
-    if (evenout_runs(&SA, &SB, snap, mt, h / step)) goto done;
+    if (evenout_runs(&SA, &SB, snap, mt, h / step, NULL)) goto done;
+    /* a line's end that turns over between the keys drawn anew, not swung round (unflip_runs);
+     * the rest of each line it cut laid along its partner again */
+    {
+        unsigned char *chg = calloc((size_t)SA.nsub + 1, 1);
+        int bad = !chg || unflip_runs(&SA, &SB, snap, mt, chg), any = 0;
+        for (int s = 0; !bad && s < SA.nsub; s++) any |= chg[s];
+        if (any) bad = align_runs(&SA, &SB, y, snap, mt, step, chg) || evenout_runs(&SA, &SB, snap, mt, h / step, chg);
+        free(chg);
+        if (bad) goto done;
+    }
     /* a feature drawn anew (an eye shut in one key, open in the other, that is no lid): the
      * lines round it are not paired across it */
     {

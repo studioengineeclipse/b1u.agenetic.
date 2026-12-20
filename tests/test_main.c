@@ -4171,30 +4171,58 @@ static int ib_fold_pts(double *xy, double dy) {
     return n;
 }
 
-/* a drawing that holds still (the top of a head, hair, eyes, a neck, a collar) with a fold below
- * it: drawn as one line in the first key, and in the second as two, broken in its turn (as a
- * tracer may break it), and moved dy down */
+/* a drawing that holds still (the top of a head, hair, eyes, a neck, a collar), on a 400 by 300
+ * page, stroked with ink */
+static void ib_still_head(char *o, size_t cap, size_t *L, const char *ink) {
+    double xy[2 * 64];
+    *L += (size_t)snprintf(o + *L, cap - *L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                             "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
+    for (int i = 0; i <= 48; i++) xy[2 * i] = 200 + 80 * cos(M_PI + M_PI * i / 48), xy[2 * i + 1] = 150 + 80 * sin(M_PI + M_PI * i / 48);
+    ib_poly(o, cap, L, xy, 49, 0, ink);
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i <= 12; i++) xy[2 * i] = 150 + 50 * k + 2.5 * i, xy[2 * i + 1] = 85 + 40 * i / 12.0 - 25 * sin(M_PI * i / 12);
+        ib_poly(o, cap, L, xy, 13, 0, ink);
+    }
+    static const double eyes[] = {160, 140, 185, 138, 215, 138, 240, 140}, neck[] = {182, 228, 178, 295, 218, 228, 222, 295},
+                        collar[] = {120, 250, 160, 262, 178, 262, 222, 262, 240, 262, 280, 250};
+    ib_poly(o, cap, L, eyes, 2, 0, ink), ib_poly(o, cap, L, eyes + 4, 2, 0, ink);
+    ib_poly(o, cap, L, neck, 2, 0, ink), ib_poly(o, cap, L, neck + 4, 2, 0, ink);
+    ib_poly(o, cap, L, collar, 3, 0, ink), ib_poly(o, cap, L, collar + 6, 3, 0, ink);
+}
+
+/* a drawing that holds still (ib_still_head) with a fold below it: drawn as one line in the first
+ * key, and in the second as two, broken in its turn (as a tracer may break it), and moved dy
+ * down */
 static char *ib_fold_key(int second, double dy) {
     size_t cap = 64000, L = 0;
     char *o = malloc(cap);
     double xy[2 * 160];
     const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
-    L += (size_t)snprintf(o + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
-                                          "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
-    for (int i = 0; i <= 48; i++) xy[2 * i] = 200 + 80 * cos(M_PI + M_PI * i / 48), xy[2 * i + 1] = 150 + 80 * sin(M_PI + M_PI * i / 48);
-    ib_poly(o, cap, &L, xy, 49, 0, ink);
-    for (int k = 0; k < 3; k++) {
-        for (int i = 0; i <= 12; i++) xy[2 * i] = 150 + 50 * k + 2.5 * i, xy[2 * i + 1] = 85 + 40 * i / 12.0 - 25 * sin(M_PI * i / 12);
-        ib_poly(o, cap, &L, xy, 13, 0, ink);
-    }
-    static const double eyes[] = {160, 140, 185, 138, 215, 138, 240, 140}, neck[] = {182, 228, 178, 295, 218, 228, 222, 295},
-                        collar[] = {120, 250, 160, 262, 178, 262, 222, 262, 240, 262, 280, 250};
-    ib_poly(o, cap, &L, eyes, 2, 0, ink), ib_poly(o, cap, &L, eyes + 4, 2, 0, ink);
-    ib_poly(o, cap, &L, neck, 2, 0, ink), ib_poly(o, cap, &L, neck + 4, 2, 0, ink);
-    ib_poly(o, cap, &L, collar, 3, 0, ink), ib_poly(o, cap, &L, collar + 6, 3, 0, ink);
+    ib_still_head(o, cap, &L, ink);
     int n = ib_fold_pts(xy, second ? dy : 0);
     if (second) ib_poly(o, cap, &L, xy, 65, 0, ink), ib_poly(o, cap, &L, xy + 2 * 65, n - 65, 0, ink);
     else ib_poly(o, cap, &L, xy, n, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a mouth: a lip 40 long at y 170 + dy and its corner, 20 long, down from the lip's end in the
+ * first key and up from it in the second; its 3 points into xy */
+static void ib_mouth_pts(double *xy, int second, double dy) {
+    double y = 170 + dy;
+    xy[0] = 180, xy[1] = y, xy[2] = 220, xy[3] = y, xy[4] = 220, xy[5] = y + (second ? -20 : 20);
+}
+
+/* a drawing that holds still (ib_still_head) with a mouth below it (ib_mouth_pts), 14 lower in
+ * the second key, its corner turned up */
+static char *ib_mouth_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[6];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    ib_mouth_pts(xy, second, second ? 14 : 0);
+    ib_poly(o, cap, &L, xy, 3, 0, ink);
     snprintf(o + L, cap - L, "</svg>\n");
     return o;
 }
@@ -4953,6 +4981,37 @@ static void test_inbetween(void) {
                   off, 100 * lm / lk);
             free(mid);
         }
+        free(ka), free(kb);
+    }
+    /* a mouth 14 lower in the second key, its corner turned up instead of down, in a drawing that
+     * holds still. The lip pairs, and so did the corner: the field and the pairing laid the first
+     * key's corner on the second's, and the in-betweens swung it round through the lip, a hook 7
+     * to 9 off where it belongs. The corner turns over between the keys, so it is drawn anew
+     * (unflip_runs): the lip moves down whole, the first key's corner on it till the middle
+     * drawing and the second key's from there */
+    {
+        static double mx[2 * 8192];
+        static const double mbox[4] = {170, 145, 230, 200};
+        static const float us[5] = {0.25f, 0.4f, 0.5f, 0.6f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_mouth_key(0), *kb = ib_mouth_key(1);
+        for (int c = 0; c < 5; c++) {
+            int second = us[c] >= 0.5f;
+            double me[6], lm = 0, off = 0;
+            ib_mouth_pts(me, second, 14 * us[c]);
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, us[c], &len, &st, err, sizeof err);
+            int nl = 0, nm = mid ? ib_box_lines(mid, len, mbox, mx, 8192, &lm, &nl) : 0, hooks = mid ? ib_hooks(mid, len) : -1;
+            for (int i = 0; i < nm; i++) off = fmax(off, ib_to_poly(mx[2 * i], mx[2 * i + 1], me, 3));
+            CHECK(mid && nm > 0 && nl >= 1 && nl <= (second ? 2 : 1) && off < 1 && fabs(lm / 60 - 1) < 0.05 && hooks == 0,
+                  "a mouth that drops as its corner turns over moves whole, at u = %.2f: the %s key's, %.1f down: %d lines drawn, %.2f off it at worst, %.0f%% of "
+                  "its length, %d curves go back",
+                  us[c], second ? "second" : "first", 14 * us[c], nl, off, 100 * lm / 60, hooks);
+            free(mid);
+        }
+        CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 1, "and only its corner is drawn anew: %d lines paired, %d only in the first key, %d only in the second",
+              st.paired, st.vanishing, st.appearing);
         free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as

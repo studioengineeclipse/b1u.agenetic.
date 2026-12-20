@@ -466,6 +466,40 @@ differently and not heavily, so it now changes over the move rather than at the 
 drawing. A nose angular in one key and round in the next (5 to 7) is half way between, more
 pointed than the animator's, which is already round there (.90 against 1.00 round it).
 
+**Line ends that turn over.** A line's end can turn the other way between the keys: a mouth's
+corner drawn turned down in one key and up in the next, the lip between them only moved. The
+field carries the lip and its corner together, and the pairing lays the first key's corner on
+the second key's, the only line there, so the in-betweens swung the corner round through the
+lip: a sixth of the way it pointed down and out, and from the middle drawing the joint kinked,
+7.5 to 9.4 off where the mouth belongs. So each run of a line paired along one line of the
+other key is laid on its partners by a similarity, each point weighted by how far its partner
+moves on along the other line (points the pairing pressed onto one place count little). Where
+three points or more at either end of the run, so turned, run against their partners' way
+(turned more than 134° from them), they are no longer paired, with the points next to them
+still turned more than 60°. That end is drawn anew: the first key's rides with the line till
+the middle drawing and the second key's comes in there, as a feature drawn anew changes. The
+rest of the line is laid along its partner again. A stretch that turns over inside a run is
+left alone: there the line folds, and keeping the order along the other line presses it flat.
+A closed line paired all round one line has no ends. Cut wherever the line turned over, the
+inner cuts tangled a hair clip on the reference clip (3 to 5) and poked more than before.
+
+The mouth now moves 14 down whole, the first key's corner on it till the middle drawing and
+the second key's from there, within 0.72 of where it belongs. On the five triplets of the
+reference clip (the first and last keys in-betweened, on twos):
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .498, .578, .683, .608, .866 | .507, .589, .682, .610, .870 |
+| line ends poking 1.5 or more through a line | 11, 18, 24, 14, 10 (77) | 11, 12, 20, 12, 10 (65) |
+| line ends touching a line | 638 | 652 |
+
+Of the 15 pokes gone, the deepest are a line only the second key has crossing the top of the
+head (8.4, 4 to 6), and short pieces only the second key has poking through the near eye's
+dark line at its bottom (up to 6.1, 2 to 4 and 3 to 5): in 2 to 4 a tail that hooked out of
+the eye. Three are new, in the fringe (4 to 6, up to 3.7), which crosses itself as much
+before as after. The ends touching a line that come and go all touch
+it exactly (0.00 deep): they are junctions held, not crossings.
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -683,6 +717,13 @@ turns, so the same keys give the same bytes on every machine.
   quarter, half and three quarters of the way the fold is one line, 0.16, 0.22 and 0.27 off
   where it belongs, its whole length. Before, the fold was gone from the middle drawing and
   the second key's two lines were there instead, 1.56 off.
+- A mouth (a lip 40 long and its corner 20 long) that moves 14 down, its corner turned down
+  in the first key and up in the second, under a drawing that holds still, on even spacing
+  with the lines paired by shape: at a quarter, 0.4, half, 0.6 and three quarters of the way,
+  the mouth is the first key's (before half way) or the second key's, moved that share of
+  the 14, within 0.72 of it, 97% to 100% of its length, and no curve goes back along itself.
+  Only the second key's corner is drawn as a line of its own. Before, the corner swung round
+  through the lip, 7.47 to 9.38 off.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -741,9 +782,13 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 74 ends still poking through a line on the reference clip, 52
+  bar by up to 1.4. Of the 65 ends still poking through a line on the reference clip, 40
   are of lines only one key has: carried by the lines round them, they cross the line they
-  stand on a few pixels from the end that is held (3.3 at the median).
+  stand on a few pixels from the end that is held (3.35 at the median).
+- A line's end drawn anew because it turns over is carried by the lines round it, as a line
+  only one key has is, not by the line it continues. Beside eyes that hold still, the
+  mouth's turned-up corner moves less than its lip: at the middle drawing its tip is 1.3
+  short of where the lip's move puts it, and the lip's end curls up into the corner by 0.9.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 - Tone goes into levels by lightness alone. Colour pencil tones of different hues and the
