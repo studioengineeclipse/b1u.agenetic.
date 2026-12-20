@@ -551,6 +551,48 @@ drawings score .509, .584, .679, .610 and .868 against the animator's, from .507
 .610 and .870. Line ends poking through a line go from 64 to 63. Ink of the frame before the
 second key (on ones) more than 2 px from any of the key's goes from 290 to 263 px.
 
+**Lines the other key draws as two strokes.** A tracer breaks a line where it will, and can
+draw one line as two strokes laid end to end. A line paired with both runs along the first
+stroke and then along the second, but the pairing keeps each sample near where the field
+carries it, and at the joint that went wrong. On the reference clip (5 to 7) the side of the
+face is one line in the first key; the second key's tracing draws it as a short heavy stroke
+at the top and a longer light one below, joined end to end. The line's samples near the joint
+were pressed onto the end of the top stroke, the next ones jumped across to the lower stroke
+some way down, and the top of the lower stroke, which no sample reached, came in at the
+middle drawing as a line of its own: the side of the face drawn twice there, side by side,
+up to the key.
+
+Now, where a line's run on one stroke of the other key ends near an end of another stroke
+(within two sample spacings) and its next run is on that stroke, the samples from where the
+first run stops to where the second starts (those pressed onto one place included) are laid
+evenly along both strokes: along the first to its end, across the joint, and along the second
+to where the next run picks it up. They are laid only when that goes on the way each run goes
+along its stroke, when that stretch of the strokes is at most twice as many samples as the
+line's own there (a line squeezed more than that is not the same line), and when the line runs
+along the strokes there, not across them (the cosine of the angle between them is ½ or more
+on average). The laid samples are not evened out again, as a line's samples are after
+pairing: that drew the start of the second stroke back off the joint.
+
+On the reference clip, samples are laid across 20 joints in the five triplets. The side of the
+face (5 to 7) is one line through the middle drawing, the second key's bulge coming in along
+it. On the five triplets (the first and last keys in-betweened, on twos):
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .509, .584, .679, .610, .868 | .507, .584, .679, .610, .867 |
+| line ends poking 1.5 or more through a line | 11, 13, 21, 12, 6 (63) | 10, 10, 20, 9, 4 (53) |
+| line ends touching a line | 654 | 623 |
+| ink of the frame before the second key (on ones) more than 2 px from any of the key's | 58, 80, 49, 15, 61 (263) | 58, 80, 41, 15, 49 (243) |
+| places where a line turns back more than 120° within 2 px | 194 | 192 |
+
+Lines only the second key has, which come in at the middle drawing, are 167 px shorter
+(7,806 to 7,639 px two thirds of the way, the five triplets together), and lines only the
+first key has are 9 px longer (2,466 to 2,475 px a third of the way, all of it in 1 to 3). Of
+the 10 pokes gone (none are new), 9 were pieces of a second stroke that came in through the
+line now laid along it, and one a paired line's end 8.4 deep through another (4 to 6). Where
+the second key draws a corner at the joint (3 to 5, 4 to 6), the line one frame before the
+key rounds it a little; at one joint (1 to 3) it has a slight kink.
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -788,6 +830,13 @@ turns, so the same keys give the same bytes on every machine.
   three quarters of the way the line is drawn once, never going back along itself, 36.7, 37.0
   and 37.5 long. Before, the samples at the first piece's end were left alone on the Γ's leg:
   the line went back on itself by 1.05 and 2.57 at half and three quarters, 41.1 and 43.5 long.
+- A line 90 long on the right of a drawing that holds still, which the second key draws 5 to
+  the right as two strokes joined end to end half way down, the lower one bent 4 to the left,
+  on even spacing with the lines paired by shape: a quarter, half and three quarters of the
+  way it is one line, 0.25, 0.30 and 0.25 off where it belongs, 100%, 100% and 99% of its
+  length, and all 11 lines pair, none in one key only. Before, from the middle drawing the
+  lower stroke's start was drawn as a line of its own as well: two lines, 0.45 and 0.40 off
+  where the line belongs, 113% of its length, and one line only in the second key.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -846,11 +895,11 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 63 ends still poking through a line on the reference clip, 40
+  bar by up to 1.4. Of the 53 ends still poking through a line on the reference clip, 31
   are of lines only one key has: carried by the lines round them, they cross the line they
-  stand on a few pixels from the end that is held (3.3 at the median).
+  stand on a few pixels from the end that is held (3.5 at the median).
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
-  ones), 263 px over the reference clip's five triplets lies more than 2 px from any of the
+  ones), 243 px over the reference clip's five triplets lies more than 2 px from any of the
   key's, and 31 px of the frame after the first key (1 to 3) from any of that key's. The
   largest single piece is a line the second key's tracing dropped (the top of the head, 5 to 7): a
   line one key has along a stretch the other does not draw is drawn to the key.

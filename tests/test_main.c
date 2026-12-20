@@ -4269,6 +4269,28 @@ static char *ib_gamma_key(int second) {
     return o;
 }
 
+/* a drawing that holds still (ib_still_head) with a line on its right, 90 long: one stroke in the
+ * first key; in the second, 5 to the right, two strokes joined end to end half way down (a tracer
+ * breaks lines where it will), the lower one bent 4 to the left. The line's x at sample i of 19
+ * (5 apart down from y 140) in a key: ib_joint_x */
+static double ib_joint_x(int second, int i) {
+    double x = 300 + 2 * sin(M_PI * i / 18);
+    return second ? x + 5 - (i > 9 ? 4 * sin(M_PI * (i - 9) / 9) : 0) : x;
+}
+
+static char *ib_joint_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 19];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    for (int i = 0; i < 19; i++) xy[2 * i] = ib_joint_x(second, i), xy[2 * i + 1] = 140 + 5 * i;
+    if (second) ib_poly(o, cap, &L, xy, 10, 0, ink), ib_poly(o, cap, &L, xy + 2 * 9, 10, 0, ink);
+    else ib_poly(o, cap, &L, xy, 19, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* the stroked lines of an SVG text that run from x <= xa to x >= xb within y 165 to 200: how many;
  * the first one's length and how far it goes back along x at worst (followed from its left end) */
 static int ib_long_line(const char *svg, size_t n, double xa, double xb, double *len, double *back) {
@@ -5149,6 +5171,35 @@ static void test_inbetween(void) {
         }
         CHECK(st.paired == 11, "and it pairs with the pieces: %d lines paired, %d only in the first key, %d only in the second", st.paired, st.vanishing,
               st.appearing);
+        free(ka), free(kb);
+    }
+    /* a line the second key draws as two strokes joined end to end, moved 5 to the right, the
+     * lower stroke bent. A line keeps to one partner, so the samples by the joint were moved onto
+     * the upper stroke and pressed onto its end: the line was kinked there, and the start of the
+     * lower stroke, drawn by nothing paired, came in at the middle drawing beside it. Laid along
+     * both strokes through the joint, the line is one, where its share of the move puts it, all
+     * the way */
+    {
+        static double jx[2 * 8192];
+        static const double jbox[4] = {290, 130, 320, 240};
+        static const float ju[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_joint_key(0), *kb = ib_joint_key(1);
+        for (int c = 0; c < 3; c++) {
+            double je[2 * 19], lm = 0, off = 0;
+            for (int i = 0; i < 19; i++) je[2 * i] = (1 - ju[c]) * ib_joint_x(0, i) + ju[c] * ib_joint_x(1, i), je[2 * i + 1] = 140 + 5 * i;
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, ju[c], &len, &st, err, sizeof err);
+            int nl = 0, nm = mid ? ib_box_lines(mid, len, jbox, jx, 8192, &lm, &nl) : 0;
+            for (int i = 0; i < nm; i++) off = fmax(off, ib_to_poly(jx[2 * i], jx[2 * i + 1], je, 19));
+            CHECK(mid && nl == 1 && off < 0.75 && fabs(lm / 90 - 1) < 0.03,
+                  "a line the second key draws as two strokes end to end, at u = %.2f: %d lines drawn, %.2f off where it belongs at worst, %.0f%% of its length", ju[c],
+                  nl, off, 100 * lm / 90);
+            free(mid);
+        }
+        CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 0, "and it pairs with both: %d lines paired, %d only in the first key, %d only in the second",
+              st.paired, st.vanishing, st.appearing);
         free(ka), free(kb);
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as

@@ -3452,6 +3452,79 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
      * stretches more in one part than another keeps that */
     if (order_runs(&SA, &SB, snap, mt)) goto done;
     if (evenout_runs(&SA, &SB, snap, mt, h / step, NULL)) goto done;
+    /* a line that runs from one line of B onto another that B's tracer joined to its end (a line
+     * of A that B draws as two strokes, end to end) runs along both, through the joint. The pairing
+     * above keeps a line to one partner, so the samples by the joint were moved onto the first
+     * stroke and pressed onto its end, and the second stroke's run began a stretch further on: the
+     * line was drawn straight across that stretch, and the second stroke's start was drawn by
+     * nothing paired, so it came in at the middle drawing beside the line (a cheek in c35 5 to 7).
+     * So between two runs of a line on two strokes with ends within two steps of each other, the
+     * first run coming to that end and the second going on away from it, the samples from the
+     * first of those pressed with the first run's last partner to the last of those pressed with
+     * the second run's first partner are laid evenly along the two strokes, through the joint,
+     * where B's index moves on by two samples at most for each sample of A and the line runs the
+     * strokes' way (the mean of the cosines between them a half or more). Not evened out again:
+     * that would draw the start of the second stroke back off the joint. */
+    {
+        int *r0 = malloc(sizeof(int) * (size_t)(SA.n + 1)), *r1 = malloc(sizeof(int) * (size_t)(SA.n + 1)), *jj = malloc(sizeof(int) * (size_t)(SA.n + 1));
+        if (!r0 || !r1 || !jj) {
+            free(r0), free(r1), free(jj);
+            goto done;
+        }
+        for (int s = 0; s < SA.nsub; s++) {
+            int cnt = SA.sn[s], o = SA.s0[s], nr = 0;
+            if (cnt < 2 || SA.per[s] > 0) continue;
+            /* the line's runs: its kept samples on one line of B, gaps of two or fewer bridged */
+            for (int k = 0; k < cnt;) {
+                if (!mt[o + k]) {
+                    k++;
+                    continue;
+                }
+                int sb = SB.sub[snap[o + k]], last = k;
+                for (int e = k + 1; e < cnt; e++) {
+                    if (!mt[o + e]) {
+                        if (e - last > 2) break;
+                        continue;
+                    }
+                    if (SB.sub[snap[o + e]] != sb) break;
+                    last = e;
+                }
+                r0[nr] = k, r1[nr] = last, nr++;
+                k = last + 1;
+            }
+            for (int z = 0; z + 1 < nr; z++) {
+                int a1 = o + r1[z], a2 = o + r0[z + 1], P = SB.sub[snap[a1]], Q = SB.sub[snap[a2]];
+                if (P == Q || SB.per[P] > 0 || SB.per[Q] > 0) continue;
+                /* the joint: the nearest two ends, one of each stroke, within two steps */
+                int pe[2] = {SB.s0[P], SB.s0[P] + SB.sn[P] - 1}, qe[2] = {SB.s0[Q], SB.s0[Q] + SB.sn[Q] - 1}, EP = -1, EQ = -1;
+                double bd = 4 * step * step;
+                for (int u = 0; u < 2; u++)
+                    for (int v = 0; v < 2; v++) {
+                        double d = pd2(SB.p[pe[u]], SB.p[qe[v]]);
+                        if (d <= bd) bd = d, EP = pe[u], EQ = qe[v];
+                    }
+                if (EP < 0) continue;
+                int a = a1, b = a2;
+                while (a - 1 >= o + r0[z] && mt[a - 1] && snap[a - 1] == snap[a1]) a--;
+                while (b + 1 <= o + r1[z + 1] && mt[b + 1] && snap[b + 1] == snap[a2]) b++;
+                /* no fold: the first run comes toward the joint, the second goes on away from it */
+                int dp = EP - snap[a], dq = snap[b] - EQ, w1 = snap[a] - snap[o + r0[z]], w2 = snap[o + r1[z + 1]] - snap[b];
+                if ((dp && w1 && (dp > 0) != (w1 > 0)) || (dq && w2 && (dq > 0) != (w2 > 0))) continue;
+                int lp = abs(dp), lq = abs(dq), L = lp + lq + 1, n = b - a;
+                if (n < 1 || L > 2 * n) continue;
+                double dot = 0;
+                for (int i = 0; i <= n; i++) {
+                    int pos = (int)floor((double)i * L / n + 0.5);
+                    int j = pos <= lp ? snap[a] + (dp > 0 ? pos : -pos) : EQ + (dq > 0 ? pos - lp - 1 : lp + 1 - pos);
+                    jj[i] = j;
+                    dot += fabs(pdot(prot(SA.t[a + i], rot[a + i].x, rot[a + i].y), SB.t[j]));
+                }
+                if (dot < 0.5 * (n + 1)) continue;
+                for (int i = 0; i <= n; i++) snap[a + i] = jj[i], mt[a + i] = 1;
+            }
+        }
+        free(r0), free(r1), free(jj);
+    }
     /* a line's end that turns over between the keys drawn anew, not swung round (unflip_runs);
      * the rest of each line it cut laid along its partner again */
     {
