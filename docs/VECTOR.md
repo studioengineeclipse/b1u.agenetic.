@@ -593,6 +593,67 @@ line now laid along it, and one a paired line's end 8.4 deep through another (4 
 the second key draws a corner at the joint (3 to 5, 4 to 6), the line one frame before the
 key rounds it a little; at one joint (1 to 3) it has a slight kink.
 
+**Lines a tracer breaks at a corner.** A tracer also breaks lines at corners: the second
+key draws one line of the first as two strokes, the second starting at an angle from the end
+of the first. On the reference clip (1 to 3) the line under the jaw turns at the jaw's corner
+and runs down the side of the neck to the collar: one line in the first key, two strokes
+meeting at the corner in the second. The line ran along the jaw's stroke to the corner, but
+the field carried its samples down the neck onto the collar's top line beside it, which the
+first key's collar line pairs with. From the middle drawing on, the neck's line bent off the
+corner over to the collar (the line between its two runs, as the second key would draw it,
+crossed 35 px of bare paper), and the second key's neck stroke, which no sample reached, came
+in beside it as a line of its own.
+
+Now, where a line's pairing goes from one line of the other key to another (runs on each,
+gaps of two samples or fewer bridged), the line is torn there when the stretch between the
+runs, as the second key would draw it (from the first run's last partner through where the
+field carries the samples between to the next run's first partner), crosses more than a
+snapping reach of bare paper, and the two partners are further apart than the line's own
+length between them plus a snapping reach. Then the run that is another line's as well
+(another line of the same key reaches more than half of its partners, or the samples beside
+them) gives up its samples; if both runs are, the shorter one does. A run that is the line's
+alone stays: a gap the tracer left in a line is not a tear (a lock of the fringe with such a
+gap, 1 to 3, turned back on itself at its tip when its runs were torn apart there).
+
+The end the torn run frees then goes on with the line. Where the line's last run ends at an
+end of its stroke and a stroke nothing pairs with starts within two sample spacings of it, going
+the way the line goes (the cosine between the line's direction there, turned as the field
+turns it, and the stroke's is 0.7 or more), the freed samples are laid along that stroke from
+where the line turns to it: evenly when the two lengths are within twice each other, one to
+one otherwise, and only as far as the stroke goes the way the line does (cosine ½ or more).
+The samples before the turn are pressed onto the corner. They are laid only when a run's
+worth of them is, and the line laid so crosses no other paired line a quarter, half or three
+quarters of the way. Where no stroke takes them and the freed end is at most three line
+spacings long, it goes on along the stroke its run was on, past the run's last partner, as
+far as that stroke goes the way the line goes (cosine ½ or more), and the rest is pressed
+onto the last place reached.
+
+On the reference clip three lines tear. The neck (1 to 3) is one line through the in-betweens,
+under the jaw and down the neck, its 32 samples down the neck laid on the second key's neck
+stroke from the corner, and the neck stroke no longer comes in at the middle drawing (a short
+spur the second key draws up from the corner still does). On 2 to 4, the end of a lock at the
+crown ran from the outline of the head onto the zigzag of the next lock, which that lock pairs
+with: it swung out as a hook one frame before the key, and now its 14 samples are pressed onto
+the end of the outline, a clean arc. And the top of the side of the face ran onto a short line
+by the temple that another line pairs with: it is pressed onto where the second key's side of
+the face starts, 20 px lower, so it draws back through the in-betweens, half way at the middle
+drawing. The animator's middle drawing keeps it up, so that drawing scores .580 against the
+animator's, from .584. Three pieces of the second key's eye (2 to 4), carried by the lines round
+them, now sit about 5 px higher and poke up to 4.2 through a line there; the eye looks about
+the same. On the five triplets (the first and last keys in-betweened, on twos):
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .507, .584, .679, .610, .867 | .515, .580, .679, .610, .867 |
+| line ends poking 1.5 or more through a line | 10, 10, 20, 9, 4 (53) | 10, 12, 20, 9, 4 (55) |
+| line ends touching a line | 623 | 625 |
+| ink of the frame before the second key (on ones) more than 2 px from any of the key's | 58, 80, 41, 15, 49 (243) | 25, 45, 41, 15, 49 (175) |
+| places where a line turns back more than 120° within 2 px | 192 | 192 |
+
+Lines only the second key has, which come in at the middle drawing, are 26 px shorter (7,639
+to 7,613 px two thirds of the way, the five triplets together); lines only the first key has
+are as they were (2,475 px a third of the way).
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -837,6 +898,16 @@ turns, so the same keys give the same bytes on every machine.
   length, and all 11 lines pair, none in one key only. Before, from the middle drawing the
   lower stroke's start was drawn as a line of its own as well: two lines, 0.45 and 0.40 off
   where the line belongs, 113% of its length, and one line only in the second key.
+- A line on the right of a drawing that turns down at a corner (as the line under a jaw turns
+  down the side of the neck), with a line 3 to the left of the neck, which the second key
+  moves with the drawing 8 to the left while the neck holds still (or 12 to the left, the neck
+  moving 3 to the right) and draws as two strokes meeting at the corner, on even spacing with
+  the lines paired by shape: a quarter, half and three quarters of the way the neck is where
+  its share of the move puts it, within 0.05, down to its end and no further, nothing comes in
+  beside it, and all 12 lines pair. Before, the neck's end was carried over toward the line
+  beside it, 2.57, 5.35 and 8.21 off (4.79, 9.39 and 13.79 with the neck moving), on past the
+  neck's end to y 193.6, and the part of the neck it left came in at the middle drawing as a
+  line only in the second key.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -895,11 +966,11 @@ turns, so the same keys give the same bytes on every machine.
   end shows as a separate short piece.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 53 ends still poking through a line on the reference clip, 31
+  bar by up to 1.4. Of the 55 ends still poking through a line on the reference clip, 34
   are of lines only one key has: carried by the lines round them, they cross the line they
   stand on a few pixels from the end that is held (3.5 at the median).
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
-  ones), 243 px over the reference clip's five triplets lies more than 2 px from any of the
+  ones), 175 px over the reference clip's five triplets lies more than 2 px from any of the
   key's, and 31 px of the frame after the first key (1 to 3) from any of that key's. The
   largest single piece is a line the second key's tracing dropped (the top of the head, 5 to 7): a
   line one key has along a stretch the other does not draw is drawn to the key.

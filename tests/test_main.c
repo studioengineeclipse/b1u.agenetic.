@@ -4171,24 +4171,29 @@ static int ib_fold_pts(double *xy, double dy) {
     return n;
 }
 
-/* a drawing that holds still (the top of a head, hair, eyes, a neck, a collar), on a 400 by 300
+/* a drawing (the top of a head, hair, eyes, a neck, a collar), dx to the right, on a 400 by 300
  * page, stroked with ink */
-static void ib_still_head(char *o, size_t cap, size_t *L, const char *ink) {
+static void ib_head_at(char *o, size_t cap, size_t *L, const char *ink, double dx) {
     double xy[2 * 64];
     *L += (size_t)snprintf(o + *L, cap - *L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
                                              "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
-    for (int i = 0; i <= 48; i++) xy[2 * i] = 200 + 80 * cos(M_PI + M_PI * i / 48), xy[2 * i + 1] = 150 + 80 * sin(M_PI + M_PI * i / 48);
+    for (int i = 0; i <= 48; i++) xy[2 * i] = 200 + dx + 80 * cos(M_PI + M_PI * i / 48), xy[2 * i + 1] = 150 + 80 * sin(M_PI + M_PI * i / 48);
     ib_poly(o, cap, L, xy, 49, 0, ink);
     for (int k = 0; k < 3; k++) {
-        for (int i = 0; i <= 12; i++) xy[2 * i] = 150 + 50 * k + 2.5 * i, xy[2 * i + 1] = 85 + 40 * i / 12.0 - 25 * sin(M_PI * i / 12);
+        for (int i = 0; i <= 12; i++) xy[2 * i] = 150 + 50 * k + 2.5 * i + dx, xy[2 * i + 1] = 85 + 40 * i / 12.0 - 25 * sin(M_PI * i / 12);
         ib_poly(o, cap, L, xy, 13, 0, ink);
     }
-    static const double eyes[] = {160, 140, 185, 138, 215, 138, 240, 140}, neck[] = {182, 228, 178, 295, 218, 228, 222, 295},
-                        collar[] = {120, 250, 160, 262, 178, 262, 222, 262, 240, 262, 280, 250};
-    ib_poly(o, cap, L, eyes, 2, 0, ink), ib_poly(o, cap, L, eyes + 4, 2, 0, ink);
-    ib_poly(o, cap, L, neck, 2, 0, ink), ib_poly(o, cap, L, neck + 4, 2, 0, ink);
-    ib_poly(o, cap, L, collar, 3, 0, ink), ib_poly(o, cap, L, collar + 6, 3, 0, ink);
+    static const double parts[] = {160, 140, 185, 138, 215, 138, 240, 140, 182, 228, 178, 295, 218, 228, 222, 295,
+                                   120, 250, 160, 262, 178, 262, 222, 262, 240, 262, 280, 250};
+    static const int at[] = {0, 2, 4, 6, 8, 11, 14}; /* eyes, neck, collar: where each line's points start */
+    for (int l = 0; l < 6; l++) {
+        for (int i = at[l]; i < at[l + 1]; i++) xy[2 * (i - at[l])] = parts[2 * i] + dx, xy[2 * (i - at[l]) + 1] = parts[2 * i + 1];
+        ib_poly(o, cap, L, xy, at[l + 1] - at[l], 0, ink);
+    }
 }
+
+/* a drawing that holds still (ib_head_at, where it is) */
+static void ib_still_head(char *o, size_t cap, size_t *L, const char *ink) { ib_head_at(o, cap, L, ink, 0); }
 
 /* a drawing that holds still (ib_still_head) with a fold below it: drawn as one line in the first
  * key, and in the second as two, broken in its turn (as a tracer may break it), and moved dy
@@ -4289,6 +4294,46 @@ static char *ib_joint_key(int second) {
     else ib_poly(o, cap, &L, xy, 19, 0, ink);
     snprintf(o + L, cap - L, "</svg>\n");
     return o;
+}
+
+/* a drawing (ib_head_at) with a line on its right that turns down at a corner (as the line under
+ * a jaw turns down the side of the neck), and a line 3 to the left of the neck (a collar's edge).
+ * The first key draws the line as one stroke (a Γ: from x 380 at y 150 to the corner at x 332,
+ * then down to y 185); the second moves the drawing, the line's free end and the collar's edge
+ * `move` along x, and the neck and the corner `nmove`, and draws the line as two strokes meeting
+ * at the corner (as a tracer breaks lines at corners) */
+static char *ib_neck_key(int second, double move, double nmove) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    double dx = second ? move : 0, nx = 332 + (second ? nmove : 0);
+    ib_head_at(o, cap, &L, ink, dx);
+    double gam[] = {380, 150, 332, 150, 332, 185}, edge[] = {380 + dx, 150, nx, 150}, neck[] = {nx, 150, nx, 185},
+           col[] = {329 + dx, 152, 329 + dx, 210};
+    if (!second) ib_poly(o, cap, &L, gam, 3, 0, ink);
+    else ib_poly(o, cap, &L, edge, 2, 0, ink), ib_poly(o, cap, &L, neck, 2, 0, ink);
+    ib_poly(o, cap, &L, col, 2, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* the first stroked line of an SVG text that comes within r of (x, y): its sampled curve into xy
+ * (at most max points), how many points returned (0: no such line) */
+static int ib_line_near(const char *svg, size_t n, double x, double y, double r, double *xy, int max) {
+    char err[256];
+    int ns = 0, k = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns && !k; i++) {
+        if (!sh[i].stroke) continue;
+        int np = ib_points(&sh[i], xy, max);
+        for (int j = 0; j < np && !k; j++)
+            if (hypot(xy[2 * j] - x, xy[2 * j + 1] - y) < r) k = np;
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return k;
 }
 
 /* the stroked lines of an SVG text that run from x <= xa to x >= xb within y 165 to 200: how many;
@@ -5201,6 +5246,43 @@ static void test_inbetween(void) {
         CHECK(st.paired == 11 && st.vanishing == 0 && st.appearing == 0, "and it pairs with both: %d lines paired, %d only in the first key, %d only in the second",
               st.paired, st.vanishing, st.appearing);
         free(ka), free(kb);
+    }
+    /* a line the second key's tracer breaks at a corner (the line under a jaw turning down the
+     * side of the neck), the drawing moving to the left, the neck holding still (or moving 3 to the
+     * right) and a collar's edge 3 beside it moving with the drawing. The field carried the neck's lower end (or the
+     * whole neck) over onto the collar, which the collar's own line pairs with: the line's end
+     * bent toward the collar and on past the neck's end, and the part of the neck it left, drawn
+     * by nothing paired, came in at the middle drawing beside it. The run that is the collar's
+     * goes, and the end it frees goes on down the neck (along the stroke it was on, or laid on the
+     * neck's own stroke from the corner): one line, the neck where its share of the move puts it,
+     * nothing coming in */
+    {
+        static double lp[2 * 8192];
+        static const double nbox[4] = {326, 145, 348, 195}, nm[2][2] = {{-8, 0}, {-12, 3}};
+        static const float nu[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        for (int k = 0; k < 2; k++) {
+            char *ka = ib_neck_key(0, nm[k][0], nm[k][1]), *kb = ib_neck_key(1, nm[k][0], nm[k][1]);
+            for (int c = 0; c < 3; c++) {
+                char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, nu[c], &len, &st, err, sizeof err);
+                double off = 0, low = 0, lb = 0, at = 332 + nu[c] * nm[k][1];
+                int nb = 0, np = mid ? ib_line_near(mid, len, 350, 150, 1.5, lp, 8192) : 0;
+                for (int i = 0; i < np; i++)
+                    if (lp[2 * i + 1] > 160) off = fmax(off, fabs(lp[2 * i] - at)), low = fmax(low, lp[2 * i + 1]);
+                if (mid) ib_box_lines(mid, len, nbox, lp, 8192, &lb, &nb);
+                CHECK(mid && np > 0 && off < 0.75 && low < 186 && nb == 0,
+                      "a line the second key breaks at a corner, the neck moving %.0f, its end carried onto a line beside it, at u = %.2f: the neck %.2f off x %.2f "
+                      "at worst, down to y %.1f (it ends at 185); pieces beside it: %d",
+                      nm[k][1], nu[c], off, at, low, nb);
+                free(mid);
+            }
+            CHECK(st.paired == 12 && st.vanishing == 0 && st.appearing == 0,
+                  "and it pairs with both strokes (the neck moving %.0f): %d lines paired, %d only in the first key, %d only in the second", nm[k][1], st.paired,
+                  st.vanishing, st.appearing);
+            free(ka), free(kb);
+        }
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
      * lines: the patch the second key cuts in two turns into its two pieces as it rides the

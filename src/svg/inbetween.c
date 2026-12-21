@@ -3179,6 +3179,230 @@ static int run_need(int cnt, double h, double step) {
     return need < 3 ? 3 : need;
 }
 
+/* whether segments p1-p2 and p3-p4 cross: each one's ends strictly on either side of the other */
+static int seg_cross(pt p1, pt p2, pt p3, pt p4) {
+    double d1 = pcross(psub(p2, p1), psub(p3, p1)), d2 = pcross(psub(p2, p1), psub(p4, p1));
+    double d3 = pcross(psub(p4, p3), psub(p1, p3)), d4 = pcross(psub(p4, p3), psub(p2, p3));
+    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+/* a line whose pairing tears: between two of its runs on different lines of B, the line as drawn
+ * at the second key (the first run's last partner, the field's places of the samples between,
+ * the second run's first partner) runs off B's lines (farther than two steps from every like
+ * sample of B) for the snapping reach or more, and the two partners lie farther apart than the
+ * stretch of the line between them by the snapping reach or more: near the key the line is drawn
+ * across empty paper to another line's stroke. A run more than half of whose partners another line
+ * of A reaches too (or the samples beside them) is that line's: it is dropped, or the shorter of
+ * the two when both are. When neither is, both are kept: that is a line the tracer left a gap in.
+ * torn[s] records the ends a drop frees: 1 when it was the line's first run, 2 its last. */
+static int tear_runs(const sset *SA, const sset *SB, const grid *gb, const int *clsA, const int *clsB, const pt *y, double step,
+                     double rsnap, int *snap, unsigned char *mt, unsigned char *torn) {
+    int *r0 = malloc(sizeof(int) * (size_t)(SA->n + 1)), *r1 = malloc(sizeof(int) * (size_t)(SA->n + 1));
+    int *rn = malloc(sizeof(int) * (size_t)(SA->n + 1)), *own = malloc(sizeof(int) * 2 * (size_t)(SB->n + 1));
+    if (!r0 || !r1 || !rn || !own) {
+        free(r0), free(r1), free(rn), free(own);
+        return -1;
+    }
+    /* the (first two) lines of A that reach each sample of B */
+    for (int j = 0; j < 2 * SB->n; j++) own[j] = -1;
+    for (int i = 0; i < SA->n; i++) {
+        if (!mt[i]) continue;
+        int j = snap[i], s = SA->sub[i];
+        if (own[2 * j] < 0) own[2 * j] = s;
+        else if (own[2 * j] != s && own[2 * j + 1] < 0) own[2 * j + 1] = s;
+    }
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s];
+        if (cnt < 2 || SA->per[s] > 0) continue;
+        for (;;) {
+            /* the line's runs: its kept samples on one line of B, gaps of two or fewer bridged */
+            int nr = 0;
+            for (int k = 0; k < cnt;) {
+                if (!mt[o + k]) {
+                    k++;
+                    continue;
+                }
+                int sb = SB->sub[snap[o + k]], last = k, m = 1;
+                for (int e = k + 1; e < cnt; e++) {
+                    if (!mt[o + e]) {
+                        if (e - last > 2) break;
+                        continue;
+                    }
+                    if (SB->sub[snap[o + e]] != sb) break;
+                    last = e, m++;
+                }
+                r0[nr] = k, r1[nr] = last, rn[nr] = m, nr++;
+                k = last + 1;
+            }
+            int drop = -1;
+            for (int z = 0; z + 1 < nr && drop < 0; z++) {
+                int a1 = o + r1[z], a2 = o + r0[z + 1];
+                if (SB->sub[snap[a1]] == SB->sub[snap[a2]]) continue;
+                /* the line at the second key from a1 to a2, sampled every half step */
+                double off = 0;
+                pt prev = SB->p[snap[a1]];
+                for (int i = a1 + 1; i <= a2; i++) {
+                    pt q = i == a2 ? SB->p[snap[a2]] : y[i];
+                    double L = sqrt(pd2(prev, q));
+                    int ns = (int)ceil(L / (0.5 * step));
+                    for (int u = 1; u <= ns; u++) {
+                        pt c = P(prev.x + (q.x - prev.x) * u / ns, prev.y + (q.y - prev.y) * u / ns);
+                        if (grid_nn(gb, SB->p, NULL, clsB, clsA[a1], c, P(1, 0), 2 * step, 0) < 0) off += L / ns;
+                    }
+                    prev = q;
+                }
+                if (off < rsnap || sqrt(pd2(SB->p[snap[a1]], SB->p[snap[a2]])) < (a2 - a1) * step + rsnap) continue;
+                int sh[2];
+                for (int w = 0; w < 2; w++) {
+                    sh[w] = 0;
+                    for (int k = r0[z + w]; k <= r1[z + w]; k++) {
+                        if (!mt[o + k]) continue;
+                        int j = snap[o + k], sb = SB->sub[j], hit = 0;
+                        for (int d = -1; d <= 1 && !hit; d++) {
+                            int jj = j + d;
+                            if (jj < SB->s0[sb] || jj >= SB->s0[sb] + SB->sn[sb]) continue;
+                            hit = (own[2 * jj] >= 0 && own[2 * jj] != s) || (own[2 * jj + 1] >= 0 && own[2 * jj + 1] != s);
+                        }
+                        sh[w] += hit;
+                    }
+                }
+                int d0 = 2 * sh[0] > rn[z], d1 = 2 * sh[1] > rn[z + 1];
+                if (!d0 && !d1) continue;
+                drop = d0 != d1 ? (d1 ? z + 1 : z) : (rn[z + 1] < rn[z] ? z + 1 : z);
+            }
+            if (drop < 0) break;
+            for (int k = r0[drop]; k <= r1[drop]; k++) mt[o + k] = 0;
+            torn[s] |= (unsigned char)((drop == 0 ? 1 : 0) | (drop == nr - 1 ? 2 : 0));
+        }
+    }
+    free(r0), free(r1), free(rn), free(own);
+    return 0;
+}
+
+/* the ends a tear freed (tear_runs) go on with their line, not off it at the middle drawing.
+ * Where the run left stops at an end of its partner and a line of B that pairs with nothing (a
+ * stroke, open) starts within two steps of that end, the freed samples from the first whose way
+ * (as the field turns it) runs that line's way within 45° (a cosine of 0.7), within a line spacing
+ * of the run's end, are laid along it: spread over it when the two lengths are within twice each
+ * other, else one for one, up to where the two part (a cosine under a half). The samples before
+ * that one are pressed onto the run's end: the corner the other key draws as two strokes meeting
+ * there (c35 1 to 3: the line under the jaw turning down the neck, one stroke in the first
+ * key). The stroke taking the most samples is taken, a run's worth at least, and only when the
+ * laid stretch crosses no line a quarter, half and three quarters of the way (the keys' places
+ * blended). Where no stroke takes them, an end up to three line spacings long goes on along its
+ * own partner past the run's end while it runs that way, and the rest is pressed at the last
+ * place: it draws in along the line, as an end longer than its partner does, rather than going
+ * at the middle drawing. */
+static int lay_torn_ends(const sset *SA, const sset *SB, const int *clsA, const int *clsB, const pt *rot, double step, double h,
+                         const unsigned char *torn, int *snap, unsigned char *mt) {
+    int *cntB = calloc((size_t)SB->nsub + 1, sizeof(int));
+    pt *lp = malloc(sizeof(pt) * (size_t)(SA->n + 2));
+    if (!cntB || !lp) {
+        free(cntB), free(lp);
+        return -1;
+    }
+    for (int i = 0; i < SA->n; i++)
+        if (mt[i]) cntB[SB->sub[snap[i]]]++;
+    int lim = (int)ceil(h / step);
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s];
+        if (!torn[s] || cnt < 2 || SA->per[s] > 0 || clsA[o] > 0) continue;
+        for (int dir = 0; dir < 2; dir++) {
+            if (!(torn[s] & (dir ? 1 : 2))) continue;
+            /* sg: the way into the freed end; e: the run's last sample there */
+            int sg = dir ? -1 : 1, e = -1;
+            for (int k = dir ? 0 : cnt - 1; k >= 0 && k < cnt; k -= sg)
+                if (mt[o + k]) {
+                    e = k;
+                    break;
+                }
+            if (e < 0) continue;
+            int J = snap[o + e], PL = SB->sub[J], f = e, tl = dir ? e : cnt - 1 - e;
+            if (SB->per[PL] > 0 || tl < 1) continue;
+            while (f - sg >= 0 && f - sg < cnt && mt[o + f - sg] && snap[o + f - sg] == J) f -= sg;
+            int g = f - sg, atend = J == SB->s0[PL] || J == SB->s0[PL] + SB->sn[PL] - 1;
+            int ong = g >= 0 && g < cnt && mt[o + g] && SB->sub[snap[o + g]] == PL;
+            int bQ = -1, bN = 0, bC = 0, bE = 0, bS = 0, bM = 0;
+            for (int Q = 0; Q < SB->nsub && atend && ong; Q++) {
+                if (Q == PL || SB->sn[Q] < 2 || SB->per[Q] > 0 || cntB[Q] || clsB[SB->s0[Q]] > 0) continue;
+                int q0 = SB->s0[Q], q1 = q0 + SB->sn[Q] - 1, EQ, qs;
+                double e0 = pd2(SB->p[q0], SB->p[J]), e1 = pd2(SB->p[q1], SB->p[J]);
+                if (e0 <= e1 && e0 <= 4 * step * step) EQ = q0, qs = 1;
+                else if (e1 < e0 && e1 <= 4 * step * step) EQ = q1, qs = -1;
+                else continue;
+                pt dq = pmul(SB->t[EQ], qs);
+                int c = -1;
+                for (int k = f; k >= 0 && k < cnt && sg * (k - e) <= lim; k += sg)
+                    if (pdot(pmul(prot(SA->t[o + k], rot[o + k].x, rot[o + k].y), sg), dq) >= 0.7) {
+                        c = k;
+                        break;
+                    }
+                if (c < 0) continue;
+                int mm = dir ? c + 1 : cnt - c, nq = SB->sn[Q], laid = 0, spread = mm <= 2 * nq && nq <= 2 * mm;
+                if (mm < 2) continue;
+                for (int k = 0; k < mm && (spread || k < nq); k++) {
+                    int jq = spread ? (int)floor((double)k * (nq - 1) / (mm - 1) + 0.5) : k, i = o + c + sg * k;
+                    if (pdot(pmul(prot(SA->t[i], rot[i].x, rot[i].y), sg), pmul(SB->t[EQ + qs * jq], qs)) < 0.5) break;
+                    laid++;
+                }
+                if (laid <= bN || laid < run_need(cnt, h, step)) continue;
+                /* the laid stretch, from the sample before c, crosses no line on the way */
+                int cross = 0;
+                for (int uu = 1; uu <= 3 && !cross; uu++) {
+                    double u = 0.25 * uu, bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+                    int np = 0, k0 = c - sg;
+                    if (k0 >= 0 && k0 < cnt) lp[np++] = plerp(SA->p[o + k0], SB->p[sg * (k0 - e) > 0 ? J : snap[o + k0]], u);
+                    for (int k = 0; k < laid; k++) {
+                        int jq = spread ? (int)floor((double)k * (nq - 1) / (mm - 1) + 0.5) : k;
+                        lp[np++] = plerp(SA->p[o + c + sg * k], SB->p[EQ + qs * jq], u);
+                    }
+                    for (int k = 0; k < np; k++) bx0 = fmin(bx0, lp[k].x), bx1 = fmax(bx1, lp[k].x), by0 = fmin(by0, lp[k].y), by1 = fmax(by1, lp[k].y);
+                    int lo = o + (dir ? 0 : f - 1), hi = o + (dir ? f + 1 : cnt - 1);
+                    for (int i = 0; i + 1 < SA->n && !cross; i++) {
+                        if (SA->sub[i] != SA->sub[i + 1] || !mt[i] || !mt[i + 1] || clsA[i] > 0) continue;
+                        if (SA->sub[i] == s && i + 1 >= lo && i <= hi) continue;
+                        pt m0 = plerp(SA->p[i], SB->p[snap[i]], u), m1 = plerp(SA->p[i + 1], SB->p[snap[i + 1]], u);
+                        if (fmax(m0.x, m1.x) < bx0 || fmin(m0.x, m1.x) > bx1 || fmax(m0.y, m1.y) < by0 || fmin(m0.y, m1.y) > by1) continue;
+                        for (int k = 0; k + 1 < np && !cross; k++) cross = seg_cross(lp[k], lp[k + 1], m0, m1);
+                    }
+                }
+                if (!cross) bN = laid, bQ = Q, bC = c, bE = EQ, bS = qs, bM = mm;
+            }
+            if (bQ >= 0) {
+                for (int k = e + sg; sg * (bC - k) > 0; k += sg) snap[o + k] = J, mt[o + k] = 1;
+                int nq = SB->sn[bQ], spread = bM <= 2 * nq && nq <= 2 * bM;
+                for (int k = 0; k < bN; k++) {
+                    int jq = spread ? (int)floor((double)k * (nq - 1) / (bM - 1) + 0.5) : k;
+                    snap[o + bC + sg * k] = bE + bS * jq, mt[o + bC + sg * k] = 1;
+                }
+                cntB[bQ] += bN;
+                continue;
+            }
+            if (tl > 3 * lim) continue;
+            /* the way the run goes along its partner: from its farthest sample there (gaps of two
+             * bridged) to J */
+            int jf = J;
+            for (int k = e - sg, gap = 0; k >= 0 && k < cnt && gap <= 2; k -= sg) {
+                if (!mt[o + k]) {
+                    gap++;
+                    continue;
+                }
+                if (SB->sub[snap[o + k]] != PL) break;
+                jf = snap[o + k], gap = 0;
+            }
+            int sgP = J > jf ? 1 : J < jf ? -1 : 0, last = J, k = e + sg;
+            if (sgP)
+                for (int jn = J + sgP; k >= 0 && k < cnt && jn >= SB->s0[PL] && jn < SB->s0[PL] + SB->sn[PL]; k += sg, jn += sgP) {
+                    if (pdot(pmul(prot(SA->t[o + k], rot[o + k].x, rot[o + k].y), sg), pmul(SB->t[jn], sgP)) < 0.5) break;
+                    snap[o + k] = last = jn, mt[o + k] = 1;
+                }
+            for (; k >= 0 && k < cnt; k += sg) snap[o + k] = last, mt[o + k] = 1;
+        }
+    }
+    free(cntB), free(lp);
+    return 0;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -3524,6 +3748,15 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             }
         }
         free(r0), free(r1), free(jj);
+    }
+    /* a line whose pairing tears near the key gives up the run that is another line's, and the end
+     * that frees goes on with the line (tear_runs, lay_torn_ends) */
+    {
+        unsigned char *torn = calloc((size_t)SA.nsub + 1, 1);
+        int bad = !torn || tear_runs(&SA, &SB, &gb, clsA, clsB, y, step, rsnap, snap, mt, torn) ||
+                  lay_torn_ends(&SA, &SB, clsA, clsB, rot, step, h, torn, snap, mt);
+        free(torn);
+        if (bad) goto done;
     }
     /* a line's end that turns over between the keys drawn anew, not swung round (unflip_runs);
      * the rest of each line it cut laid along its partner again */
