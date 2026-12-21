@@ -832,7 +832,14 @@ circle spline through the keys' centres, so a breakdown bends its path.
   touching one from 648 to 638.
 
 It is deterministic. It uses only + − × ÷ and square roots, with its own series for
-turns, so the same keys give the same bytes on every machine.
+turns, so the same keys give the same bytes on every machine. A drawing is also the same
+whichever drawings are asked for: on ones, on twos, or the middle one alone. The moment a
+lid uncovers each point is worked out from the keys alone. That used to take the way each
+line runs from whichever drawing had been worked out first, so on the reference clip the first triplet's
+drawings 2 and 4 came out differently on ones and on twos, and the middle drawing of the
+first and the third triplets differed when drawn alone. A stray dash by the eye in the
+middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely move: F at
+2 px .516, .580, .679, .612 and .867 (the third was .680); pokes 55, touching 610 (612).
 
 **Measured** (the unit tests):
 
@@ -1591,7 +1598,9 @@ job's JSON.
   - eyes that open and shut: a shut eye to an open one, through a key drawn half open, and
     an eye squeezed shut low to one open with its lid's ends free. The lid is that share of
     the way, the iris shows below it as it uncovers it, and nothing of the iris or the
-    pupil shows over it (nor, for the squeezed eye, past its ends);
+    pupil shows over it (nor, for the squeezed eye, past its ends). With the head turning
+    as the eye opens or shuts, the drawings come out byte for byte alike on ones and on
+    twos;
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's

@@ -5083,7 +5083,9 @@ static pt ride(const motion *M, const int *an, const double *aw, const pt *ref, 
      * points is loose: a ring's vertices can slide round it with no move at all); a vertex where
      * lines meet is sure both ways. The turn and stretch are held towards none unless the
      * vertices spread well beyond two vertex spacings: a few vertices close together (the top
-     * of an eye) say where the line goes, not how it turns. */
+     * of an eye) say where the line goes, not how it turns. The way each line runs is taken
+     * where it is carried to (X), never from whichever drawing was worked out last: a carry to
+     * a key (when a lid uncovers a line) is the same whichever drawings are asked for. */
     double A[4][5];
     memset(A, 0, sizeof A);
     for (int j = 0; j < IB_K; j++) {
@@ -5096,7 +5098,7 @@ static pt ride(const motion *M, const int *an, const double *aw, const pt *ref, 
         double mu = 1, nx = 0, ny = 0;
         int a0 = M->ln0[v], a1 = M->ln1[v];
         if (a0 != -2 && (a0 >= 0 || a1 >= 0)) {
-            pt e = psub(M->x[a1 >= 0 ? a1 : v], M->x[a0 >= 0 ? a0 : v]);
+            pt e = psub(X[a1 >= 0 ? a1 : v], X[a0 >= 0 ? a0 : v]);
             double el = plen(e);
             if (el > 1e-9) nx = -e.y / el, ny = e.x / el, mu = 0.1;
         }

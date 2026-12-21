@@ -4983,6 +4983,48 @@ static void test_inbetween(void) {
         CHECK(iris_top[0] > iris_top[1] + 3, "less of the iris at u = 0.25 than at 0.5: its top at y %.1f, then %.1f", iris_top[0], iris_top[1]);
         free(key[0]), free(key[1]), free(key[2]);
     }
+    /* a drawing is the same whichever drawings are asked for: eyes that open and shut as the head
+     * turns, in-betweened on ones and on twos, draw each drawing both runs have alike, byte for
+     * byte. When the lid uncovers each point of the iris is worked out from the keys, not from
+     * whichever drawing happened to be worked out first. */
+    {
+        char kp[3][600];
+        for (int i = 0; i < 3; i++) {
+            snprintf(kp[i], sizeof kp[i], "%s/eye%d.svg", dir, i);
+            char *k = ib_eye_key(i), *r = malloc(strlen(k) + 128), *body = strstr(k, "<rect");
+            body = body ? strchr(body, '\n') : NULL;
+            if (r && body) { /* the open eye's head turned 15 degrees about the face's middle */
+                size_t h = (size_t)(body + 1 - k), bl = strlen(body + 1) - strlen("</svg>\n");
+                memcpy(r, k, h);
+                sprintf(r + h, "<g transform=\"rotate(%d 200 150)\">\n%.*s</g>\n</svg>\n", i == 1 ? 15 : 0, (int)bl, body + 1);
+                b1u_write_file(kp[i], r, strlen(r));
+            }
+            free(k), free(r);
+        }
+        static const int pr[3][2] = {{0, 1}, {1, 0}, {0, 2}};
+        int rcs = 0, same = 1, nf = 0;
+        for (int c = 0; c < 3; c++) {
+            b1u_ib_key keys[2] = {{kp[pr[c][0]], 0, 0}, {kp[pr[c][1]], 12, 0}};
+            for (int r = 0; r < 2; r++) {
+                b1u_ib_opts so = o;
+                so.match = B1U_IB_MATCH_SHAPE;
+                so.on = r + 1;
+                char out[600];
+                snprintf(out, sizeof out, "%s/eyes%d_on%d", dir, c, so.on);
+                rcs |= b1u_inbetween(keys, 2, &so, out, &st, err, sizeof err);
+            }
+            for (int f = 2; f < 12 && !rcs; f += 2) {
+                char p[700];
+                size_t n[2] = {0, 0};
+                char *t[2];
+                for (int r = 0; r < 2; r++) snprintf(p, sizeof p, "%s/eyes%d_on%d/ib_%05d.svg", dir, c, r + 1, f), t[r] = ib_read(p, &n[r]);
+                same &= t[0] && t[1] && n[0] == n[1] && !memcmp(t[0], t[1], n[0]);
+                nf++;
+                free(t[0]), free(t[1]);
+            }
+        }
+        CHECK(!rcs && nf == 15 && same, "eyes that open and shut draw alike on ones and on twos (%d drawings both runs have): %s", nf, rcs ? err : "");
+    }
     /* an eye squeezed shut, its line low (where the lower lid is), that opens to one whose heavy lid
      * ends short of the corners, well above the squeezed line: the whole lid moves, its ends nearly
      * as far as its middle, not hinged at the corners. What lies between the two lines tells it from
