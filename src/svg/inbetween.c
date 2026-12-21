@@ -3403,6 +3403,88 @@ static int lay_torn_ends(const sset *SA, const sset *SB, const int *clsA, const 
     return 0;
 }
 
+/* whether a stroke's sample of S (cls 0 or below) off line sub lies within r of q: another line
+ * meets this one there, or passes by */
+static int near_other(const sset *S, const int *cls, pt q, int sub, double r) {
+    for (int i = 0; i < S->n; i++)
+        if (S->sub[i] != sub && cls[i] <= 0 && pd2(S->p[i], q) <= r * r) return 1;
+    return 0;
+}
+
+/* a line of B that goes on past the end of its partner (a lock, a fold or an edge the second key
+ * draws longer, a line the tracer took further): the rest, which no line of A reaches, would come
+ * in at the middle drawing as a piece of its own beside a line that stops short of it. Where the
+ * rest is four samples or more and an end of a line of A that pairs is paired with the first
+ * sample of B's line reached, that end's run (its samples on B's line, gaps of two or fewer inside
+ * it bridged) is spread evenly from its inner partner out to the B line's end: the line draws out
+ * along itself as the key nears. Only where the rest goes on the line's way (no turn of more than
+ * 60 degrees within three samples), the A end runs that way too (as the field turns it, within 60
+ * degrees), the spread stretches the run at most twice, and no other line comes within two steps
+ * of the A end, of the first sample reached or of the B line's end: at a junction the end is
+ * another line's to keep. The run with the most samples on B's line is taken; strokes only (no
+ * lid's, no cut line's). cov: B's samples the lids and cut lines took. */
+static int stretch_ends(const sset *SA, const sset *SB, const int *clsA, const int *clsB, const pt *rot, const unsigned char *lsub,
+                        const unsigned char *dropA, const unsigned char *cov, double step, int *snap, unsigned char *mt) {
+    const double ct = 0.5; /* cos 60 degrees */
+    unsigned char *cv = malloc((size_t)SB->n + 1);
+    if (!cv) return -1;
+    /* B's samples reached, as the coverage below counts them (short gaps along a line bridged) */
+    memcpy(cv, cov, (size_t)SB->n);
+    for (int i = 0; i < SA->n; i++) {
+        if (!mt[i]) continue;
+        int j = snap[i], nx = i + 1;
+        cv[j] = 1;
+        if (nx < SA->n && SA->sub[nx] == SA->sub[i] && mt[nx] && SB->sub[snap[nx]] == SB->sub[j] && SB->per[SB->sub[j]] <= 0) {
+            int a = j < snap[nx] ? j : snap[nx], b = j < snap[nx] ? snap[nx] : j;
+            if (b - a <= 4) memset(cv + a, 1, (size_t)(b - a + 1));
+        }
+    }
+    for (int s = 0; s < SB->nsub; s++) {
+        int q0 = SB->s0[s], q1 = q0 + SB->sn[s] - 1;
+        if (SB->sn[s] < 6 || SB->per[s] > 0) continue;
+        for (int side = 0; side < 2; side++) {
+            /* the rest: from the line's end (jq) to the first sample reached (j0) */
+            int jq = side ? q1 : q0, dj = side ? -1 : 1, k = 0, ok = 1;
+            while (k < SB->sn[s] && !cv[jq + dj * k]) k++;
+            if (k < 4 || k >= SB->sn[s]) continue;
+            int j0 = jq + dj * k;
+            for (int j = jq; ok && j != j0 + dj; j += dj) ok = clsB[j] == 0;
+            for (int j = j0; ok && dj * (j - jq) >= 3; j -= dj) ok = pdot(SB->t[j], SB->t[j - 3 * dj]) >= ct;
+            if (!ok || near_other(SB, clsB, SB->p[j0], s, 2 * step) || near_other(SB, clsB, SB->p[jq], s, 2 * step)) continue;
+            pt bw = pmul(SB->t[j0], -dj); /* B's way out to its end */
+            int be = -1, bin = -1, bn = 0;
+            for (int i = 0; i < SA->n; i++) {
+                if (!mt[i] || snap[i] != j0 || clsA[i] != 0) continue;
+                int sa = SA->sub[i], o = SA->s0[sa], cnt = SA->sn[sa], nm = 0;
+                if (cnt < 3 || SA->per[sa] > 0 || lsub[sa] || dropA[sa] || (i != o && i != o + cnt - 1)) continue;
+                for (int q = o; q < o + cnt; q++) nm += mt[q];
+                if (!line_pairs(nm, cnt) || near_other(SA, clsA, SA->p[i], sa, 2 * step)) continue;
+                /* the end's run on B's line: n samples, the innermost `in`, m samples from the end
+                 * to it */
+                int d = i == o ? 1 : -1, n = 0, in = i, g = 0;
+                for (int q = i; q >= o && q < o + cnt; q += d) {
+                    if (mt[q] && SB->sub[snap[q]] == s) n++, in = q, g = 0;
+                    else if (mt[q] || ++g > 2) break;
+                }
+                int jr = snap[in], m = d * (in - i) + 1;
+                if (dj * (jr - j0) < 0 || m < 2 || dj * (jr - jq) + 1 > 2 * m) continue;
+                if (pdot(pmul(prot(SA->t[i], rot[i].x, rot[i].y), -d), bw) < ct) continue;
+                if (n > bn) bn = n, be = i, bin = in;
+            }
+            if (be < 0) continue;
+            int d = be == SA->s0[SA->sub[be]] ? 1 : -1, m = d * (bin - be) + 1, jr = snap[bin];
+            for (int p = 0; p < m; p++) {
+                int q = bin - d * p;
+                snap[q] = jr + (int)floor((double)(jq - jr) * p / (m - 1) + 0.5), mt[q] = 1;
+            }
+            /* reached now, for the line's other end */
+            for (int j = jq; j != j0; j += dj) cv[j] = 1;
+        }
+    }
+    free(cv);
+    return 0;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
                           trackv *tv) {
     sset SA, SB;
@@ -3758,6 +3840,8 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         free(torn);
         if (bad) goto done;
     }
+    /* a line of B drawn on past its partner's end: the run spread out to the end (stretch_ends) */
+    if (stretch_ends(&SA, &SB, clsA, clsB, rot, lsub, dropA, cov, step, snap, mt)) goto done;
     /* a line's end that turns over between the keys drawn anew, not swung round (unflip_runs);
      * the rest of each line it cut laid along its partner again */
     {

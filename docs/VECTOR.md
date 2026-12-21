@@ -654,6 +654,49 @@ Lines only the second key has, which come in at the middle drawing, are 26 px sh
 to 7,613 px two thirds of the way, the five triplets together); lines only the first key has
 are as they were (2,475 px a third of the way).
 
+**Lines drawn longer in one key.** A key often draws a line on further than the other does:
+the side of the head or a strand of hair taken a little further, a line of the body run nearer
+the frame's edge. Where the lines beside it hold the field, the field carries the first key's
+line no further than its own end. The rest of the second key's line, which no line reached,
+came in at the middle drawing as a piece of its own, and the line stopped short of it until
+then (3 to 5: the far side of the head, 16 samples longer in the second key).
+
+Now, where the rest at an end of a line of the second key is four samples or more, and the
+sample of that line reached first is paired with an end of a line of the first key (one that
+pairs), that end's run on the line (its samples on it, gaps of two or fewer inside it bridged)
+is spread evenly from its inner partner out to the line's end. The line draws out along itself
+as the key nears. This happens only where:
+
+- the rest goes on the line's way (no turn of more than 60° within three samples);
+- the first key's end runs that way too (turned as the field turns it, within 60°);
+- the run is stretched no more than twice;
+- no other line comes within two sample spacings of the first key's end, of the sample
+  reached first or of the line's end. At a junction the end is another line's to keep:
+  stretched there, an end where three lines meet (3 to 5) ran 33 samples on along one of
+  them and poked 3 px through the others.
+
+Lids and lines a lid cuts are left as they are.
+
+On the reference clip 34 lines draw out so (6, 6, 11, 8 and 3 on the five triplets). 24 are
+lines of the body running off the bottom of the frame, which each key draws a little more or
+less of the way to the frame's edge. The rest are the crown of the head (1 to 3, 5 to 7), the
+nape under the ear (1 to 3, 3 to 5), the far side of the head (3 to 5), a line behind the ear
+and one down the face (4 to 6), a shoulder running off the frame's left edge (5 to 7) and two
+strands of hair. On the five triplets (on twos):
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .515, .580, .679, .610, .867 | .516, .580, .680, .612, .867 |
+| line ends poking 1.5 or more through a line | 10, 12, 20, 9, 4 (55) | 10, 12, 20, 9, 4 (55) |
+| line ends touching a line | 625 | 612 |
+| ink of the frame before the second key (on ones) more than 2 px from any of the key's | 25, 45, 41, 15, 49 (175) | 25, 45, 41, 15, 49 (175) |
+| places where a line turns back more than 120° within 2 px | 192 | 191 |
+
+Lines only the second key has, which come in at the middle drawing, are 258 px shorter (7,613
+to 7,355 px two thirds of the way, the five triplets together: 1,741, 1,929, 1,916, 1,226 and
+801 px to 1,703, 1,874, 1,822, 1,165 and 791); lines only the first key has are as they were
+(2,475 px a third of the way).
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -908,6 +951,14 @@ turns, so the same keys give the same bytes on every machine.
   beside it, 2.57, 5.35 and 8.21 off (4.79, 9.39 and 13.79 with the neck moving), on past the
   neck's end to y 193.6, and the part of the neck it left came in at the middle drawing as a
   line only in the second key.
+- A line 40 long on the right of a drawing that holds still, beside a line 8 to its left that
+  holds still too, which the second key draws 25 longer at its lower end (or 15 longer and 2
+  to the right, the still line 10 to its left), on even spacing with the lines paired by
+  shape: a quarter, half and three quarters of the way the line ends within 0.06 of its share
+  of the way to the second key's end and lies within 0.12 of its place across, nothing comes
+  in beside it, and all 12 lines pair. Before, its end held at the first key's (y 180), or
+  lagged 1.3 to 3.8 behind its share with the line moving, and the rest came in at the middle
+  drawing as a line only in the second key.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin

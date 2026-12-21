@@ -4317,6 +4317,22 @@ static char *ib_neck_key(int second, double move, double nmove) {
     return o;
 }
 
+/* a drawing that holds still (ib_still_head) with two lines on its right: one at x 300 - gap from
+ * y 130 to 200 that holds still too, and beside it one at x 300 from y 140 to 180, which the
+ * second key draws dx to the right and `extra` longer at its lower end (a lock or a fold drawn
+ * longer in one key) */
+static char *ib_long_key(int second, double gap, double dx, double extra) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    double still[] = {300 - gap, 130, 300 - gap, 200}, line[] = {300, 140, 300, 180};
+    if (second) line[0] += dx, line[2] += dx, line[3] += extra;
+    ib_poly(o, cap, &L, still, 2, 0, ink), ib_poly(o, cap, &L, line, 2, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* the first stroked line of an SVG text that comes within r of (x, y): its sampled curve into xy
  * (at most max points), how many points returned (0: no such line) */
 static int ib_line_near(const char *svg, size_t n, double x, double y, double r, double *xy, int max) {
@@ -5280,6 +5296,39 @@ static void test_inbetween(void) {
             }
             CHECK(st.paired == 12 && st.vanishing == 0 && st.appearing == 0,
                   "and it pairs with both strokes (the neck moving %.0f): %d lines paired, %d only in the first key, %d only in the second", nm[k][1], st.paired,
+                  st.vanishing, st.appearing);
+            free(ka), free(kb);
+        }
+    }
+    /* a line the second key draws longer than the first, beside a line that holds still (which
+     * holds the field there, so the first key's line rides to no farther than its own end): the
+     * rest no line reached came in at the middle drawing as a piece of its own, the line stopping
+     * short of it until then. The line's end now draws out along it, the evenly spaced share of
+     * the way to the second key's end, one line and nothing coming in */
+    {
+        static double lp[2 * 8192];
+        static const double lk[2][3] = {{8, 0, 25}, {10, 2, 15}}, lbox[4] = {296, 170, 312, 215};
+        static const float lu[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        for (int k = 0; k < 2; k++) {
+            char *ka = ib_long_key(0, lk[k][0], lk[k][1], lk[k][2]), *kb = ib_long_key(1, lk[k][0], lk[k][1], lk[k][2]);
+            for (int c = 0; c < 3; c++) {
+                char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, lu[c], &len, &st, err, sizeof err);
+                double at = 300 + lu[c] * lk[k][1], end = 180 + lu[c] * lk[k][2], off = 0, low = 0, lb = 0;
+                int nb = 0, np = mid ? ib_line_near(mid, len, at, 150, 1.5, lp, 8192) : 0;
+                for (int i = 0; i < np; i++)
+                    if (lp[2 * i + 1] > 150) off = fmax(off, fabs(lp[2 * i] - at)), low = fmax(low, lp[2 * i + 1]);
+                if (mid) ib_box_lines(mid, len, lbox, lp, 8192, &lb, &nb);
+                CHECK(mid && np > 0 && off < 0.75 && fabs(low - end) < 0.5 && nb == 0,
+                      "a line drawn %.0f longer in the second key, at u = %.2f: it ends at y %.2f (its share of the way: %.2f), %.2f off x %.2f at worst; "
+                      "pieces beside it: %d",
+                      lk[k][2], lu[c], low, end, off, at, nb);
+                free(mid);
+            }
+            CHECK(st.paired == 12 && st.vanishing == 0 && st.appearing == 0,
+                  "and the longer line pairs whole (%.0f longer): %d lines paired, %d only in the first key, %d only in the second", lk[k][2], st.paired,
                   st.vanishing, st.appearing);
             free(ka), free(kb);
         }
