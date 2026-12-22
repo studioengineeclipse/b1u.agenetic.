@@ -531,6 +531,48 @@ triplets), each looked at in the in-betweens:
 
 F moves by under a hundredth either way. The five triplets take as long as before (12 s).
 
+**Lines that fail alone, refitted as a group.** Where a key draws fine detail, the tracer breaks
+it into short pieces: an iris drawn as a mesh of strokes, or a cluster of small pieces on a
+collar. The two keys break it in different places, so a piece of the first key snaps by turns to
+two or three pieces of the second and keeps no run long enough on any of them. In the far eye
+from key 5 to key 7, one piece snaps 3, 1, 1 and then 7 times to two pieces of key 7, and another
+snaps to three. Nor does the refit above take such pieces: it tries a line alone only when it is
+a line spacing long or more, and the longer of those two failed its fit alone. Both went out at
+the middle drawing as key 7's pieces came in.
+
+So, last, the lines of the first key still unpaired are clustered where they come within a line
+spacing of each other. Each must be three samples long or more, and the outlines of fills
+(tone), lids and cut lines are left out. A cluster of two lines or more, with at least two line spacings of
+samples, is shifted as one. It starts from the field's mean carry of it and moves to the place
+within three line spacings that lays most of it on the second key's free points, found as for a
+line's own shape. That place must be the only one: no place a line spacing or more from it may
+lay more than 60% as many points. The cluster is then fitted as one, as a line is, and taken on a
+line's terms: four fifths of its points on free points, and the median within 0.75 sample
+spacings. Lines round a feature taken as drawn anew are clustered too, since a group of them that
+lands whole on the second key was not drawn anew. The pass runs even where no line was refitted
+alone. A fringe's teeth are the case it does not reach. A cluster of four teeth from key 2 to
+key 4 lays 67 points at its best place and 55 at a place a line spacing away, so it has no one
+place and is left. In the unit test, an iris drawn as four short strokes, which the second key
+breaks half a stroke round from where the first does, held still to the middle drawing and then
+jumped to the second key's place. Now its strokes pair, and it is half way there.
+
+On the clip it takes five clusters in the eleven runs, each looked at in the in-betweens:
+- the far eye's iris, 5 to 7: 17 of its 19 points lie on the second key at the best place, 8 at
+  the next best, and the fit lays all 19 on. The two pieces now move into key 7's;
+- the pieces on the collar, 3 to 5, 3 to 4 and 4 to 5;
+- the tip of a lock of hair at the right of the head, 3 to 4. Its two lines lie round a feature
+  taken as drawn anew; 22 of their 22 points lie on at the best place, 9 at the next best.
+
+On the five triplets (on twos), and between each pair of keys on ones:
+
+| | before | after |
+|---|---|---|
+| ink switching at the middle drawing, triplets (px) | 2,030, 2,602, 2,285, 1,532, 1,093 (9,542) | 2,030, 2,602, 2,246, 1,532, 1,061 (9,471) |
+| ink of the first key gone at the middle drawing (px) | 470, 676, 499, 378, 310 | 470, 676, 482, 378, 294 |
+| middle drawing against the animator's, F at 2 px | .516, .582, .684, .614, .867 | .516, .582, .684, .614, .868 |
+| line ends poking 1.5 or more through a line / touching one | 53 / 610 | 53 / 611 |
+| six neighbouring pairs: ink switching (px), pokes, touches, turn-backs | 7,379, 51, 606, 198 | 7,259, 51, 606, 198 |
+
 **Line ends that turn over.** A line's end can turn the other way between the keys: a mouth's
 corner drawn turned down in one key and up in the next, the lip between them only moved. The
 field carries the lip and its corner together, and the pairing lays the first key's corner on
@@ -1075,6 +1117,13 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   and all 12 lines pair, none in one key only. Before, the gap stayed near the first key's (13.7
   to 13.1 long, or 19.1 to 17.3), and the stretch between came in at the middle drawing as a
   line only in the second key.
+- The same drawing with an iris on its right: a ring of radius 3.5 drawn as four short strokes
+  with gaps of 10° between them, which the second key moves 4 right (or 5 left) and breaks half
+  a stroke round from where the first does. On even spacing with the lines paired by shape, the
+  middle drawing has the iris's four strokes, its middle within 0.25 of half way, and all 14
+  lines pair. Before, the first key's four strokes and the second key's four were each in one
+  key only, and the middle drawing had the second key's iris where that key has it (x 314, or
+  305, where half way is 312, or 307.5).
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -1718,6 +1767,8 @@ job's JSON.
   - a line the first key draws as two dashes and the second whole: two pieces in each
     drawing, the gap between them its share of the first key's (within 0.75), nothing coming
     in;
+  - an iris of four short strokes that the keys break in different places: its strokes pair
+    as a group, and it is half way at the middle drawing (within 0.25), drawn once;
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's

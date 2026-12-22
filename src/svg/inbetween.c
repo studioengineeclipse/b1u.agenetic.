@@ -3075,19 +3075,20 @@ static int line_pairs(int nm, int cnt) { return nm >= (cnt * 35 + 99) / 100 && n
  * from there takes the lines beside it. Of the two fits that pass, the one that lays more of the
  * line on B is kept, the field's on a tie. */
 #define IB_TAKEN (-1000)
-/* one fit of a line (samples o .. o + cnt - 1 of A, placed at x[0 .. cnt - 1], each turned by
- * rot[k]): the similarity *cout, how many samples then lie within racc of B's free samples (jj[k]
- * each one's, or -1) with the median of their distances in *med; -1 when the fit fails */
-static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *clsA, const int *cw, int o, int cnt, const pt *x,
-                     const pt *rot, double r0, double racc, double step, simil *cout, int *jj, pt *qa, pt *qb, double *w, double *dd,
-                     double *med) {
+/* one fit of a line (samples o .. o + cnt - 1 of A, or idx[0 .. cnt - 1] of a group of lines,
+ * placed at x[0 .. cnt - 1], each turned by rot[k]): the similarity *cout, how many samples then
+ * lie within racc of B's free samples (jj[k] each one's, or -1) with the median of their distances
+ * in *med; -1 when the fit fails */
+static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *clsA, const int *cw, const int *idx, int o, int cnt,
+                     const pt *x, const pt *rot, double r0, double racc, double step, simil *cout, int *jj, pt *qa, pt *qb, double *w,
+                     double *dd, double *med) {
     simil c = {1, 0, 0, 0};
     double r = r0;
     for (int it = 0; it < 12; it++) {
         double m = sqrt(c.lr * c.lr + c.li * c.li), cr = c.lr / m, ci = c.li / m;
         int n2 = 0;
         for (int k = 0; k < cnt; k++) {
-            int i = o + k;
+            int i = idx ? idx[k] : o + k;
             pt q = sim_apply(&c, x[k]), t = prot(prot(SA->t[i], rot[k].x, rot[k].y), cr, ci);
             int j = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, r, 0.6);
             if (j < 0) continue;
@@ -3105,7 +3106,7 @@ static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *
     if (c.lr <= 0 || fabs(c.li) > 0.5 * m) return -1;
     int on = 0;
     for (int k = 0; k < cnt; k++) {
-        int i = o + k;
+        int i = idx ? idx[k] : o + k;
         pt q = sim_apply(&c, x[k]), t = prot(prot(SA->t[i], rot[k].x, rot[k].y), cr, ci);
         jj[k] = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, racc, 0.6);
         if (jj[k] >= 0) dd[on++] = sqrt(pd2(q, SB->p[jj[k]]));
@@ -3116,11 +3117,133 @@ static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *
     return on;
 }
 
+/* lines that fail alone, refitted as groups (the last pass of refit_lines). Fine detail (an iris
+ * drawn as a mesh of strokes, small pieces on a collar) the two keys broke in different places: a
+ * piece of A snaps by turns to two or three pieces of B and keeps no run on any, and it is too
+ * short to be fitted alone (refit_lines tries a line a line spacing long or more), or fails its
+ * fit alone; as a group with its neighbours it may have one place. The lines of A still unpaired
+ * (but closed outlines of fills, lids and cut lines; lines round a feature taken as drawn anew are
+ * tried too), three samples long or more, are clustered where they come within a line spacing of
+ * each other. A cluster of two lines or more, at least two line spacings of samples, is shifted
+ * as one from the field's mean carry of it to the place that lays the most of it on B's free
+ * samples, a shift found as for a line's own shape; that place must be unique (no shift a line
+ * spacing or more from it lays more than three fifths as many) and the cluster is then fitted as
+ * one. It is taken on a line's terms: four fifths of its samples on B's free samples, half of
+ * them within 0.75 steps. Returns -1 when out of memory. */
+static int refit_groups(const sset *SA, const sset *SB, const grid *gb, const int *clsA, int *cw, const unsigned char *lsub,
+                        const unsigned char *dropA, double step, double h, double r0, double racc, int need, pt *y, int *snap,
+                        unsigned char *mt) {
+    int rc = -1, nc = 0, tot = 0;
+    int *cand = malloc(sizeof(int) * (size_t)(SA->nsub + 1)), *par = malloc(sizeof(int) * (size_t)(SA->nsub + 1));
+    double *bb = malloc(sizeof(double) * 4 * (size_t)(SA->nsub + 1));
+    int *gidx = NULL, *gj = NULL;
+    pt *gx = NULL, *grot = NULL, *gqa = NULL, *gqb = NULL;
+    double *gw = NULL, *gd = NULL;
+    if (!cand || !par || !bb) goto done;
+    for (int s = 0; s < SA->nsub; s++) {
+        int cnt = SA->sn[s], o = SA->s0[s], nm = 0;
+        par[s] = s;
+        if (cnt < 3 || lsub[s] || dropA[s] || clsA[o] < 0 || (SA->per[s] > 0 && clsA[o] > 0)) continue;
+        for (int k = 0; k < cnt; k++) nm += mt[o + k];
+        if (line_pairs(nm, cnt)) continue;
+        double *b = bb + 4 * nc;
+        b[0] = b[2] = SA->p[o].x, b[1] = b[3] = SA->p[o].y;
+        for (int k = 1; k < cnt; k++)
+            b[0] = fmin(b[0], SA->p[o + k].x), b[1] = fmin(b[1], SA->p[o + k].y), b[2] = fmax(b[2], SA->p[o + k].x), b[3] = fmax(b[3], SA->p[o + k].y);
+        cand[nc++] = s, tot += cnt;
+    }
+    /* the clusters: each line joined to every line within a line spacing of it, each cluster under
+     * its lowest line */
+    for (int a = 0; a < nc; a++)
+        for (int c = a + 1; c < nc; c++) {
+            const double *ba = bb + 4 * a, *bc = bb + 4 * c;
+            if (ba[0] - h > bc[2] || bc[0] - h > ba[2] || ba[1] - h > bc[3] || bc[1] - h > ba[3]) continue;
+            int sa = cand[a], sc = cand[c], near = 0;
+            for (int i = SA->s0[sa]; !near && i < SA->s0[sa] + SA->sn[sa]; i++)
+                for (int j = SA->s0[sc]; !near && j < SA->s0[sc] + SA->sn[sc]; j++) near = pd2(SA->p[i], SA->p[j]) <= h * h;
+            if (!near) continue;
+            int ra = sa, rb = sc;
+            while (par[ra] != ra) ra = par[ra];
+            while (par[rb] != rb) rb = par[rb];
+            if (ra != rb) par[ra > rb ? ra : rb] = ra > rb ? rb : ra;
+        }
+    gidx = malloc(sizeof(int) * (size_t)(tot + 1)), gj = malloc(sizeof(int) * (size_t)(tot + 1));
+    gx = malloc(sizeof(pt) * (size_t)(tot + 1)), grot = malloc(sizeof(pt) * (size_t)(tot + 1));
+    gqa = malloc(sizeof(pt) * (size_t)(tot + 1)), gqb = malloc(sizeof(pt) * (size_t)(tot + 1));
+    gw = malloc(sizeof(double) * (size_t)(tot + 1)), gd = malloc(sizeof(double) * (size_t)(tot + 1));
+    if (!gidx || !gj || !gx || !grot || !gqa || !gqb || !gw || !gd) goto done;
+    /* the shifts tried, as for a line's own shape */
+    int R = (int)floor(r0 / step), st = R > 26 ? (R + 12) / 13 : 2, K = R / st;
+    int cgrid[27 * 27];
+    for (int a = 0; a < nc; a++) {
+        int root = cand[a];
+        while (par[root] != root) root = par[root];
+        if (root != cand[a]) continue;
+        int n = 0, nl = 0;
+        for (int c = a; c < nc; c++) {
+            int r2 = cand[c];
+            while (par[r2] != r2) r2 = par[r2];
+            if (r2 != root) continue;
+            nl++;
+            for (int k = 0; k < SA->sn[cand[c]]; k++) gidx[n++] = SA->s0[cand[c]] + k;
+        }
+        if (nl < 2 || n < 2 * need) continue;
+        double ox = 0, oy = 0;
+        for (int k = 0; k < n; k++) ox += y[gidx[k]].x - SA->p[gidx[k]].x, oy += y[gidx[k]].y - SA->p[gidx[k]].y;
+        ox /= n, oy /= n;
+        int bon = -1;
+        double bx = 0, by = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            int lo = pass ? -st : -K, hi = pass ? st : K, mul = pass ? 1 : st;
+            double px = pass ? bx : 0, py = pass ? by : 0;
+            for (int iy = lo; iy <= hi; iy++)
+                for (int ix = lo; ix <= hi; ix++) {
+                    double ex = px + ix * mul * step, ey = py + iy * mul * step;
+                    int v = -1;
+                    if (ex * ex + ey * ey <= r0 * r0) {
+                        v = 0;
+                        for (int k = 0; k < n; k++) {
+                            int i = gidx[k];
+                            pt q = P(SA->p[i].x + ox + ex, SA->p[i].y + oy + ey);
+                            v += grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, SA->t[i], racc, 0.6) >= 0;
+                        }
+                        if (v > bon || (v == bon && ex * ex + ey * ey < bx * bx + by * by)) bon = v, bx = ex, by = ey;
+                    }
+                    if (!pass) cgrid[(iy + K) * (2 * K + 1) + ix + K] = v;
+                }
+        }
+        int sec = 0;
+        for (int iy = -K; iy <= K; iy++)
+            for (int ix = -K; ix <= K; ix++) {
+                double ex = ix * st * step - bx, ey = iy * st * step - by;
+                int v = cgrid[(iy + K) * (2 * K + 1) + ix + K];
+                if (ex * ex + ey * ey >= h * h && v > sec) sec = v;
+            }
+        if (bon <= 0 || 10 * sec > 6 * bon) continue;
+        for (int k = 0; k < n; k++) gx[k] = P(SA->p[gidx[k]].x + ox + bx, SA->p[gidx[k]].y + oy + by), grot[k] = P(1, 0);
+        simil cf;
+        double md = 1e300;
+        int on = refit_one(SA, SB, gb, clsA, cw, gidx, 0, n, gx, grot, fmax(2 * step, racc), racc, step, &cf, gj, gqa, gqb, gw, gd, &md);
+        if (on < 0 || 10 * on < 8 * n || md > 0.75 * step) continue;
+        for (int k = 0; k < n; k++) {
+            int i = gidx[k];
+            y[i] = sim_apply(&cf, gx[k]);
+            mt[i] = gj[k] >= 0;
+            if (gj[k] >= 0) snap[i] = gj[k], cw[gj[k]] = IB_TAKEN;
+        }
+    }
+    rc = 0;
+done:
+    free(cand), free(par), free(bb), free(gidx), free(gj), free(gx), free(grot), free(gqa), free(gqb), free(gw), free(gd);
+    return rc;
+}
+
 static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int *clsA, const int *clsB, const unsigned char *cov,
                        const unsigned char *lsub, const unsigned char *dropA, const unsigned char *rda, const unsigned char *rdb, double step,
                        double h, pt *y, const pt *rot, int *snap, unsigned char *mt) {
     int rc = -1, nc = 0, maxn = 0, need = (int)ceil(h / step);
     if (need < 3) need = 3;
+    double r0 = 3 * h, racc = 1.5 * step;
     int *cw = malloc(sizeof(int) * (size_t)(SB->n + 1)), *ord = malloc(sizeof(int) * (size_t)(SA->nsub + 1)), *jj = NULL, *j2 = NULL;
     pt *qa = NULL, *qb = NULL, *xs = NULL, *rs = NULL;
     double *w = NULL, *dd = NULL;
@@ -3141,10 +3264,7 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
         ord[nc++] = s;
         if (cnt > maxn) maxn = cnt;
     }
-    if (!nc) {
-        rc = 0;
-        goto done;
-    }
+    if (!nc) goto groups;
     /* the longest first, ties by index */
     for (int a = 1; a < nc; a++) {
         int v = ord[a], b = a;
@@ -3156,7 +3276,6 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
     jj = malloc(sizeof(int) * (size_t)(maxn + 1)), j2 = malloc(sizeof(int) * (size_t)(maxn + 1));
     xs = malloc(sizeof(pt) * (size_t)(maxn + 1)), rs = malloc(sizeof(pt) * (size_t)(maxn + 1));
     if (!qa || !qb || !w || !dd || !jj || !j2 || !xs || !rs) goto done;
-    double r0 = 3 * h, racc = 1.5 * step;
     /* the shifts tried for a line's own shape: every st steps out to R, then each step round the best */
     int R = (int)floor(r0 / step), st = R > 26 ? (R + 12) / 13 : 2, K = R / st;
     int cgrid[27 * 27];
@@ -3166,7 +3285,7 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
         simil cf[2];
         double med[2] = {1e300, 1e300};
         int on[2] = {-1, -1};
-        on[0] = refit_one(SA, SB, gb, clsA, cw, o, cnt, y + o, rot + o, r0, racc, step, &cf[0], jj, qa, qb, w, dd, &med[0]);
+        on[0] = refit_one(SA, SB, gb, clsA, cw, NULL, o, cnt, y + o, rot + o, r0, racc, step, &cf[0], jj, qa, qb, w, dd, &med[0]);
         /* the line's own shape, its middle where the field carried the line's */
         if (cnt >= 2 * need) {
             double gx = 0, gy = 0, ax = 0, ay = 0;
@@ -3203,7 +3322,7 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
                 }
             if (bon > 0 && 10 * sec <= 6 * bon && bx * bx + by * by >= h * h) {
                 for (int k = 0; k < cnt; k++) xs[k] = P(SA->p[o + k].x + gx + bx, SA->p[o + k].y + gy + by);
-                on[1] = refit_one(SA, SB, gb, clsA, cw, o, cnt, xs, rs, fmax(2 * step, racc), racc, step, &cf[1], j2, qa, qb, w, dd,
+                on[1] = refit_one(SA, SB, gb, clsA, cw, NULL, o, cnt, xs, rs, fmax(2 * step, racc), racc, step, &cf[1], j2, qa, qb, w, dd,
                                   &med[1]);
             }
         }
@@ -3232,6 +3351,8 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
         for (int k = 0; k < cnt; k++)
             if (J[k] >= 0) cw[J[k]] = IB_TAKEN;
     }
+groups:
+    if (refit_groups(SA, SB, gb, clsA, cw, lsub, dropA, step, h, r0, racc, need, y, snap, mt)) goto done;
     rc = 0;
 done:
     free(cw), free(ord), free(jj), free(j2), free(qa), free(qb), free(xs), free(rs), free(w), free(dd);

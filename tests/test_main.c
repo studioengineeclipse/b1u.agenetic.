@@ -4369,6 +4369,26 @@ static char *ib_dash_key(int second, double gap, double dx) {
     return o;
 }
 
+/* a drawing that holds still (ib_still_head) with an iris on its right: a ring of radius 3.5 about
+ * (310, 200) drawn as four short strokes with gaps of 10 degrees between them (a tracer breaks fine
+ * detail into pieces). The second key moves it dx to the right and breaks it half a stroke round
+ * from where the first does */
+static char *ib_iris_key(int second, double dx) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 11];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    double gap = 10 * M_PI / 180, cx = 310 + (second ? dx : 0), turn = second ? 0.5 : 0;
+    for (int g = 0; g < 4; g++) {
+        double a0 = M_PI / 2 * (g + turn) + gap / 2, a1 = M_PI / 2 * (g + 1 + turn) - gap / 2;
+        for (int i = 0; i <= 10; i++) xy[2 * i] = cx + 3.5 * cos(a0 + (a1 - a0) * i / 10), xy[2 * i + 1] = 200 + 3.5 * sin(a0 + (a1 - a0) * i / 10);
+        ib_poly(o, cap, &L, xy, 11, 0, ink);
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* a contour drawn twice: a frame, a line at y 150 from x 100 to 300 that holds still, and below
  * its right half a line from x 200 to 300 that comes up from y 190 to 8 below it (a lock of hair
  * that swings in under the line of a head). The second key draws the still line again, half a
@@ -5537,6 +5557,32 @@ static void test_inbetween(void) {
                   "and both dashes pair, nothing else (a gap %.0f long): %d lines paired, %d only in the first key, %d only in the second", dk[k][0], st.paired,
                   st.vanishing, st.appearing);
             free(ka), free(kb);
+        }
+    }
+    /* an iris (a ring of four short strokes) that the second key breaks half a stroke round from
+     * where the first does: each stroke of the first key lies half on one stroke of the second and
+     * half on the next, keeps too short a run on either, and is too short to be fitted alone, so
+     * the iris went out at the middle drawing as the second key's came in. Fitted as a group, the
+     * strokes pair, and the iris is half way at the middle drawing, drawn once */
+    {
+        static const double dx[2] = {4, -5};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        for (int k = 0; k < 2; k++) {
+            char *ka = ib_iris_key(0, dx[k]), *kb = ib_iris_key(1, dx[k]);
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, 0.5f, &len, &st, err, sizeof err);
+            static double xy[2 * 1024];
+            double box[4] = {300, 190, 322, 210}, tl = 0, x0 = 1e9, x1 = -1e9, want = 310 + dx[k] / 2;
+            int nl = 0, np = mid ? ib_box_lines(mid, len, box, xy, 1024, &tl, &nl) : 0;
+            for (int i = 0; i < np; i++) x0 = fmin(x0, xy[2 * i]), x1 = fmax(x1, xy[2 * i]);
+            CHECK(mid && nl == 4 && fabs((x0 + x1) / 2 - want) < 0.25,
+                  "an iris the keys break differently, moved %.0f: at the middle drawing %d strokes, its middle at x %.2f (half way: %.2f)", dx[k], nl,
+                  (x0 + x1) / 2, want);
+            CHECK(st.paired == 14 && st.vanishing == 0 && st.appearing == 0,
+                  "and its strokes pair as a group (moved %.0f): %d lines paired, %d only in the first key, %d only in the second", dx[k], st.paired,
+                  st.vanishing, st.appearing);
+            free(mid), free(ka), free(kb);
         }
     }
     /* tone (pencil shading: fills with no line, under the lines) in-betweened as areas, never as
