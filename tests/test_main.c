@@ -4003,6 +4003,29 @@ static int ib_clip_below(const double *xy, int n, double cx, double apex, double
     return k;
 }
 
+/* a face round two eyes, drawn in light lines: the top of its head, its jaw, locks of hair, brows,
+ * nose and mouth */
+static void ib_face(char *o, size_t cap, size_t *L) {
+    const char *light = "fill=\"none\" stroke=\"#8a8890\" stroke-width=\"1.5\"";
+    double xy[2 * 64];
+    for (int i = 0; i <= 40; i++) {
+        double a = (200 + 140.0 * i / 40) * M_PI / 180;
+        xy[2 * i] = 200 + 120 * cos(a), xy[2 * i + 1] = 150 + 135 * sin(a);
+    }
+    ib_poly(o, cap, L, xy, 41, 0, light);
+    static const double jaw[] = {82, 120, 88, 190, 120, 250, 200, 290, 280, 250, 312, 190, 318, 120};
+    ib_poly(o, cap, L, jaw, 7, 0, light);
+    for (int k = 0; k < 5; k++) {
+        static const double bx[6] = {110, 150, 185, 215, 250, 290};
+        double s[6] = {bx[k], 40, (bx[k] + bx[k + 1]) / 2 + 6, 90, bx[k + 1] - 4, 112};
+        ib_poly(o, cap, L, s, 3, 0, light);
+    }
+    static const double brows[] = {135, 108, 155, 101, 178, 104, 222, 104, 245, 101, 265, 108}, nose[] = {200, 165, 196, 190, 204, 192},
+                        mouth[] = {185, 230, 200, 233, 215, 230};
+    ib_poly(o, cap, L, brows, 3, 0, light), ib_poly(o, cap, L, brows + 6, 3, 0, light);
+    ib_poly(o, cap, L, nose, 3, 0, light), ib_poly(o, cap, L, mouth, 3, 0, light);
+}
+
 /* a key of two eyes on a face that holds still, as an animator draws one. state 0: shut (a heavy
  * line curving down between the corners, a short lash). 1: open (a heavy lid 20 high from corner
  * to corner, a lash, a light lower lid, an iris and a pupil). 2: half open (the lid 9 high; under
@@ -4025,22 +4048,7 @@ static char *ib_eye_key_at(int state, double dx) {
                                           "<rect width=\"100%%\" height=\"100%%\" fill=\"#fdfdfe\"/>\n");
     const char *light = "fill=\"none\" stroke=\"#8a8890\" stroke-width=\"1.5\"", *heavy = "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"3\"";
     const char *iris = "fill=\"#d9dcef\" stroke=\"#6a6870\" stroke-width=\"1.5\"", *pupil = "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"";
-    for (int i = 0; i <= 40; i++) {
-        double a = (200 + 140.0 * i / 40) * M_PI / 180;
-        xy[2 * i] = 200 + 120 * cos(a), xy[2 * i + 1] = 150 + 135 * sin(a);
-    }
-    ib_poly(o, cap, &L, xy, 41, 0, light);
-    static const double jaw[] = {82, 120, 88, 190, 120, 250, 200, 290, 280, 250, 312, 190, 318, 120};
-    ib_poly(o, cap, &L, jaw, 7, 0, light);
-    for (int k = 0; k < 5; k++) {
-        static const double bx[6] = {110, 150, 185, 215, 250, 290};
-        double s[6] = {bx[k], 40, (bx[k] + bx[k + 1]) / 2 + 6, 90, bx[k + 1] - 4, 112};
-        ib_poly(o, cap, &L, s, 3, 0, light);
-    }
-    static const double brows[] = {135, 108, 155, 101, 178, 104, 222, 104, 245, 101, 265, 108}, nose[] = {200, 165, 196, 190, 204, 192},
-                        mouth[] = {185, 230, 200, 233, 215, 230};
-    ib_poly(o, cap, &L, brows, 3, 0, light), ib_poly(o, cap, &L, brows + 6, 3, 0, light);
-    ib_poly(o, cap, &L, nose, 3, 0, light), ib_poly(o, cap, &L, mouth, 3, 0, light);
+    ib_face(o, cap, &L);
     for (int e = 0; e < 2; e++) {
         double cx = (e ? 245 : 155) + dx, side = e ? 1 : -1, apex = state == 1 ? 130 : 141, ix = cx + 2 * side;
         if (state == 5) {
@@ -4699,6 +4707,304 @@ static double ib_tone_iou(const ib_tone *a, const ib_tone *b) {
     return un ? (double)in / un : 1;
 }
 
+/* the stroked lines of an SVG text as segments, x0 y0 x1 y1 each, at most max of them; returns how many */
+static int ib_segs(const char *svg, size_t n, double *sg, int max) {
+    char err[256];
+    int ns = 0, k = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        double px = 0, py = 0, fx = 0, fy = 0;
+        for (int c = 0; sh[i].stroke && c < sh[i].ncmd; c++) {
+            const b1u_path_cmd *q = &sh[i].cmd[c];
+            double ox = px, oy = py;
+            if (q->op == B1U_PATH_MOVE) {
+                px = fx = q->p[0], py = fy = q->p[1];
+                continue;
+            }
+            int m = q->op == B1U_PATH_CUBIC ? 16 : 1;
+            for (int z = 1; z <= m && k < max; z++, k++) {
+                double t = (double)z / m, x = q->op == B1U_PATH_LINE ? q->p[0] : fx, y = q->op == B1U_PATH_LINE ? q->p[1] : fy;
+                if (q->op == B1U_PATH_CUBIC) {
+                    double a = (1 - t) * (1 - t) * (1 - t), b = 3 * t * (1 - t) * (1 - t), d = 3 * t * t * (1 - t), e = t * t * t;
+                    x = a * ox + b * q->p[0] + d * q->p[2] + e * q->p[4], y = a * oy + b * q->p[1] + d * q->p[3] + e * q->p[5];
+                }
+                sg[4 * k] = px, sg[4 * k + 1] = py, sg[4 * k + 2] = px = x, sg[4 * k + 3] = py = y;
+            }
+        }
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return k;
+}
+
+/* how far the stroked lines of the SVG text a, where they are in the box b (x0, y0, x1, y1), lie from
+ * those of c at most (0: a has none there); where that is goes to at, when it is given */
+static double ib_stray(const char *a, const char *c, const double *b, double *at) {
+    static double sa[4 * 16384], sc[4 * 16384];
+    int na = a ? ib_segs(a, strlen(a), sa, 16384) : 0, nc = c ? ib_segs(c, strlen(c), sc, 16384) : 0;
+    double worst = 0;
+    for (int i = 0; i < na; i++) {
+        double lx = sa[4 * i + 2] - sa[4 * i], ly = sa[4 * i + 3] - sa[4 * i + 1];
+        int m = (int)ceil(hypot(lx, ly) / 0.5) + 1;
+        for (int z = 0; z <= m; z++) {
+            double x = sa[4 * i] + lx * z / m, y = sa[4 * i + 1] + ly * z / m, best = 1e18;
+            if (x < b[0] || y < b[1] || x > b[2] || y > b[3]) continue;
+            for (int j = 0; j < nc; j++) {
+                double ax = sc[4 * j], ay = sc[4 * j + 1], dx = sc[4 * j + 2] - ax, dy = sc[4 * j + 3] - ay, l2 = dx * dx + dy * dy;
+                double t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                double ex = x - ax - t * dx, ey = y - ay - t * dy, d = ex * ex + ey * ey;
+                best = d < best ? d : best;
+            }
+            if (best > worst) {
+                worst = best;
+                if (at) at[0] = x, at[1] = y;
+            }
+        }
+    }
+    return sqrt(worst);
+}
+
+/* points along an arc of a circle, or of an ellipse (rx, ry) about (cx, cy), from a0 to a1 degrees, n + 1 of them */
+static void ib_arc(double *xy, double cx, double cy, double rx, double ry, double a0, double a1, int n) {
+    for (int i = 0; i <= n; i++) {
+        double a = (a0 + (a1 - a0) * i / n) * M_PI / 180;
+        xy[2 * i] = cx + rx * cos(a), xy[2 * i + 1] = cy + ry * sin(a);
+    }
+}
+
+/* an empty page, 400 by 300 */
+static void ib_page(char *o, size_t cap, size_t *L) {
+    *L += (size_t)snprintf(o + *L, cap - *L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                             "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
+}
+
+/* a head that nods: its outline, its hair, its ears and its neck hold still, and the face (brows,
+ * eyes, nose, mouth) is dy down from where the first key has it. 14 down, the brows are where the
+ * first key draws the upper lines of the eyes */
+static char *ib_nod_key(double dy) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 64];
+    const char *ink = "fill=\"none\" stroke=\"#404040\" stroke-width=\"1.5\"";
+    ib_page(o, cap, &L);
+    ib_arc(xy, 200, 130, 90, 125, -15, 195, 60), ib_poly(o, cap, &L, xy, 61, 0, ink); /* cheeks and chin */
+    ib_arc(xy, 200, 110, 105, 90, 180, 360, 60), ib_poly(o, cap, &L, xy, 61, 0, ink); /* hair */
+    for (int k = 0; k < 11; k++) { /* the fringe: its teeth reach down to the brows */
+        double x = 118 + 15 * k, tip = 112 + 6 * (k % 3), tooth[10] = {x, 58, x + 4, 88, x + 9, tip, x + 12, 90, x + 14, 66};
+        ib_poly(o, cap, &L, tooth, 5, 0, ink);
+    }
+    for (int e = -1; e <= 1; e += 2) {
+        double neck[4] = {200 + 28 * e, 252, 200 + 31 * e, 298}, c = 200 + 38 * e;
+        ib_poly(o, cap, &L, neck, 2, 0, ink);
+        ib_arc(xy, 200 + 96 * e, 150, 8, 18, e > 0 ? -90 : 90, e > 0 ? 90 : 270, 24), ib_poly(o, cap, &L, xy, 25, 0, ink); /* ear */
+        ib_arc(xy, c, 126 + dy, 22, 8, 200, 340, 24), ib_poly(o, cap, &L, xy, 25, 0, ink);  /* brow */
+        ib_arc(xy, c, 142 + dy, 20, 10, 190, 350, 24), ib_poly(o, cap, &L, xy, 25, 0, ink); /* the eye's upper line */
+        ib_arc(xy, c, 146 + dy, 15, 5, 25, 155, 24), ib_poly(o, cap, &L, xy, 25, 0, ink);   /* its lower line */
+        ib_arc(xy, c, 142 + dy, 6, 7, 0, 360, 36), ib_poly(o, cap, &L, xy, 36, 1, ink);     /* its iris */
+    }
+    double nose[6] = {199, 158 + dy, 194, 178 + dy, 202, 181 + dy};
+    ib_poly(o, cap, &L, nose, 3, 0, ink);
+    ib_arc(xy, 200, 196 + dy, 22, 7, 20, 160, 24), ib_poly(o, cap, &L, xy, 25, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a drawing that holds still (ib_still_head) with a row of n creases on its right, 40 long and 9
+ * apart, each bent a little more than the last, dy down from where the first key has them */
+static char *ib_crease_key(int n, double dy) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 32];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    for (int k = 0; k < n; k++) {
+        for (int i = 0; i <= 20; i++) xy[2 * i] = 310 + 2 * i, xy[2 * i + 1] = 150 + dy + 9 * k + 2 * sin(M_PI * i / 20);
+        ib_poly(o, cap, &L, xy, 21, 0, ink);
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a drawing that holds still (ib_still_head) with a line 140 long on its right, at y 180 from x 250:
+ * one stroke in the first key; in the second two, the left one where the line was, to x 330, and the
+ * right one, from x 300 on, dy lower */
+static char *ib_part_key(int second, double dy) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    double whole[4] = {250, 180, 390, 180}, left[4] = {250, 180, 330, 180}, right[4] = {300, 180 + dy, 390, 180 + dy};
+    ib_still_head(o, cap, &L, ink);
+    if (!second) ib_poly(o, cap, &L, whole, 2, 0, ink);
+    else ib_poly(o, cap, &L, left, 2, 0, ink), ib_poly(o, cap, &L, right, 2, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a drawing that holds still (ib_still_head) with a brow on its right, 60 long, from (300, 180): one
+ * stroke of one weight in the first key; in the second, 6 lower, two that meet at its middle, the
+ * left one heavy and dark, the right one light */
+static char *ib_brow_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 31];
+    const char *ink = "fill=\"none\" stroke=\"#505050\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    for (int i = 0; i <= 30; i++) xy[2 * i] = 300 + 2 * i, xy[2 * i + 1] = 180 + (second ? 6 : 0) - 5 * sin(M_PI * i / 30);
+    if (!second) ib_poly(o, cap, &L, xy, 31, 0, ink);
+    else {
+        ib_poly(o, cap, &L, xy, 16, 0, "fill=\"none\" stroke=\"#101010\" stroke-width=\"4\"");
+        ib_poly(o, cap, &L, xy + 30, 16, 0, "fill=\"none\" stroke=\"#909090\" stroke-width=\"1.5\"");
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* the weight and the shade (0 to 255) of the stroke of an SVG text drawn nearest to (x, y), within r
+ * of it; returns whether there is one */
+static int ib_look_at(const char *svg, double x, double y, double r, double *wt, double *shade) {
+    static double xy[2 * 8192];
+    char err[256];
+    int ns = 0;
+    double best = r;
+    b1u_svg *s = svg ? b1u_svg_parse(svg, strlen(svg), err, sizeof err) : NULL;
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        int n = sh[i].stroke ? ib_points(&sh[i], xy, 8192) : 0;
+        for (int k = 0; k < n; k++) {
+            double d = hypot(xy[2 * k] - x, xy[2 * k + 1] - y);
+            if (d < best) best = d, *wt = sh[i].stroke_width, *shade = 255 * sh[i].stroke_rgba[1];
+        }
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return best < r;
+}
+
+/* how many pixels of the drawing a (an SVG text of a 400 by 300 page) in the box b have none like
+ * them within a pixel and a half in the drawing c; -1 where either is no drawing */
+static int ib_unlike(const char *a, const char *c, const double *b) {
+    uint8_t *pa = a ? svg_draw(a, 400, 300) : NULL, *pc = c ? svg_draw(c, 400, 300) : NULL;
+    int n = pa && pc ? 0 : -1;
+    for (int y = (int)b[1]; n >= 0 && y < (int)b[3]; y++)
+        for (int x = (int)b[0]; x < (int)b[2]; x++) {
+            int best = 255;
+            for (int k = 0; k < 9; k++) {
+                const uint8_t *p = pa + 3 * (400 * y + x), *q = pc + 3 * (400 * (y + k / 3 - 1) + x + k % 3 - 1);
+                int d = abs(p[0] - q[0]), e = abs(p[1] - q[1]), f = abs(p[2] - q[2]);
+                d = e > d ? e : d, d = f > d ? f : d;
+                best = d < best ? d : best;
+            }
+            n += best > 64;
+        }
+    free(pa), free(pc);
+    return n;
+}
+
+/* a move drawn out: the two keys (SVG texts) at frames 0 and n, paired by shape, and the n - 1
+ * in-betweens evenly spaced, into f[1] to f[n - 1] (ib_move_free); returns whether all are there */
+static int ib_move(const char *a, const char *b, int n, char **f, b1u_ib_stats *st, char *err, size_t errn) {
+    char dir[] = "/tmp/b1umvXXXXXX", kp[2][64], p[80];
+    int ok = mkdtemp(dir) != NULL;
+    b1u_ib_opts o;
+    b1u_ib_defaults(&o);
+    o.match = B1U_IB_MATCH_SHAPE, o.ease = B1U_IB_EVEN, o.on = 1;
+    for (int i = 0; i <= n; i++) f[i] = NULL;
+    if (!ok) return 0;
+    for (int i = 0; i < 2; i++) {
+        snprintf(kp[i], sizeof kp[i], "%s/key%d.svg", dir, i + 1);
+        b1u_write_file(kp[i], i ? b : a, strlen(i ? b : a));
+    }
+    b1u_ib_key keys[2] = {{kp[0], 0, 0}, {kp[1], n, 0}};
+    ok = !b1u_inbetween(keys, 2, &o, dir, st, err, errn);
+    for (int i = 1; i < n && ok; i++) {
+        size_t len = 0;
+        snprintf(p, sizeof p, "%s/ib_%05d.svg", dir, i);
+        char *t = ib_read(p, &len);
+        ok = t && (f[i] = calloc(len + 1, 1));
+        if (ok) memcpy(f[i], t, len);
+        free(t);
+    }
+    rm_tree(dir);
+    return ok;
+}
+
+static void ib_move_free(char **f, int n) {
+    for (int i = 0; i <= n; i++) free(f[i]), f[i] = NULL;
+}
+
+/* the face of ib_eye_key_at with its eyes part open: each lid's top at apex (130: open, 141: half
+ * open) and a crease over it, at 124 always; under it the iris and the pupil, look to the right of
+ * the eye's middle, what the lid covers of them cut off along it. how 0: the iris outlined, along the
+ * lid too where it is cut; 1: outlined in a wider, darker stroke that stops at the lid (whole where
+ * it is not cut); 2: a tone, with no outline; 3: as 0, wide and dark */
+static char *ib_lid_key(double apex, int how, double look) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 64], cut[2 * 128];
+    ib_page(o, cap, &L);
+    ib_face(o, cap, &L);
+    for (int e = 0; e < 2; e++) {
+        double cx = e ? 245 : 155, side = e ? 1 : -1, ix = cx + look;
+        for (int i = 0; i < 48; i++) xy[2 * i] = ix + 9 * cos(i * M_PI / 24), xy[2 * i + 1] = 145 + 12 * sin(i * M_PI / 24);
+        int n = ib_clip_below(xy, 48, cx, apex, cut), nl = 0;
+        for (int i = 0; i < n; i++) nl += cut[2 * i + 1] <= ib_lid_y(cx, apex, cut[2 * i]) + 0.01;
+        if (how == 1 && nl) { /* round from where it comes out from under the lid to where it goes in again */
+            int k = 0, m = 0;
+            while (cut[2 * k + 1] < ib_lid_y(cx, apex, cut[2 * k]) + 0.01 || cut[2 * ((k + n - 1) % n) + 1] > ib_lid_y(cx, apex, cut[2 * ((k + n - 1) % n)]) + 0.01) k = (k + 1) % n;
+            for (; cut[2 * k + 1] > ib_lid_y(cx, apex, cut[2 * k]) + 0.01; k = (k + 1) % n) xy[2 * m] = cut[2 * k], xy[2 * m + 1] = cut[2 * k + 1], m++;
+            ib_poly(o, cap, &L, xy, m, 0, "fill=\"none\" stroke=\"#3a3840\" stroke-width=\"2.3\"");
+        } else
+            ib_poly(o, cap, &L, cut, n, 1, how == 2 ? "fill=\"#b9bfe4\"" : how == 3 || how == 1 ? "fill=\"none\" stroke=\"#3a3840\" stroke-width=\"2.3\"" : "fill=\"none\" stroke=\"#6a6870\" stroke-width=\"1.5\"");
+        for (int i = 0; i < 20; i++) xy[2 * i] = ix + 4 * cos(i * M_PI / 10), xy[2 * i + 1] = 147 + 5 * sin(i * M_PI / 10);
+        ib_poly(o, cap, &L, xy, 20, 1, "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"");
+        for (int i = 0; i < 25; i++) xy[2 * i] = cx - 24 + 2.0 * i, xy[2 * i + 1] = ib_lid_y(cx, apex, xy[2 * i]);
+        ib_poly(o, cap, &L, xy, 25, 0, "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"3\"");
+        double lash[4] = {cx + 24 * side, 150, cx + 32 * side, 142};
+        ib_poly(o, cap, &L, lash, 2, 0, "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"2.6\"");
+        ib_arc(xy, cx, 150, 16, 8, 25, 155, 12), ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
+        ib_arc(xy, cx, 142, 22, 18, 215, 325, 12), ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#8a8890\" stroke-width=\"1.5\""); /* the crease */
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a drawing that holds still (ib_still_head) with something on its right.
+ * 0: a heavy brow, 60 long, that comes down 12, past a short stroke the second key has not.
+ * 1: a stroke 30 long in the open, which the second key has not.
+ * 2: a line 60 long that turns off 70 degrees at its end, for 9 more, and moves 4 down; the second
+ *    key draws the two legs as two strokes.
+ * 3: a line that runs up to another across it; in the second key it stops 4 short.
+ * at: where the moving parts are, 0 to 1 */
+static char *ib_side_key(int kind, int second, double at) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 40];
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    if (kind == 0) {
+        for (int i = 0; i <= 30; i++) xy[2 * i] = 310 + 2 * i, xy[2 * i + 1] = 150 + 12 * at - 5 * sin(M_PI * i / 30);
+        ib_poly(o, cap, &L, xy, 31, 0, "fill=\"none\" stroke=\"#101010\" stroke-width=\"4.5\"");
+        double lone[4] = {332, 153.5, 346, 154.5};
+        if (!second) ib_poly(o, cap, &L, lone, 2, 0, ink);
+    } else if (kind == 1) {
+        double lone[4] = {330, 160, 356, 172};
+        if (!second) ib_poly(o, cap, &L, lone, 2, 0, ink);
+    } else if (kind == 2) {
+        double a = 70 * M_PI / 180, y = 170 + 4 * at, v[6] = {310, y, 370, y, 370 + 9 * cos(a), y + 9 * sin(a)};
+        if (!second) ib_poly(o, cap, &L, v, 3, 0, ink);
+        else ib_poly(o, cap, &L, v, 2, 0, ink), ib_poly(o, cap, &L, v + 2, 2, 0, ink);
+    } else {
+        double v[4] = {300, 170, 360 - 4 * at, 170}, w[4] = {360, 140, 360, 200};
+        ib_poly(o, cap, &L, v, 2, 0, ink), ib_poly(o, cap, &L, w, 2, 0, ink);
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 static void test_inbetween(void) {
     section("in-betweener: key drawings to in-betweens on arcs, with slow in and slow out");
     char err[512];
@@ -4857,6 +5163,7 @@ static void test_inbetween(void) {
                 worst[q] = fmax(worst[q], ib_to_poly(xy[2 * f], xy[2 * f + 1], bar, nb));
                 nstem[q]++;
             }
+            b1u_svg_shapes_free(sh, ns);
             b1u_svg_free(s);
             free(svg);
         }
@@ -5826,6 +6133,203 @@ static void test_inbetween(void) {
     free(A), free(B);
 }
 
+/* the in-betweener's moves: which line goes where, and what is drawn on the way */
+static void test_inbetween_moves(void) {
+    section("in-betweener: which line goes where, and what is drawn on the way");
+    char err[256] = "", *f[21];
+    b1u_ib_stats st;
+    b1u_ib_opts so;
+    size_t len;
+    static const double page[4] = {0, 0, 400, 300};
+    b1u_ib_defaults(&so);
+    so.match = B1U_IB_MATCH_SHAPE;
+    so.ease = B1U_IB_EVEN;
+    /* a head that nods (ib_nod_key), and one that comes up again, further: the brows are then drawn
+     * among the teeth of the fringe in the one key and clear of them in the other, and seen from the
+     * first of the two alone they belong to the hair */
+    for (int c = 0; c < 3; c++) {
+        static const double dys[3] = {14, -14, -22};
+        double dy = dys[c], from = dy < 0 ? -dy : 0;
+        char *ka = ib_nod_key(from), *kb = ib_nod_key(from + dy);
+        int ok = ib_move(ka, kb, 4, f, &st, err, sizeof err);
+        CHECK(ok && st.paired == 27 && !st.vanishing && !st.appearing, "a face that slides %.0f %s inside a head that holds still: every line pairs: %d, %d only in the first key, %d only in the second %s",
+              fabs(dy), dy < 0 ? "up" : "down", st.paired, st.vanishing, st.appearing, err);
+        for (int i = 1; i < 4; i++) {
+            double at[2] = {0, 0}, am[2] = {0, 0};
+            char *want = ib_nod_key(from + dy * i / 4);
+            double off = ib_stray(f[i], want, page, at), miss = ib_stray(want, f[i], page, am);
+            CHECK(ok && off < 1 && miss < 1, "and at %d/4 of it a line is %.2f off where it belongs at worst (at %.0f, %.0f), and %.2f of none (at %.0f, %.0f)", i, off, at[0], at[1], miss, am[0], am[1]);
+            free(want);
+        }
+        ib_move_free(f, 4);
+        free(ka), free(kb);
+    }
+    /* creases */
+    for (int n = 2; n <= 4; n++)
+        for (int dy = -9; dy <= 9; dy += 3) {
+            if (!dy) continue;
+            char *ka = ib_crease_key(n, 0), *kb = ib_crease_key(n, dy), *want = ib_crease_key(n, 0.5 * dy);
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, 0.5f, &len, &st, err, sizeof err);
+            double off = ib_stray(mid, want, page, NULL), miss = ib_stray(want, mid, page, NULL);
+            CHECK(mid && off < 1 && miss < 1, "%d creases 9 apart that move %d down: half way a line %.2f off where it belongs at worst, and %.2f of none (%d paired, %d and %d in one key only)", n, dy, off, miss, st.paired,
+                  st.vanishing, st.appearing);
+            free(ka), free(kb), free(mid), free(want);
+        }
+    /* a line that parts: the second key has two lines for it, one 14 below the other. Drawn as one
+     * line all the way, it was drawn across from the one to the other up to the key, where that
+     * bridge went at once. It is whole in the first key's half, and the two from the middle on */
+    {
+        static const double all[4] = {240, 160, 400, 215};
+        static double xy[2 * 8192];
+        char *ka = ib_part_key(0, 14), *kb = ib_part_key(1, 14);
+        int ok = ib_move(ka, kb, 20, f, &st, err, sizeof err);
+        for (int c = 0; c < 5; c++) {
+            static const int at[5] = {5, 9, 10, 15, 19};
+            double u = at[c] / 20.0, l = 0;
+            char *want = ib_part_key(1, 14 * u);
+            int nl = 0, np = ok ? ib_box_lines(f[at[c]], strlen(f[at[c]]), all, xy, 8192, &l, &nl) : 0;
+            double off = ib_stray(f[at[c]], want, all, NULL), miss = ib_stray(want, f[at[c]], all, NULL);
+            if (u < 0.5) CHECK(ok && np > 0 && nl == 1 && l > 138 && l < 146, "a line the second key has two for, 14 apart, at u = %.2f: %d drawn, %.1f long (it was 140) %s", u, nl, l, err);
+            else CHECK(ok && off < 1 && miss < 1.5, "and at u = %.2f the two, each on its way: %.2f off at worst, and %.2f of none", u, off, miss);
+            free(want);
+        }
+        ib_move_free(f, 20);
+        free(ka), free(kb);
+    }
+    /* a stretch of a line that the second key lacks: the line is whole in the first key's half, and
+     * breaks there at the middle drawing, its two parts drawing back to the second key's ends (it was
+     * drawn whole up to the key) */
+    for (int g = 0; g < 2; g++) {
+        static const double all[4] = {290, 120, 312, 210};
+        double gap = g ? 20 : 14, dx = g ? 2 : 0;
+        char *ka = ib_dash_key(1, gap, dx), *kb = ib_dash_key(0, gap, dx);
+        int ok = ib_move(ka, kb, 20, f, &st, err, sizeof err);
+        for (int c = 0; c < 4; c++) {
+            static const int at[4] = {5, 9, 12, 19};
+            double u = at[c] / 20.0, lim = u < 0.5 ? 1 : 2 + (1 - u) * gap / 2;
+            char *want = u < 0.5 ? ib_dash_key(1, gap, dx * (1 - u)) : ib_dash_key(0, gap, 0);
+            double off = ib_stray(f[at[c]], want, all, NULL), miss = ib_stray(want, f[at[c]], all, NULL);
+            CHECK(ok && off < lim && miss < 1, "a line the second key has in two dashes (a gap %.0f long), at u = %.2f: %s, %.2f off it at worst (%.2f), and %.2f of none", gap, u, u < 0.5 ? "whole" : "the two",
+                  off, lim, miss);
+            free(want);
+        }
+        ib_move_free(f, 20);
+        free(ka), free(kb);
+    }
+    /* a line the second key draws in two weights: each half goes to its own */
+    {
+        char *ka = ib_brow_key(0), *kb = ib_brow_key(1);
+        int ok = ib_move(ka, kb, 20, f, &st, err, sizeof err);
+        for (int c = 0; c < 2; c++) {
+            int i = c ? 19 : 10;
+            double u = i / 20.0, y = 180 + 6 * u, w[2] = {0, 0}, g[2] = {0, 0};
+            int both = ok && (ib_look_at(f[i], 306, y, 6, &w[0], &g[0]) & ib_look_at(f[i], 354, y, 6, &w[1], &g[1]));
+            CHECK(both && fabs(w[0] - (2 + 2 * u)) < 0.15 && fabs(w[1] - (2 - 0.5 * u)) < 0.15, "a brow the second key draws half heavy, half light, at u = %.2f: %.2f wide on the left, %.2f on the right (%.2f and %.2f)", u,
+                  w[0], w[1], 2 + 2 * u, 2 - 0.5 * u);
+            CHECK(both && fabs(g[0] - (80 - 64 * u)) < 12 && fabs(g[1] - (80 + 64 * u)) < 12, "and as dark: %.0f and %.0f (%.0f and %.0f)", g[0], g[1], 80 - 64 * u, 80 + 64 * u);
+        }
+        ib_move_free(f, 20);
+        free(ka), free(kb);
+    }
+    /* a line a little longer in the second key gets there with it, not at once at the key */
+    for (int c = 0; c < 2; c++) {
+        double extra = c ? 2.5 : 1.5;
+        char *ka = ib_long_key(0, 8, 0, extra), *kb = ib_long_key(1, 8, 0, extra), *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, 0.95f, &len, &st, err, sizeof err);
+        double box[4] = {296, 100, 304, 215}, lo[4] = {0}, hi[4] = {0};
+        int np = mid ? ib_box_spans(mid, len, box, lo, hi, 4) : 0;
+        CHECK(mid && np == 1 && fabs(hi[0] - 180 - 0.95 * extra) < 0.4, "a line %.1f longer in the second key: at u = 0.95 it ends at y %.2f (%.2f)", extra, hi[0], 180 + 0.95 * extra);
+        free(ka), free(kb), free(mid);
+    }
+    /* eyes that open from half open, and that shut to it: one iris all the way, under the lid. The half-open
+     * key's is cut off along the lid, and may be drawn in other strokes; it may look aside on the way,
+     * and the lower lid holds still. The strokes were paired one by one, each with whatever lay near */
+    for (int c = 0; c < 16; c++) {
+        static const struct {
+            const char *what;
+            int half, open;
+            double from, to;
+        } ey[8] = {{"an iris outlined, dark, and stopping at the lid in the half-open key", 1, 0, 2, 2},
+                   {"an iris in a dark ring", 3, 3, 2, 2},
+                   {"an iris in a dark ring that stops at the lid in the half-open key", 1, 3, 2, 2},
+                   {"an iris that looks aside", 0, 0, -7, 7},
+                   {"one that looks aside, dark, and stopping at the lid in the half-open key", 1, 0, -7, 7},
+                   {"one in a dark ring that looks aside", 3, 3, -7, 7},
+                   {"an iris that is a tone", 2, 2, 2, 2},
+                   {"one that is a tone and looks aside", 2, 2, -7, 7}};
+        static const double eyes[2][4] = {{125, 122, 183, 166}, {217, 122, 275, 166}};
+        int k = c / 2, shuts = c % 2, worst_n = 0;
+        double worst = 0, at[2] = {0, 0}, wu = 0, hw = ey[k].half ? 2.3 : 1.5, ow = ey[k].open ? 2.3 : 1.5;
+        char *ka = shuts ? ib_lid_key(130, ey[k].open, ey[k].from) : ib_lid_key(141, ey[k].half, ey[k].from);
+        char *kb = shuts ? ib_lid_key(141, ey[k].half, ey[k].to) : ib_lid_key(130, ey[k].open, ey[k].to);
+        int ok = ib_move(ka, kb, 10, f, &st, err, sizeof err);
+        for (int i = 1; i < 10 && ok; i += 2) {
+            double u = i / 10.0, look = ey[k].from + (ey[k].to - ey[k].from) * u;
+            char *want = ib_lid_key(shuts ? 130 + 11 * u : 141 - 11 * u, (u < 0.5) == shuts ? ey[k].open : ey[k].half, look);
+            for (int e = 0; e < 2; e++) {
+                double p[2] = {0, 0}, q[2] = {0, 0}, off = ib_stray(f[i], want, eyes[e], p), miss = ib_stray(want, f[i], eyes[e], q);
+                int n = ib_unlike(f[i], want, eyes[e]) + ib_unlike(want, f[i], eyes[e]);
+                if (fmax(off, miss) > worst) worst = fmax(off, miss), at[0] = off > miss ? p[0] : q[0], at[1] = off > miss ? p[1] : q[1], wu = u;
+                if (n > worst_n) worst_n = n;
+            }
+            free(want);
+        }
+        CHECK(ok && worst < 0.8 && worst_n < 14, "%s, as the eye %s: a line %.2f off the one an eye has there at worst (at u = %.1f, near %.0f, %.0f), %d pixels unlike it %s", ey[k].what,
+              shuts ? "shuts to half open" : "opens", worst, wu, at[0], at[1], worst_n, err);
+        if (ey[k].half == 1 && ey[k].open != 1) {
+            /* the one iris that is drawn has each key's look at that key */
+            double look = shuts ? ey[k].from + 0.9 * (ey[k].to - ey[k].from) : ey[k].from + 0.1 * (ey[k].to - ey[k].from), w = 0, g = 0, wt = hw + 0.1 * (ow - hw), sh = 56 + 0.1 * (ey[k].open ? 0 : 48);
+            int got = ok && ib_look_at(f[shuts ? 9 : 1], 155 + look + (look < 0 ? 9 : -9), 148, 2, &w, &g);
+            CHECK(got && fabs(w - wt) < 0.1 && fabs(g - sh) < 6, "and by the half-open key it is drawn nearly as that key has it: %.2f wide, shade %.0f (%.2f, %.0f)", w, g, wt, sh);
+        }
+        ib_move_free(f, 10);
+        free(ka), free(kb);
+    }
+    /* a heavy brow that comes down past a short stroke only the first key has: the stroke goes with it
+     * to the middle, as thin as it is, and is gone from there (it was drawn into the brow, thicker
+     * and thicker) */
+    {
+        static const double all[4] = {290, 130, 390, 180};
+        static double xy[2 * 8192];
+        char *ka = ib_side_key(0, 0, 0), *kb = ib_side_key(0, 1, 1);
+        int ok = ib_move(ka, kb, 20, f, &st, err, sizeof err);
+        for (int c = 0; c < 4; c++) {
+            static const int at[4] = {5, 9, 11, 18};
+            const char *d = f[at[c]];
+            double u = at[c] / 20.0, y = 145 + 12 * u, l = 0, w = 0, g = 0, bw = 0, bg = 0;
+            char *want = ib_side_key(0, 1, u);
+            int nl = 0, np = d ? ib_box_lines(d, strlen(d), all, xy, 8192, &l, &nl) : 0;
+            int brow = ib_look_at(d, 340, y, 2, &bw, &bg), lone = ib_look_at(d, 339, y + 9, 3.5, &w, &g);
+            double miss = ib_stray(want, d, all, NULL);
+            CHECK(ok && np > 0 && brow && fabs(bw - 4.5) < 0.05 && miss < 0.8 && nl == (u < 0.5 ? 2 : 1) && lone == (u < 0.5) && (!lone || fabs(w - 2) < 0.05),
+                  "a brow that comes down past a stroke the second key lacks, at u = %.2f: %d lines, the brow %.2f wide and %.2f off at worst, the stroke %.2f wide", u, nl, bw, miss, w);
+            free(want);
+        }
+        ib_move_free(f, 20);
+        free(ka), free(kb);
+    }
+    /* what else a line can do beside others: one in the open that the second key lacks is drawn where it
+     * is, whole, in the first key's half and not after it; a line that turns off at its end, which the
+     * second key has as two, keeps its corner; one that runs up to another and stops short of it in the
+     * second key draws back from it on the way */
+    for (int k = 1; k < 4; k++) {
+        static const double all[4] = {290, 120, 390, 210};
+        static const char *what[3] = {"a stroke in the open that the second key lacks", "a line that turns off at its end, two lines in the second key",
+                                      "a line that runs up to another, and short of it in the second key"};
+        char *ka = ib_side_key(k, 0, 0), *kb = ib_side_key(k, 1, 1);
+        int ok = ib_move(ka, kb, 20, f, &st, err, sizeof err);
+        for (int c = 0; c < 3; c++) {
+            static const int at[3] = {5, 9, 15};
+            double u = at[c] / 20.0;
+            char *want = ib_side_key(k, k == 1 && u > 0.5, u);
+            double off = ib_stray(f[at[c]], want, all, NULL), miss = ib_stray(want, f[at[c]], all, NULL);
+            CHECK(ok && off < 0.7 && miss < 0.7, "%s, at u = %.2f: %.2f off at worst, and %.2f of none", what[k - 1], u, off, miss);
+            free(want);
+        }
+        ib_move_free(f, 20);
+        free(ka), free(kb);
+    }
+}
+
 int main(void) {
     double t0 = b1u_now_ms();
     use_test_font();
@@ -5866,6 +6370,7 @@ int main(void) {
     test_vscene();
     test_ntrace();
     test_inbetween();
+    test_inbetween_moves();
     test_game();
     test_synth();
     test_ffi();
