@@ -861,7 +861,14 @@ the tone is in-betweened as areas:
   the area inside it is the piece's areas in the two keys, blended by the share of the move,
   and inside the edge of the level before, so the levels nest as the keys' do;
 - each piece is drawn in the colour of its level's tone under it in each key, blended, so
-  the in-betweens keep the keys' own greys. Its outline follows the cells to half a cell.
+  the in-betweens keep the keys' own greys. Its outline follows the cells to half a cell;
+- a key's warm tones (yellow, cream, peach or pink highlights over grey or lavender shading:
+  red over green, plus red and green over blue, by more than 2%) are as light as some of its
+  shading, and one key's shading may be a level darker in the next. A piece coloured by every
+  tone of its level then took the highlights' colour across the body. So the warm tones are
+  also a stack of levels of their own, nested by lightness among themselves and drawn over
+  the rest. Below that stack they still nest with the other tones, so no paper shows where a
+  highlight leaves, but they give no colour there.
 
 Where the keys' tones overlap once carried, one turns into the other. A piece only one key
 has shrinks away evenly over the move, toward the middle of its shape, or grows from it. No
@@ -884,6 +891,24 @@ middle drawing's tone is now nearer the animator's than either key's is. On the 
 triplets of the reference clip (the first and last keys in-betweened, the middle drawing
 scored over the whole frame against the animator's own), the middle drawing's tone overlaps
 the animator's by .794 on average, against .733 before. It is better on all five.
+
+The warm stack, measured on the reference clip's eleven pairs of keys (each key to the next,
+and each to the one after; on twos):
+
+| | warm tones in their levels | warm tones a stack of their own |
+|---|---|---|
+| warm fill in the in-betweens of 2→4, 4→6, 5→7 and 6→7 (px; the keys have 555 to 1,594) | 0 to 28,689 (the body tinted, or the highlights gone) | 675 to 1,464 |
+| a patch of the body at the middle drawing of 5→7 (the keys #f0eef4 and #e8e6ee) | #f1f0e8 | #f0eef4 |
+| the top of the hair at the middle drawing of 6→7 (the keys #efeef3 and #eeedf2) | #efefe8 | #eeedf3 |
+| the tone's mean warmth (red and green over blue, of 255) outside the keys', worst pair / sum of the eleven | 0.87 / 2.71 | 0.21 / 1.06 |
+| pixels more than 6 off the key, one drawing from it (the 22 drawings next to a key) | — | fewer in 19, 5 to 43 more in 3 |
+| slivers of paper between tones at the middle drawing | — | within 25 px of before on each pair |
+
+The lines are the same in all 77 drawings. Before, a highlight that shared a level with the
+shading took the level's blended colour (in 4→6 the highlights were gone at the middle
+drawing); now it keeps its cream and moves with the hair. Drawn as two stacks side by side instead (the warm tones cut out of
+the shading below), the shading and a highlight shrank away from each other where both
+left, and paper showed between them: 106 px more slivers on 4→6.
 
 **Moving them.** The paired lines carry a mesh: vertices along the lines, linked along them
 and to their nearest neighbours. Between the keys, each link turns by its share of its
@@ -1137,6 +1162,12 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   - at either end, the tone is that key's (they overlap by 1.000);
   - the middle drawing is in the keys' own grey, #b4b4be, not faded;
   - the same bytes twice.
+- The same move with lavender shading and a cream highlight over it, #fbefd2, exactly as
+  light as the first key's shading, #f0eef4; the second key's shading is a level darker,
+  #e2e0ea. At five shares of the move, no pixel of the shading is warmer than the keys' (the
+  warmest is the first key's own -5 of red and green over blue; before the warm stack, 3,175
+  pixels were, up to +16.5), the highlight keeps its cream and its area exactly and moves
+  with the drawing (its centre within 0.5), and no paper shows between them.
 
 **Limits.**
 
@@ -1196,14 +1227,15 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   short of where the lip's move puts it, and the lip's end curls up into the corner by 0.9.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
-- Tone goes into levels by lightness alone. Colour pencil tones of different hues and the
-  same lightness share a level, and where they touch, the piece they make takes a blend of
-  their colours.
+- Tone goes into levels by lightness, with the warm tones in a stack of their own. Tones of
+  other hues and the same lightness (a blue and a green, or a pink and a yellow) still share
+  a level, and where they touch, the piece they make takes a blend of their colours.
 - Tone that moves across the drawing more than the lines round it do (a shadow sliding
   over a face) shrinks where the first key has it and grows where the second has it,
   rather than sliding.
-- The tone takes time: the reference blink's five in-betweens take about 1.9 s here,
-  against 1.15 s with the tone as patches.
+- The tone takes time: when it came in, the reference blink's five in-betweens took about
+  1.9 s here, against 1.15 s with the tone as patches. The warm stack adds about a quarter
+  (2.3 s to 2.85 s with the keys, as measured now).
 
 ## Vector scenes (`.b1v`)
 
@@ -1772,7 +1804,10 @@ job's JSON.
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's
-    tone, the greys are the keys' own, and the same bytes twice.
+    tone, the greys are the keys' own, and the same bytes twice;
+  - a warm highlight as light as the shading round it, the shading a level darker in the
+    second key: the shading keeps the keys' lavender, the highlight its cream and its place,
+    and no paper shows between them.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.

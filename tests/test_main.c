@@ -4599,6 +4599,22 @@ static char *ib_tone_key(int b) {
     return o;
 }
 
+/* a pencil key with a warm highlight: lavender shading in the big head, and over it a cream
+ * highlight exactly as light as the first key's shading; in the second key the heads have moved 20
+ * to the right and the shading is a level darker */
+static char *ib_warm_key(int b) {
+    char *o = calloc(1, 8192);
+    snprintf(o, 8192,
+             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"200\" viewBox=\"0 0 320 200\">\n"
+             "<rect width=\"100%%\" height=\"100%%\" fill=\"#fdfdfe\"/>\n"
+             "<path fill=\"%s\" d=\"M%d 65H%d V140H%d Z\"/>\n<path fill=\"#fbefd2\" d=\"M%d 75H%d V90H%d Z\"/>\n",
+             b ? "#e2e0ea" : "#f0eef4", 55 + 20 * b, 145 + 20 * b, 55 + 20 * b, 75 + 20 * b, 105 + 20 * b, 75 + 20 * b);
+    ib_circle(o, 8192, 100 + (b ? 20 : 0), 100, 70, "fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\"");
+    ib_circle(o, 8192, 250 + (b ? 20 : 0), 70, 35, "fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\"");
+    strcat(o, "</svg>\n");
+    return o;
+}
+
 /* the tone of a drawing of those keys at u: how much of each place it covers (in pixels, a pixel
  * of #b4b4be on the paper counting one), where the low patch's centre is, its colour where it
  * covers whole pixels, and which pixels are more than half covered */
@@ -5632,6 +5648,51 @@ static void test_inbetween(void) {
         }
         for (int q = 0; q < 9; q++) free(t[q].mask);
         free(k0.mask), free(k1.mask), free(mid), free(ka), free(kb);
+    }
+    /* a warm highlight as light as the shading round it in the first key, the shading a level
+     * darker in the second: the highlight keeps its cream and rides the drawing, the shading keeps
+     * the keys' lavender (not tinted by the highlight across the body, as when a level's colour
+     * was every tone's of it), and no paper shows between them */
+    {
+        char *ka = ib_warm_key(0), *kb = ib_warm_key(1);
+        static const double wu[5] = {0, 0.25, 0.5, 0.75, 1};
+        int ok = 1, tinted = 0, paper = 0;
+        double worst_body = -1e9, worst_hc = 0, worst_ha = 0, worst_hx = 0;
+        for (int q = 0; q < 5 && ok; q++) {
+            char *svg = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &o, (float)wu[q], &len, NULL, err, sizeof err);
+            uint8_t *px = svg ? svg_draw(svg, 320, 200) : NULL;
+            free(svg);
+            if (!px) {
+                ok = 0;
+                break;
+            }
+            double dx = 20 * wu[q], nw = 0, sx = 0, sc[3] = {0, 0, 0}, nc = 0;
+            for (int y = 0; y < 200; y++)
+                for (int x = 0; x < 320; x++) {
+                    const uint8_t *p = px + 3 * (y * 320 + x);
+                    double w = (p[0] + p[1]) / 2.0 - p[2]; /* red and green over blue */
+                    if (w > 15) nw++, sx += x;
+                    if (x >= 78 + dx && x < 102 + dx && y >= 78 && y < 87) /* the highlight's middle */
+                        for (int k = 0; k < 3; k++) sc[k] += p[k], nc += !k;
+                    int body = x >= 61 + dx && x < 139 + dx && y >= 71 && y < 134, near = x >= 69 + dx && x < 111 + dx && y >= 69 && y < 96;
+                    if (body && !near) tinted += w > -2, worst_body = fmax(worst_body, w);
+                    paper += body && p[0] >= 250 && p[1] >= 250 && p[2] >= 250;
+                }
+            static const double cream[3] = {0xfb, 0xef, 0xd2};
+            for (int k = 0; k < 3; k++) worst_hc = fmax(worst_hc, nc > 0 ? fabs(sc[k] / nc - cream[k]) : 255);
+            worst_ha = fmax(worst_ha, fabs(nw - 450) / 450);
+            worst_hx = fmax(worst_hx, nw > 0 ? fabs(sx / nw - (90 + dx)) : 99);
+            free(px);
+        }
+        CHECK(ok, "warm-highlight keys in-betweened: %s", err);
+        if (ok) {
+            CHECK(!tinted, "the shading keeps the keys' lavender, not tinted by the highlight: %d pixels warmer, the warmest %.1f (the keys -5 and -9)", tinted,
+                  worst_body);
+            CHECK(worst_hc < 4 && worst_ha < 0.15 && worst_hx < 1.5, "the highlight keeps its cream and rides the drawing: %.1f off its colour, %.0f%% off its area, %.2f off its place at worst",
+                  worst_hc, 100 * worst_ha, worst_hx);
+            CHECK(!paper, "and no paper shows between the highlight and the shading: %d pixels", paper);
+        }
+        free(ka), free(kb);
     }
     rm_tree(dir);
     free(A), free(B);

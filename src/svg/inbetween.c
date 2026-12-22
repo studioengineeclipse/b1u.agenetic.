@@ -5528,8 +5528,9 @@ typedef struct {
     bezv bz;
     /* the tones drawn as areas (tone_build) */
     uint8_t *areaA, *areaB; /* per shape of each key */
+    uint8_t *warmA, *warmB; /* and a warm tone's level + 1 in the warm stack (0: not warm) */
     tring *tr;              /* their rings, by group, key and shape */
-    int ntr, captr, nlev;
+    int ntr, captr, nlev, nlev0; /* levels nlev0.. are the warm stack's */
     double *tcol; /* per level, each key's colour times area (4) and area */
     /* the junctions (junctions_build), and a drawing's lines before they are put down (gap_frame) */
     junc *jn;
@@ -5560,7 +5561,7 @@ static void gap_free(gap *g) {
     motion_free(&g->M);
     free(g->sub), free(g->pin), free(g->vis), free(g->bz.b);
     for (int i = 0; i < g->ntr; i++) free(g->tr[i].p), free(g->tr[i].anc), free(g->tr[i].aw);
-    free(g->tr), free(g->areaA), free(g->areaB), free(g->tcol);
+    free(g->tr), free(g->areaA), free(g->areaB), free(g->warmA), free(g->warmB), free(g->tcol);
     free(g->jn), free(g->pos), free(g->arc), free(g->pos0), free(g->lo), free(g->hi), free(g->drawn);
     free(g->jc), free(g->jc0), free(g->jcl), free(g->jcp), free(g->jd), free(g->jf), free(g->jw), free(g->jl), free(g->jm);
     free(g->als), free(g->alj), free(g->alu), free(g->ala), free(g->aln), free(g->alt), free(g->alon), free(g->ald);
@@ -5886,7 +5887,12 @@ static void put_svg_open(sbuf *sb, const drawing *A, const char *note) {
  * piece only one key has shrinks away evenly over the move, to the middle of its shape (or
  * grows from it); and no piece takes another's area. Nothing is left open and nothing changes
  * at the middle drawing. Each piece of a level is drawn in the colour of that level's tones under
- * it in each key, blended by u, so the in-betweens keep the keys' own greys. Keys with no lines
+ * it in each key, blended by u, so the in-betweens keep the keys' own greys. A key's warm tones
+ * (yellow, cream, peach or pink highlights over grey or lavender shading) are as light as some of
+ * its shading, and the shading of one key may be a level darker in the next; a piece coloured by
+ * every tone of its level would then take the highlights' colour across the body. So the warm
+ * tones are a stack of levels of their own, drawn over the rest; below it they still nest with
+ * the others (no gap opens where a highlight leaves) but give no colour. Keys with no lines
  * (cels) are left as they were: their fills are their drawing. */
 
 #define TBIG 1e20
@@ -6128,19 +6134,28 @@ static int cmp_tlum(const void *x, const void *y) {
  * sweeps one of them (an iris the lid uncovers keeps its timing) or one is paired with a shape
  * that is not a tone: then they all stay lines. The tones of both keys are sorted by lightness
  * into up to TONE_LEVELS levels (k-means, weighted by area, from the quantiles), lightest first;
- * g->areaA and areaB hold each shape's level + 1 (0: not drawn as an area). */
+ * g->areaA and areaB hold each shape's level + 1 (0: not drawn as an area). The warm tones, when
+ * some are not, are also sorted into a stack of their own by the same levels: levels nlev0.. of
+ * g, the shape's level there + 1 in g->warmA and warmB. Below that stack a level's colour is its
+ * other tones'; there, its warm tones'. */
+static int warm_tone(const float *c) {
+    return (c[0] - c[1]) + (c[0] + c[1]) / 2 - c[2] > 0.02f; /* red over green, and both over blue */
+}
+
 static int tone_build(gap *g) {
     drawing *A = g->A, *B = g->B;
     const motion *M = &g->M;
     int na = A->nsh, nb = B->nsh, ns = na + nb, rc = -1, nt = 0, k = 0;
     int *par = malloc(sizeof(int) * (size_t)(ns + 1)), *idx = malloc(sizeof(int) * (size_t)(ns + 1)), *lv = malloc(sizeof(int) * (size_t)(ns + 1));
+    int *lvw = malloc(sizeof(int) * (size_t)(ns + 1));
     uint8_t *tone = calloc((size_t)ns + 1, 1), *keep = calloc((size_t)ns + 1, 1);
-    double *lum = calloc((size_t)ns + 1, sizeof(double)), *area = calloc((size_t)ns + 1, sizeof(double));
+    double *lum = calloc((size_t)ns + 1, sizeof(double)), *area = calloc((size_t)ns + 1, sizeof(double)), *tall = NULL;
     double ctr[TONE_LEVELS];
     grid gr[2];
     memset(gr, 0, sizeof gr);
     g->areaA = calloc((size_t)na + 1, 1), g->areaB = calloc((size_t)nb + 1, 1);
-    if (!par || !idx || !lv || !tone || !keep || !lum || !area || !g->areaA || !g->areaB) goto done;
+    g->warmA = calloc((size_t)na + 1, 1), g->warmB = calloc((size_t)nb + 1, 1);
+    if (!par || !idx || !lv || !lvw || !tone || !keep || !lum || !area || !g->areaA || !g->areaB || !g->warmA || !g->warmB) goto done;
     if (M->nv <= 0 || !tones_under_lines(A) || !tones_under_lines(B)) {
         rc = 0;
         goto done;
@@ -6241,9 +6256,27 @@ static int tone_build(gap *g) {
         for (int i = 0; i < nt; i++) lv[idx[i]] = used[lv[idx[i]]];
         k = nk;
     }
-    g->nlev = k;
-    g->tcol = calloc((size_t)k * 10, sizeof(double));
-    if (!g->tcol) goto done;
+    /* the warm stack: the warm tones' levels, when some tones are not warm */
+    int kw = 0;
+    {
+        int usew[TONE_LEVELS], ncool = 0;
+        for (int j = 0; j < k; j++) usew[j] = -1;
+        for (int i = 0; i < nt; i++) {
+            int s = idx[i];
+            const drawing *d = s < na ? A : B;
+            lvw[s] = warm_tone(d->sh[s < na ? s : s - na].fill_rgba);
+            ncool += !lvw[s];
+        }
+        for (int i = 0; i < nt; i++)
+            if (ncool && lvw[idx[i]]) usew[lv[idx[i]]] = 0;
+        for (int j = 0; j < k; j++)
+            if (!usew[j]) usew[j] = kw++;
+        for (int i = 0; i < nt; i++) lvw[idx[i]] = ncool && lvw[idx[i]] ? usew[lv[idx[i]]] : -1;
+    }
+    g->nlev0 = k, g->nlev = k + kw;
+    g->tcol = calloc((size_t)(k + kw) * 10, sizeof(double));
+    tall = calloc((size_t)k * 10, sizeof(double)); /* every tone's, for a level with only warm ones */
+    if (!g->tcol || !tall) goto done;
     if (grid_build(&gr[0], M->va, M->nv, g->h) || grid_build(&gr[1], M->vb, M->nv, g->h)) goto done;
     double e2 = g->h * g->h;
     /* the rings, each key's in its drawing order */
@@ -6252,9 +6285,10 @@ static int tone_build(gap *g) {
         int side = s >= na, q = side ? s - na : s;
         const drawing *d = side ? B : A;
         (side ? g->areaB : g->areaA)[q] = (uint8_t)(lv[s] + 1);
-        double *c = g->tcol + ((size_t)lv[s] * 2 + side) * 5;
-        for (int j = 0; j < 4; j++) c[j] += d->sh[q].fill_rgba[j] * area[s];
-        c[4] += area[s];
+        if (lvw[s] >= 0) (side ? g->warmB : g->warmA)[q] = (uint8_t)(lvw[s] + 1);
+        double *c = g->tcol + ((size_t)(lvw[s] >= 0 ? k + lvw[s] : lv[s]) * 2 + side) * 5, *ca = tall + ((size_t)lv[s] * 2 + side) * 5;
+        for (int j = 0; j < 4; j++) c[j] += d->sh[q].fill_rgba[j] * area[s], ca[j] += d->sh[q].fill_rgba[j] * area[s];
+        c[4] += area[s], ca[4] += area[s];
         for (int r0 = d->sp0[q]; r0 < d->sp0[q + 1]; r0++) {
             const subp *sp = &d->sp[r0];
             int n = sp->n;
@@ -6276,10 +6310,13 @@ static int tone_build(gap *g) {
             }
         }
     }
+    /* a level below the warm stack with none but warm tones is coloured by them */
+    for (int j = 0; j < k; j++)
+        if (g->tcol[(size_t)j * 10 + 4] <= 0 && g->tcol[(size_t)j * 10 + 9] <= 0) memcpy(g->tcol + (size_t)j * 10, tall + (size_t)j * 10, sizeof(double) * 10);
     rc = 0;
 done:
     grid_free(&gr[0]), grid_free(&gr[1]);
-    free(par), free(idx), free(lv), free(tone), free(keep), free(lum), free(area);
+    free(par), free(idx), free(lv), free(lvw), free(tone), free(keep), free(lum), free(area), free(tall);
     return rc;
 }
 
@@ -6309,7 +6346,7 @@ static double kth_smallest(double *v, long n, long k) {
 /* the tones at u (motion_eval done), as the section's opening says: each key's tones carried to
  * u and laid on a grid of cells in their key's order (each cell taking the last tone over it);
  * level by level, the blended signed distance, cut where each piece keeps its share of area;
- * each piece of a level a path in its own colour. */
+ * each piece of a level a path in its own colour; then the warm stack's levels likewise. */
 static int put_tone_layer(gap *g, sbuf *sb, double u, double tol) {
     const drawing *A = g->A, *B = g->B;
     const motion *M = &g->M;
@@ -6372,10 +6409,13 @@ static int put_tone_layer(gap *g, sbuf *sb, double u, double tol) {
     for (size_t q = 0; q < n; q++) Dp[q] = -TBIG;
     for (int lev = 0; lev < g->nlev; lev++) {
         size_t cnt[2] = {0, 0};
+        int wl = lev >= g->nlev0, lw = wl ? lev - g->nlev0 : lev; /* a level of the warm stack, its level there */
+        if (lev == g->nlev0)
+            for (size_t q = 0; q < n; q++) Dp[q] = -TBIG; /* which nests in itself */
         for (int side = 0; side < 2; side++) {
-            const uint8_t *lv = side ? g->areaB : g->areaA;
+            const uint8_t *lv = wl ? (side ? g->warmB : g->warmA) : side ? g->areaB : g->areaA;
             const int *S = Sh[side];
-            for (size_t q = 0; q < n; q++) mk[q] = S[q] && lv[S[q] - 1] > lev, cnt[side] += mk[q];
+            for (size_t q = 0; q < n; q++) mk[q] = S[q] && lv[S[q] - 1] > lw, cnt[side] += mk[q];
             if (!side)
                 for (size_t q = 0; q < n; q++) mab[q] = mk[q];
             else
@@ -6383,7 +6423,13 @@ static int put_tone_layer(gap *g, sbuf *sb, double u, double tol) {
             if (cnt[side]) sdf_mask(mk, w, h, cs, Dk[side], T, f, dd, vv, zz);
             for (size_t q = 0; q < n; q++) Dk[side][q] = cnt[side] ? fmin(Dk[side][q], reach) : reach;
         }
-        if (!cnt[0] && !cnt[1]) break; /* and none darker */
+        if (!cnt[0] && !cnt[1]) { /* and none darker: on to the warm stack, if any */
+            if (!wl && g->nlev0 < g->nlev) {
+                lev = g->nlev0 - 1;
+                continue;
+            }
+            break;
+        }
         double *D = Dk[0];
         for (size_t q = 0; q < n; q++) D[q] = D[q] * (1 - uc) + Dk[1][q] * uc;
         /* the pieces of tone at this level in either key (cells side by side), each with the
@@ -6463,8 +6509,8 @@ static int put_tone_layer(gap *g, sbuf *sb, double u, double tol) {
                 bi0 = i < bi0 ? i : bi0, bi1 = i > bi1 ? i : bi1, bj0 = j < bj0 ? j : bj0, bj1 = j > bj1 ? j : bj1;
                 for (int side = 0; side < 2; side++) {
                     int s = Sh[side][q];
-                    const uint8_t *lvs = side ? g->areaB : g->areaA;
-                    if (!s || lvs[s - 1] != lev + 1) continue;
+                    const uint8_t *lvs = wl ? (side ? g->warmB : g->warmA) : side ? g->areaB : g->areaA, *wv = side ? g->warmB : g->warmA;
+                    if (!s || lvs[s - 1] != lw + 1 || (!wl && wv[s - 1])) continue; /* below the warm stack, its tones give no colour */
                     const float *c = (side ? B : A)->sh[s - 1].fill_rgba;
                     double *acc = side ? cB : cA;
                     for (int z = 0; z < 4; z++) acc[z] += c[z];
