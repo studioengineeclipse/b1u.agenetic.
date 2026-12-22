@@ -131,6 +131,7 @@ static double clampd(double v, double a, double b) { return v < a ? a : v > b ? 
 
 static pt prot(pt a, double c, double s) { return P(a.x * c - a.y * s, a.x * s + a.y * c); }
 static pt plerp(pt a, pt b, double t) { return P(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t); }
+static pt punit(pt a) { return pmul(a, 1 / (sqrt(a.x * a.x + a.y * a.y) + 1e-12)); }
 static double pcross(pt a, pt b) { return a.x * b.y - a.y * b.x; }
 static double pd2(pt a, pt b) { return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y); }
 
@@ -392,6 +393,12 @@ typedef struct {
                          * opened at its stretch without a partner (the samples after t0), drawn
                          * whole and closed in the first key's half */
     int eye;           /* a line of an eye that goes as one: which eye (1 on), or 0 */
+    unsigned char *who; /* a line of an eye that looks aside under a lid that stays: per sample, 0 where both
+                         * keys draw it, 1 where the first alone does, 2 where the second alone does: there
+                         * the lid cuts it, where it is in each drawing (under_visible) */
+    double *lim;        /* and how far under that lid it can be there in either key (two a sample), or IB_NOLID */
+    int over;           /* the lid over that eye: the eye's number, or 0 */
+    unsigned char *edge; /* and its samples on the lid's edge */
     int ord;           /* drawn where this shape of A is (a whole line drawn for the cut one of A), or -1 */
     unsigned char tone; /* a tone's outline, under the lines: they carry it, and it carries nothing */
     unsigned char hide; /* a pair that is not drawn: it only says how things move (gone once the motion is built) */
@@ -412,9 +419,15 @@ enum { IB_ALONE = 1 << 20 };
 /* the partner of a sample where its line parts (part_runs) */
 enum { IB_PART = -2 };
 
+/* the bits (sset.bar) that keep an eye that looks aside under a lid that stays, and all else, each to its own */
+enum { IB_EYE = 16, IB_REST = 32 };
+
+/* how far under a lid something is that no lid is over */
+static const double IB_NOLID = 1e300;
+
 static void track_free(track *t) {
     free(t->pa), free(t->pb), free(t->v0), free(t->v1), free(t->mode), free(t->ala), free(t->bea), free(t->alb), free(t->beb);
-    free(t->anc), free(t->aw), free(t->rv), free(t->sk);
+    free(t->anc), free(t->aw), free(t->rv), free(t->sk), free(t->who), free(t->lim), free(t->edge);
     memset(t, 0, sizeof *t);
 }
 
@@ -3432,11 +3445,11 @@ static int lid_split(sset *SA, sset *SB, const int *ia, int nf, const int *ib, i
     return 0;
 }
 
-/* the move, within r of from, that lays the m samples g of S best on O's lines (go: a grid over them),
- * coarsely (d apart) over all of it, then finer about the best; base: the move of what is round them,
- * which a little is paid to leave */
-static pt eye_move(const sset *S, const int *g, int m, const sset *O, const int *clsO, const grid *go, pt base, pt from, double r, double d,
-                   double step) {
+/* the move, within r of from, that lays the m samples g of S best on O's lines of their class (go: a grid
+ * over them), coarsely (d apart) over all of it, then finer about the best; base: the move of what is round
+ * them, which a little is paid to leave */
+static pt eye_move(const sset *S, const int *clsS, const int *g, int m, const sset *O, const int *clsO, const grid *go, pt base, pt from,
+                   double r, double d, double step) {
     enum { MOST = 120 };
     int by = m > MOST ? m / MOST : 1;
     double best = 1e300, cut = 6 * step;
@@ -3450,7 +3463,7 @@ static pt eye_move(const sset *S, const int *g, int m, const sset *O, const int 
                 double e = 0.004 * pd2(q, base) * (m / by);
                 for (int z = 0; z < m && e < best; z += by) {
                     pt x = padd(S->p[g[z]], q);
-                    int j = grid_nn(go, O->p, O->t, clsO, 0, x, S->t[g[z]], cut, 0.8);
+                    int j = grid_nn(go, O->p, O->t, clsO, clsS[g[z]], x, S->t[g[z]], cut, 0.8);
                     e += j < 0 ? cut * cut : pd2(x, O->p[j]);
                 }
                 if (e < best) best = e, b = q;
@@ -3473,6 +3486,11 @@ static pt eye_move(const sset *S, const int *g, int m, const sset *O, const int 
  * lower lid, still while the eye looks aside. It says nothing of where the eye goes, so the move is found
  * again from the rest, where that is enough to (a quarter of the lid's length, running more ways than one).
  *
+ * With still, the lids stay as they are but for the face's move, and either key may be S: the iris has the
+ * same lid over it in both, in another place. A tone's outline then says where the eye goes as a line does
+ * (of O's tones of its colour), a line drawn across the lid goes with the eye where the eye's move alone lays
+ * it on O's, and the lines that are the same one in both keys count as lines O has whole.
+ *
  * Returns
  *   0 when no eye is under the lid.
  *   1 when it is one eye, with its move in *mv and what comes of each line. In wayS, for S's: 1 the eye's
@@ -3486,8 +3504,8 @@ static pt eye_move(const sset *S, const int *g, int m, const sset *O, const int 
  *     two sample spacings of O's strokes there), or more of it is in lines O has not than in those O draws
  *     whole: then each key's eye is in its own half of the move, and wayS marks S's lines of it (1).
  *   -1 when out of memory. */
-static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const sset *O, const int *clsO, pt base, double step, pt *mv,
-                   unsigned char *wayS, unsigned char *wayO, int *mate) {
+static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const sset *O, const int *clsO, pt base, double step, int still,
+                   pt *mv, unsigned char *wayS, unsigned char *wayO, int *mate) {
     double el, t0 = 1e300, t1 = -1e300, tol = 2 * step, xx = 0, xy = 0, yy = 0;
     pt ax = lid_axis(S->p, il, nl, &el), nr = P(-ax.y, ax.x), c = S->p[il[0]];
     if (nr.y < 0) nr = pmul(nr, -1);
@@ -3518,21 +3536,24 @@ static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const 
         int q = (int)((t - t0) / step);
         double s = pdot(v, nr) - low[q < nb ? q : nb - 1];
         if (fabs(s) <= step) in[i] = 2, un[S->sub[i]]--;
-        if (s <= step || s > 0.5 * L) continue;
-        in[i] = 1;
-        if (clsS[i]) continue; /* (a tone's outline) */
-        g[m++] = i;
-        xx += S->t[i].x * S->t[i].x, xy += S->t[i].x * S->t[i].y, yy += S->t[i].y * S->t[i].y;
+        if (s > step && s <= 0.5 * L) in[i] = 1;
     }
     rc = 0;
-    if (m * step < L || xx + yy - sqrt((xx - yy) * (xx - yy) + 4 * xy * xy) < 0.2 * m) goto done;
-    /* the eye's lines: under the lid, three quarters of what does not run along it; 3: a tone's outline */
+    /* the eye's lines: under the lid, three quarters of what does not run along it; 3: a tone's outline,
+     * which says where the eye goes too where the lids stay and O has a tone like it */
     for (int s = 0; s < S->nsub; s++) {
-        int ni = 0;
-        for (int i = S->s0[s]; i < S->s0[s] + S->sn[s]; i++) ni += in[i] == 1;
-        wayS[s] = 4 * ni >= 3 * un[s] && 3 * ni >= S->sn[s] && ni ? (clsS[S->s0[s]] ? 3 : 1) : 0;
+        int ni = 0, o = S->s0[s], says = !clsS[o];
+        for (int i = o; i < o + S->sn[s]; i++) ni += in[i] == 1;
+        wayS[s] = 4 * ni >= 3 * un[s] && 3 * ni >= S->sn[s] && ni ? (clsS[o] ? 3 : 1) : 0;
+        for (int p = 0; p < O->nsub && still && wayS[s] == 3 && !says; p++) says = O->sn[p] && clsO[O->s0[p]] == clsS[o];
+        for (int i = o; i < o + S->sn[s] && says; i++) {
+            if (in[i] != 1) continue;
+            g[m++] = i;
+            xx += S->t[i].x * S->t[i].x, xy += S->t[i].x * S->t[i].y, yy += S->t[i].y * S->t[i].y;
+        }
     }
-    pt b = eye_move(S, g, m, O, clsO, &go, base, base, 0.5 * L, fmax(2 * step, L / 24), step);
+    if (m * step < L || xx + yy - sqrt((xx - yy) * (xx - yy) + 4 * xy * xy) < 0.2 * m) goto done;
+    pt b = eye_move(S, clsS, g, m, O, clsO, &go, base, base, 0.5 * L, fmax(2 * step, L / 24), step);
     /* a line that lies on O's as well where the lids take it stays with them (the lower lid of an eye
      * that looks aside), and says nothing of where the eye goes: the rest does, where it is enough to
      * (a quarter of the lid's length of it, running more ways than one) */
@@ -3555,7 +3576,7 @@ static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const 
                 g[z++] = g[k], x2 += u.x * u.x, xy2 += u.x * u.y, y2 += u.y * u.y;
             }
         if (stay && z * step >= 0.25 * L && x2 + y2 - sqrt((x2 - y2) * (x2 - y2) + 4 * xy2 * xy2) >= 0.2 * z)
-            m = z, b = eye_move(S, g, m, O, clsO, &go, base, b, L / 12, fmax(step, L / 48), step);
+            m = z, b = eye_move(S, clsS, g, m, O, clsO, &go, base, base, 0.5 * L, fmax(2 * step, L / 24), step);
         else if (stay) b = base;
         if (b.x == base.x && b.y == base.y) {
             for (int s = 0; s < S->nsub; s++)
@@ -3573,7 +3594,20 @@ static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const 
         }
     }
     int on = 0;
-    for (int z = 0; z < m; z++) on += grid_nn(&go, O->p, O->t, clsO, 0, padd(S->p[g[z]], b), S->t[g[z]], tol, 0.8) >= 0;
+    for (int z = 0; z < m; z++) on += grid_nn(&go, O->p, O->t, clsO, clsS[g[z]], padd(S->p[g[z]], b), S->t[g[z]], tol, 0.8) >= 0;
+    /* a line drawn over a lid that stays, a quarter of it or more under it, is the eye's as well where the
+     * eye's move lays it on O's and the lids' does not (a pupil drawn whole across its lid) */
+    for (int s = 0; s < S->nsub && still && 4 * on >= 3 * m; s++) {
+        int ni = 0, ne = 0, nb2 = 0, o = S->s0[s], cnt = S->sn[s];
+        if (wayS[s] || !cnt || clsS[o]) continue;
+        for (int i = o; i < o + cnt; i++) ni += in[i] == 1;
+        if (4 * ni < cnt) continue;
+        for (int i = o; i < o + cnt; i++) {
+            ne += grid_nn(&go, O->p, O->t, clsO, 0, padd(S->p[i], b), S->t[i], tol, 0.8) >= 0;
+            nb2 += grid_nn(&go, O->p, O->t, clsO, 0, padd(S->p[i], base), S->t[i], tol, 0.8) >= 0;
+        }
+        if (5 * ne >= 4 * cnt && 5 * nb2 < 4 * cnt) wayS[s] = 1;
+    }
     int dbg = getenv("B1U_IB_LID") != NULL;
     if (dbg)
         fprintf(stderr, "eye: %d samples under the lid (%.1f long), moved %.1f,%.1f (from %.1f,%.1f): %d on the other key's lines\n", m, L, b.x, b.y,
@@ -3640,7 +3674,7 @@ static int lid_eye(const sset *S, const int *clsS, const int *il, int nl, const 
     }
     int own = 0, whole = 0;
     for (int s = 0; s < S->nsub; s++) {
-        if (wayS[s] == 2) whole += un[s];
+        if (wayS[s] == 2 || (still && wayS[s] == 1 && mate[s] >= 0)) whole += un[s];
         if (wayS[s] == 1 && mate[s] < 0) own += un[s];
     }
     if (own > whole) {
@@ -3659,24 +3693,356 @@ done:
     return rc;
 }
 
-/* a line s of A that goes by m (y): where B has an open stroke with its ends where s has them then,
- * within r, and as long (within four samples), s is laid along it end to end */
-static void lay_by(const sset *SA, int s, const sset *SB, const int *clsB, pt m, double r, pt *y) {
-    int o = SA->s0[s], cnt = SA->sn[s], bp = -1, turn = 0;
+/* the stroke of B's that is line s of A, which goes by m: an open one with its ends where s has them then,
+ * within r, and as long (within four samples); -1 where B has none. turn: whether it runs the other way */
+static int same_line(const sset *SA, int s, const sset *SB, const int *clsB, pt m, double r, int *turn) {
+    int o = SA->s0[s], cnt = SA->sn[s], bp = -1;
     double bd = r * r;
-    for (int k = 0; k < cnt; k++) y[o + k] = padd(SA->p[o + k], m);
-    for (int p = 0; p < SB->nsub && !SA->closed[s] && SA->per[s] <= 0; p++) {
+    if (cnt < 2 || SA->closed[s] || SA->per[s] > 0) return -1;
+    pt a = padd(SA->p[o], m), z = padd(SA->p[o + cnt - 1], m);
+    for (int p = 0; p < SB->nsub; p++) {
         int b = SB->s0[p], n = SB->sn[p];
         if (n < 2 || clsB[b] != 0 || SB->closed[p] || SB->per[p] > 0 || abs(n - cnt) > 4) continue;
-        double d = fmax(pd2(y[o], SB->p[b]), pd2(y[o + cnt - 1], SB->p[b + n - 1]));
-        double e = fmax(pd2(y[o], SB->p[b + n - 1]), pd2(y[o + cnt - 1], SB->p[b]));
-        if (fmin(d, e) < bd) bd = fmin(d, e), bp = p, turn = e < d;
+        double d = fmax(pd2(a, SB->p[b]), pd2(z, SB->p[b + n - 1])), e = fmax(pd2(a, SB->p[b + n - 1]), pd2(z, SB->p[b]));
+        if (fmin(d, e) < bd) bd = fmin(d, e), bp = p, *turn = e < d;
     }
-    for (int k = 0; k < cnt && bp >= 0 && cnt > 1; k++) {
-        double z = (double)(turn ? cnt - 1 - k : k) * (SB->sn[bp] - 1) / (cnt - 1);
-        int j = (int)z < SB->sn[bp] - 1 ? (int)z : SB->sn[bp] - 2;
-        y[o + k] = plerp(SB->p[SB->s0[bp] + j], SB->p[SB->s0[bp] + j + 1], z - j);
+    return bp;
+}
+
+/* where sample k of line s of A is on stroke p of B's, the same one, laid along it end to end */
+static pt laid_on(const sset *SA, int s, const sset *SB, int p, int turn, int k) {
+    int cnt = SA->sn[s], n = SB->sn[p];
+    double w = (double)(turn ? cnt - 1 - k : k) * (n - 1) / (cnt - 1);
+    int j = (int)w < n - 1 ? (int)w : n - 2;
+    return plerp(SB->p[SB->s0[p] + j], SB->p[SB->s0[p] + j + 1], w - j);
+}
+
+/* a line s of A goes by m (y), and end to end along the stroke of B's that is the same one, where B has it */
+static void lay_by(const sset *SA, int s, const sset *SB, const int *clsB, pt m, double r, pt *y, pt *rot) {
+    int turn = 0, p = same_line(SA, s, SB, clsB, m, r, &turn), o = SA->s0[s];
+    for (int k = 0; k < SA->sn[s]; k++) y[o + k] = p < 0 ? padd(SA->p[o + k], m) : laid_on(SA, s, SB, p, turn, k), rot[o + k] = P(1, 0);
+}
+
+/* a lid as a height over its axis: how far down it reaches at each sample spacing along it */
+typedef struct {
+    pt c, ax, nr;
+    double t0, step;
+    int n;
+    double *low;
+} lidcurve;
+
+/* the curve of the lid whose samples are p[ix[0 .. n - 1]] (none, r->n 0, with fewer than four); -1 when
+ * out of memory */
+static int lid_curve(const pt *p, const int *ix, int n, double step, lidcurve *r) {
+    double el, t1 = -1e300;
+    memset(r, 0, sizeof *r);
+    if (n < 4) return 0;
+    r->ax = lid_axis(p, ix, n, &el), r->nr = P(-r->ax.y, r->ax.x), r->c = p[ix[0]], r->t0 = 1e300, r->step = step;
+    if (r->nr.y < 0) r->nr = pmul(r->nr, -1);
+    for (int k = 0; k < n; k++) {
+        double t = pdot(psub(p[ix[k]], r->c), r->ax);
+        r->t0 = fmin(r->t0, t), t1 = fmax(t1, t);
     }
+    int nb = (int)((t1 - r->t0) / step) + 1;
+    if (!(r->low = malloc(sizeof(double) * (size_t)nb))) return -1;
+    r->n = nb;
+    for (int q = 0; q < nb; q++) r->low[q] = -1e300;
+    for (int k = 0; k < n; k++) {
+        pt v = psub(p[ix[k]], r->c);
+        int q = (int)((pdot(v, r->ax) - r->t0) / step);
+        if (q >= nb) q = nb - 1;
+        r->low[q] = fmax(r->low[q], pdot(v, r->nr));
+    }
+    for (int q = 1, a = 0; q < nb; q++) { /* a bin that holds none: between the two beside it that do */
+        if (r->low[q] < -1e299) continue;
+        for (int z = a + 1; z < q; z++) r->low[z] = r->low[a] + (r->low[q] - r->low[a]) * (z - a) / (q - a);
+        a = q;
+    }
+    return 0;
+}
+
+/* how far q lies under the lid (over it: less than 0), the lid drawn on by a third of its length past
+ * either end as it runs there; IB_NOLID further out. way: how the lid runs there. */
+static double lid_off(const lidcurve *r, pt q, pt *way) {
+    int n = r->n, e = n < 7 ? n - 1 : 6;
+    if (n < 4) return IB_NOLID;
+    pt v = psub(q, r->c);
+    double t = (pdot(v, r->ax) - r->t0) / r->step - 0.5, s, at;
+    if (t < -n / 3.0 || t > n + n / 3.0) return IB_NOLID;
+    if (t < 0) s = (r->low[e] - r->low[0]) / e, at = r->low[0] + s * t;
+    else if (t >= n - 1) s = (r->low[n - 1] - r->low[n - 1 - e]) / e, at = r->low[n - 1] + s * (t - (n - 1));
+    else {
+        int i = (int)t, a = i > 2 ? i - 2 : 0, b = i + 3 < n ? i + 3 : n - 1;
+        s = (r->low[b] - r->low[a]) / (b - a), at = r->low[i] + (r->low[i + 1] - r->low[i]) * (t - i);
+    }
+    if (way) {
+        pt d = padd(r->ax, pmul(r->nr, s / r->step));
+        *way = pmul(d, 1 / plen(d));
+    }
+    return pdot(v, r->nr) - at;
+}
+
+/* whether a line that runs the way t at q runs along the lid there */
+static int lid_along(const lidcurve *r, pt q, pt t) {
+    pt way = P(0, 0);
+    double d = lid_off(r, q, &way);
+    return fabs(d) <= 1.5 * r->step && fabs(pdot(way, t)) >= 0.9;
+}
+
+/* the longest run of samples on (once round), from *at; its length */
+static int ring_run(const unsigned char *on, int n, int *at) {
+    int best = 0, s = 0;
+    while (s < n && on[s]) s++;
+    if (s == n) return n;
+    for (int k = 0, run = 0; k < n; k++) {
+        int i = (s + 1 + k) % n;
+        run = on[i] ? run + 1 : 0;
+        if (run > best) best = run, *at = ((i - run + 1) % n + n) % n;
+    }
+    return best;
+}
+
+/* An iris that looks aside under a half-open lid goes on under it: on one side of it the first key shows
+ * more, where the lid was higher, and on the other the second. As lines go, what one key alone has is in
+ * its half of the move, so the one end of the iris stood clear of the lid (or over it) till the middle
+ * drawing, and the rest came in there. So line s of A, of an eye that goes by m under a lid that stays (its
+ * curve in either key LA and LB), is made one with the rest of the line of B it lies on, as far as either
+ * key draws it: t, made of A's samples as they were paired (snap, mt), with who drawing each sample and how
+ * far under the lid it can be in each key. In each drawing the lid cuts it (under_visible).
+ *
+ * An outline closed along the lid is opened there: what runs along the lid is the lid's. An iris whole in
+ * one key and cut in the other is whole here, and so is one that either key's lid cuts at another side.
+ * Where the two keys' lines go on different ways past where they are one, or nothing one of them lacks is
+ * behind its lid, the line is left as it was. Returns 1 when it is made, 0 when left, -1 when out of
+ * memory. */
+static int under_lid(track *t, const drawing *B, const sset *SA, int s, const sset *SB, const int *snap, const unsigned char *mt,
+                     unsigned char *cov, pt m, const lidcurve *LA, const lidcurve *LB, double step, double h) {
+    int cnt = SA->sn[s], o = SA->s0[s], na = 0, ring = SA->closed[s], rc = -1, open = 0, f0 = -1, f1 = -1, at = 0, cap = SB->n + 1;
+    int nb[2] = {0, 0}, *ord = malloc(sizeof(int) * (size_t)(cnt + 1)), *bl = malloc(sizeof(int) * 2 * (size_t)cap), *sh = NULL;
+    unsigned char *on = malloc((size_t)cnt + 1), *off = calloc((size_t)cap, 1), *who = NULL;
+    double *lim = NULL;
+    pt *pa = NULL, *pb = NULL;
+    if (cnt < 1 || !ord || !bl || !on || !off) goto done;
+    rc = 0;
+    /* A's samples in order, without what runs along the lid; a ring from its longest stretch without a
+     * partner (what B has closed along its lid is none) */
+    if (ring) {
+        for (int k = 0; k < cnt; k++) on[k] = (unsigned char)lid_along(LA, SA->p[o + k], SA->t[o + k]);
+        int l = ring_run(on, cnt, &at);
+        if (l >= 4 && l < cnt) {
+            for (int k = 0; k < cnt - l; k++) ord[na++] = (at + l + k) % cnt;
+            ring = 0, open = 1;
+        }
+    }
+    for (int k = 0; k < cnt; k++) {
+        int j = snap[o + k];
+        on[k] = mt[o + k] && !(SB->closed[SB->sub[j]] && lid_along(LB, SB->p[j], SB->t[j]));
+    }
+    if (ring) {
+        for (int k = 0; k < cnt; k++) on[k] = !on[k];
+        int l = ring_run(on, cnt, &at);
+        for (int k = 0; k < cnt; k++) on[k] = !on[k];
+        if (l < 4 || l == cnt) goto done;
+        for (int k = 0; k < cnt; k++) ord[na++] = (at + l + k) % cnt;
+    }
+    for (int k = 0; k < cnt && !ring && !open; k++) ord[na++] = k;
+    for (int k = 0; k < na; k++)
+        if (on[ord[k]]) f0 = f0 < 0 ? k : f0, f1 = k;
+    /* (past the end of B's line, A's samples all lie nearest to that end) */
+    for (int e = 0; e < 2 && f0 >= 0; e++) {
+        int in = e ? -1 : 1, k = e ? f1 : f0, z = k;
+        while (z + in >= f0 && z + in <= f1 && on[ord[z + in]] && snap[o + ord[z + in]] == snap[o + ord[k]]) z += in;
+        if (abs(z - k) < 2) continue;
+        for (; k != z; k += in) on[ord[k]] = 0;
+        if (e) f1 = z;
+        else f0 = z;
+    }
+    if (f0 < 0 || f1 - f0 < 3) goto done;
+    /* what B's line has past either end of that, up to where another line of A lies on it, or this one
+     * again (then the two make a ring) */
+    for (int i = 0; i < SA->n; i++)
+        if (mt[i] && SA->sub[i] != s) off[snap[i]] = 1;
+    for (int k = f0; k <= f1; k++)
+        if (on[ord[k]]) off[snap[o + ord[k]]] = 1;
+    for (int e = 1, round = 0; e >= 0 && !ring && !round; e--) {
+        int k0 = e ? f1 : f0, in = e ? -1 : 1, j0 = snap[o + ord[k0]], jz = snap[o + ord[f0]], p = SB->sub[j0], bo = SB->s0[p], bc = SB->sn[p], dir = 0;
+        for (int k = k0 + in, z = 0; k >= f0 && k <= f1 && z < 12; k += in, z++) {
+            int j = snap[o + ord[k]], d;
+            if (!on[ord[k]] || SB->sub[j] != p || j == j0) continue;
+            d = j0 - j;
+            if (SB->closed[p] && 2 * abs(d) > bc) d += d > 0 ? -bc : bc;
+            if (!dir) dir = d > 0 ? 1 : -1;
+            else if (d * dir < 0) j0 = j; /* the run's outermost sample */
+        }
+        for (int j = j0; dir && nb[e] < bc;) {
+            int i = j - bo + dir;
+            if (SB->closed[p]) i = (i + bc) % bc;
+            else if (i < 0 || i >= bc) break;
+            j = bo + i;
+            if (SB->closed[p] && lid_along(LB, SB->p[j], SB->t[j])) {
+                open = 1;
+                break;
+            }
+            if (off[j]) {
+                int d = abs(j - jz);
+                round = e && SB->closed[p] && SB->sub[jz] == p && (d <= 3 || bc - d <= 3);
+                break;
+            }
+            bl[e * cap + nb[e]++] = j;
+        }
+        ring = round ? 2 : ring;
+    }
+    int a0 = f0, a1 = na - 1 - f1;
+    if ((a0 > 2 && nb[0] > 2) || (a1 > 2 && nb[1] > 2)) goto done;
+    if (nb[0] >= a0) a0 = 0;
+    else nb[0] = 0;
+    if (nb[1] >= a1) a1 = 0;
+    else nb[1] = 0;
+    int c0 = a0 + nb[0], c1 = c0 + f1 - f0, n = c1 + 1 + a1 + nb[1], hid = 0, room = n + n / 6 + 2;
+    pa = malloc(sizeof(pt) * (size_t)room), pb = malloc(sizeof(pt) * (size_t)room), lim = malloc(sizeof(double) * 2 * (size_t)room);
+    who = malloc((size_t)room), sh = malloc(sizeof(int) * (size_t)room);
+    if (!pa || !pb || !lim || !who || !sh) {
+        rc = -1;
+        goto done;
+    }
+    for (int i = 0; i < n; i++) {
+        int j = i < c0 && nb[0] ? bl[c0 - 1 - i] : i > c1 && nb[1] ? bl[cap + i - c1 - 1] : -1, k = j < 0 ? ord[f0 + i - c0] : -1;
+        lim[2 * i] = lim[2 * i + 1] = IB_NOLID;
+        who[i] = j >= 0 ? 2 : on[k] ? 0 : 1;
+        if (!who[i]) j = snap[o + k];
+        sh[i] = j >= 0 ? B->sp[SB->sub[j]].shape : -1;
+        if (k >= 0) pa[i] = SA->p[o + k];
+        if (j >= 0) pb[i] = SB->p[j];
+    }
+    { /* the eye's move as this line has it: what lays the one key's samples on the other's line (a
+       * partner may be half a sample off along it) */
+        double xx = 0, xy = 0, yy = 0, bx = 0, by = 0, k = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < n; i++) {
+                if (who[i]) continue;
+                pt d = psub(pb[i], pa[i]), nn = SB->t[snap[o + ord[f0 + i - c0]]];
+                nn = P(-nn.y, nn.x);
+                if (!pass) k++, bx += d.x, by += d.y;
+                else xx += nn.x * nn.x, xy += nn.x * nn.y, yy += nn.y * nn.y, bx += nn.x * pdot(nn, d), by += nn.y * pdot(nn, d);
+                if (!pass && i == c1) xx = yy = 0.02 * k, bx *= 0.02, by *= 0.02;
+            }
+        double det = xx * yy - xy * xy;
+        m = P((yy * bx - xy * by) / det, (xx * by - xy * bx) / det);
+    }
+    /* what one key has goes as the eye does, and as the line does beside it: evenly from the one side to
+     * the other, or for eight samples from its one. Is it behind the other key's lid there, three quarters
+     * of it? Then how far under its lid the line ends in that key, on either side, and in its own (where
+     * the line goes round there, no further than its highest) */
+    for (int i = 0, e; i < n; i = e) {
+        for (e = i + 1; e < n && who[e] == who[i]; e++) {}
+        if (!who[i]) continue;
+        int b = who[i] == 2, l = i > 0 ? i - 1 : ring ? n - 1 : -1, r = e < n ? e : ring ? 0 : -1, nh = 0;
+        const lidcurve *own = b ? LB : LA, *oth = b ? LA : LB;
+        pt dl = P(0, 0), dr = P(0, 0);
+        for (int w = 0; w < 2; w++) /* (across the line, over the eight samples beside it) */
+            for (int z = 0, q; (w ? r : l) >= 0 && (q = w ? r + z : l - z) >= 0 && q < n && !who[q] && z < 8; z++) {
+                pt nn = SB->t[snap[o + ord[f0 + q - c0]]], d = psub(psub(pb[q], pa[q]), m), *s8 = w ? &dr : &dl;
+                nn = P(-nn.y, nn.x), *s8 = padd(pmul(*s8, z / (z + 1.0)), pmul(nn, pdot(nn, d) / (z + 1.0)));
+            }
+        double hl = l < 0 ? IB_NOLID : lid_off(oth, b ? pa[l] : pb[l], NULL), hr = r < 0 ? IB_NOLID : lid_off(oth, b ? pa[r] : pb[r], NULL), far = 1e300;
+        for (int z = i; z < e; z++) {
+            double w = (double)(z - i + 1) / (e - i + 1), wl = r < 0 ? fmax(0, 1 - (z - i + 1) / 8.0) : 1 - w, wr = l < 0 ? fmax(0, 1 - (e - z) / 8.0) : w;
+            pt v = padd(m, padd(pmul(dl, wl), pmul(dr, wr)));
+            if (b) pa[z] = psub(pb[z], v);
+            else pb[z] = padd(pa[z], v);
+            nh += lid_off(oth, b ? pa[z] : pb[z], NULL) <= 1.5 * step;
+            far = fmin(far, lid_off(own, b ? pb[z] : pa[z], NULL));
+        }
+        if (l >= 0 && r >= 0 && e - i < 4) { /* a sample or two between partners: both keys' */
+            for (int z = i; z < e; z++) who[z] = 0;
+            continue;
+        }
+        if (4 * nh < 3 * (e - i)) continue;
+        if (l < 0 || r < 0) far = lid_off(own, (b ? pb : pa)[l < 0 ? i : e - 1], NULL), hl = hr = l < 0 ? hr : hl;
+        if (hl >= IB_NOLID || hr >= IB_NOLID || far >= IB_NOLID) continue;
+        hid++;
+        for (int z = i; z < e; z++) {
+            double w = (double)(z - i + 1) / (e - i + 1), x = hl + (hr - hl) * w;
+            lim[2 * z + !b] = x, lim[2 * z + b] = l < 0 || r < 0 ? far : fmin(far, x);
+        }
+    }
+    if (!hid && !open) goto done;
+    /* an iris the lids cut at two sides, whose two ends come near each other over the top of it, where
+     * neither key draws it: it is whole there, and shows where no lid is over it */
+    if (!ring && n >= 24 && who[0] && who[n - 1] && lim[0] < IB_NOLID && lim[2 * n - 1] < IB_NOLID) {
+        double gap = fmax(sqrt(pd2(pa[0], pa[n - 1])), sqrt(pd2(pb[0], pb[n - 1])));
+        int z = (int)(gap / step);
+        pt o0 = punit(psub(pa[0], pa[6])), o1 = punit(psub(pa[n - 1], pa[n - 7])), c = punit(psub(pa[0], pa[n - 1]));
+        if (z <= n / 6 && (z < 2 || (pdot(o1, c) > 0.5 && pdot(o0, c) < -0.5))) {
+            for (int e = 0; e < 2; e++) {
+                pt *q = e ? pb : pa, q0 = q[n - 1], q1 = q[0], t0 = pmul(punit(psub(q0, q[n - 7])), gap), t1 = pmul(punit(psub(q[6], q1)), gap);
+                for (int i = 0; i < z; i++) {
+                    double w = (i + 1.0) / (z + 1), w2 = w * w, w3 = w2 * w;
+                    q[n + i] = padd(padd(pmul(q0, 2 * w3 - 3 * w2 + 1), pmul(q1, 3 * w2 - 2 * w3)), padd(pmul(t0, w3 - 2 * w2 + w), pmul(t1, w3 - w2)));
+                    lim[2 * (n + i) + e] = lim[2 * (n - 1) + e] + (lim[e] - lim[2 * (n - 1) + e]) * w;
+                    who[n + i] = w < 0.5 ? who[n - 1] : who[0], sh[n + i] = -1;
+                }
+            }
+            n += z, ring = 2;
+        }
+    }
+    for (int pass = 0; pass < 3; pass++) { /* (the partners jitter between neighbours) */
+        pt first = pb[0], pv = pb[ring ? n - 1 : 0];
+        for (int i = ring ? 0 : 1; i < (ring ? n : n - 1); i++) {
+            pt c = pb[i], nx = i + 1 < n ? pb[i + 1] : first;
+            pb[i] = P(0.5 * c.x + 0.25 * (pv.x + nx.x), 0.5 * c.y + 0.25 * (pv.y + nx.y)), pv = c;
+        }
+    }
+    for (int e = 0; e < 2; e++)
+        for (int z = 0; z < nb[e]; z++) cov[bl[e * cap + z]] = 1;
+    free(t->pa), free(t->pb);
+    t->pa = pa, t->pb = pb, t->who = who, t->lim = lim, pa = pb = NULL, who = NULL, lim = NULL;
+    t->n = n, t->closed = ring != 0, t->ring = 0, t->h0 = 0, t->t0 = n - 1;
+    for (int i = 0; i < n; i++) /* (what A alone has: the look of what is beside it) */
+        for (int d = 1; d < n && sh[i] < 0; d++) {
+            if (i - d >= 0) sh[i] = sh[i - d];
+            if (i + d < n && sh[i] < 0) sh[i] = sh[i + d];
+        }
+    rc = track_looks(t, B, sh, (int)ceil(h / step)) ? -1 : 1;
+done:
+    free(ord), free(bl), free(on), free(off), free(who), free(lim), free(sh), free(pa), free(pb);
+    return rc;
+}
+
+/* a line one key alone has (key 1 the first, 2 the second), of an eye under a lid that stays: whether it is
+ * behind the other key's lid there (three quarters of it, at q; own: where it is in its own key, under own's
+ * lid L). Then the lid cuts it, too. -1 when out of memory. */
+static int under_alone(track *t, const pt *own, const lidcurve *L, const pt *q, const lidcurve *oth, int key) {
+    int nh = 0;
+    double far = 0;
+    for (int i = 0; i < t->n; i++) nh += lid_off(oth, q[i], NULL) <= 0, far = fmin(far, lid_off(L, own[i], NULL));
+    if (4 * nh < 3 * t->n) return 0;
+    t->who = malloc((size_t)t->n + 1), t->lim = malloc(sizeof(double) * 2 * (size_t)(t->n + 1));
+    if (!t->who || !t->lim) return -1;
+    for (int i = 0; i < t->n; i++) t->who[i] = (unsigned char)key, t->lim[2 * i] = t->lim[2 * i + 1] = far;
+    return 1;
+}
+
+/* which samples of such a line are drawn at u, with the lid at L and the line at q; returns how many. What
+ * both keys draw, and from there outward to where the line is as high under the lid as it can be there
+ * (from the one key's to the other's); where no lid is over it, in its key's half */
+static int under_visible(const track *t, const pt *q, const lidcurve *L, double u, unsigned char *vis) {
+    int n = t->n, nv = 0, both = 0;
+    for (int i = 0; i < n; i++) vis[i] = !t->who[i], both |= vis[i];
+    for (int d = -1; d <= 1; d += 2)
+        for (int k = 0; k < n; k++) {
+            int i = d > 0 ? k : n - 1 - k, j = i + d;
+            if (both && t->who[i]) continue;
+            for (j = both ? j : i; t->closed || (j >= 0 && j < n); j += d) {
+                int z = (j + n) % n;
+                double x = t->lim[2 * z] < IB_NOLID ? lid_off(L, q[z], NULL) : IB_NOLID;
+                if (vis[z] || (x >= IB_NOLID ? (t->who[z] == 1) != (u < 0.5) : x < t->lim[2 * z] + (t->lim[2 * z + 1] - t->lim[2 * z]) * u)) break;
+                vis[z] = 1;
+                if (!both) break;
+            }
+        }
+    for (int i = 0; i < n; i++) nv += vis[i];
+    return nv;
 }
 
 /* whether B has line s of A too, apart from what off marks: half of it or more lies, carried by cf,
@@ -3746,12 +4112,17 @@ static int in_both(const sset *SA, int s, const sset *SB, const unsigned char *o
  * the eye moves (A's lines dropA 2; B's dropB, with their move in moveB), ordB and lkA having the shape
  * each whole line is drawn for (for its place in the drawing order and its look). What stays with the lids
  * goes as they do (lay_by). Where each key's eye is in its own half, the lid's subpaths are marked in lsub
- * too (4), and the half-open eye's lines in eyA or eyB. Returns -1 when out of memory. */
+ * too (4), and the half-open eye's lines in eyA or eyB.
+ *
+ * And an eye that looks aside under a lid that goes with the face goes as one, where the placement tears it
+ * or takes the lid along: its lines are marked in goA and goB (numbered on from the lids; *neye is the last
+ * of them), with its move in y and moveB, and the samples of the lids over it in stA and stB. Its lines pair
+ * with each other alone (the keys' bars). Returns -1 when out of memory. */
 static int lid_pairs(const drawing *A, const drawing *B, sset *SA, sset *SB, int *clsA, int *clsB, double step, double h,
-                     double rsnap, pt *y, const int *to, const int *fr, pt *lpb, int *lsh, unsigned char *lsub, unsigned char *cov,
+                     double rsnap, pt *y, pt *rot, const int *to, const int *fr, pt *lpb, int *lsh, unsigned char *lsub, unsigned char *cov,
                      unsigned char *dropA, int *ordB, int *lkA, unsigned char *dropB, pt *moveB, unsigned char *eyA, unsigned char *eyB,
-                     int *goA, int *goB) {
-    int rc = -1, nlid = 0, *lids = NULL;
+                     int *goA, int *goB, int *stA, int *stB, int *neye) {
+    int rc = -1, nlid = 0, nstill = 0, *lids = NULL, *still = NULL; /* each a feature of A, one of B; a lid's: whether it shuts */
     int dbg = getenv("B1U_IB_LID") != NULL;
     unsigned char *hva = heavy_samples(A, SA), *hvb = heavy_samples(B, SB), *inka = NULL, *inkb = NULL;
     int *fa = malloc(sizeof(int) * (size_t)(SA->n + 1)), *fb = malloc(sizeof(int) * (size_t)(SB->n + 1));
@@ -3962,7 +4333,7 @@ static int lid_pairs(const drawing *A, const drawing *B, sset *SA, sset *SB, int
      * opens or shuts) is paired here */
     {
         unsigned char *ua = calloc((size_t)nfa + 1, 1), *ub = calloc((size_t)nfb + 1, 1);
-        lids = malloc(sizeof(int) * 3 * (size_t)(nfa + 1));
+        lids = malloc(sizeof(int) * 5 * (size_t)(nfa + 1)), still = lids ? lids + 3 * (nfa + 1) : NULL;
         if (!ua || !ub || !lids) {
             free(ua), free(ub);
             goto cand_fail;
@@ -3982,7 +4353,10 @@ static int lid_pairs(const drawing *A, const drawing *B, sset *SA, sset *SB, int
                         a0[f + 1] - a0[f], SA->p[ia[a0[f]]].x, SA->p[ia[a0[f]]].y, g, b0[g + 1] - b0[g], SB->p[ib[b0[g]]].x, SB->p[ib[b0[g]]].y, cd[bk],
                         cc[bk], cf[f].x, cf[f].y,
                         !lid ? cd[bk] < 0.5 * rsnap ? "moves with the face" : "moves whole, no lid" : cop[bk] ? "a lid that shuts" : "a lid that opens");
-            if (!lid) continue;
+            if (!lid) {
+                still[2 * nstill] = f, still[2 * nstill++ + 1] = g;
+                continue;
+            }
             /* its edge on B's, for now, but for the ends of lines that hang under it */
             pt ax = pdot(axA[f], axB[g]) < 0 ? pmul(axB[g], -1) : axB[g];
             int nl = 0;
@@ -4011,14 +4385,14 @@ cand_done:;
         if (cov[j] && fb[j] >= 0) clsB[j] = -3;
     /* the eye under each, where one key has it half open (lid_eye): it moves as one, and where both
      * keys draw its iris the whole one is drawn alone */
-    if (nlid) {
+    if (nlid || nstill) {
         unsigned char *wa = malloc((size_t)SA->nsub + 1), *wb = malloc((size_t)SB->nsub + 1);
         int *mate = malloc(sizeof(int) * ((size_t)SA->nsub + (size_t)SB->nsub + 1)), bad = !wa || !wb || !mate;
         for (int k = 0; k < nlid && !bad; k++) {
             int f = lids[3 * k], g = lids[3 * k + 1], shuts = lids[3 * k + 2];
             pt m = P(0, 0);
-            int got = shuts ? lid_eye(SB, clsB, ib + b0[g], b0[g + 1] - b0[g], SA, clsA, pmul(cf[f], -1), step, &m, wb, wa, mate)
-                            : lid_eye(SA, clsA, ia + a0[f], a0[f + 1] - a0[f], SB, clsB, cf[f], step, &m, wa, wb, mate);
+            int got = shuts ? lid_eye(SB, clsB, ib + b0[g], b0[g + 1] - b0[g], SA, clsA, pmul(cf[f], -1), step, 0, &m, wb, wa, mate)
+                            : lid_eye(SA, clsA, ia + a0[f], a0[f + 1] - a0[f], SB, clsB, cf[f], step, 0, &m, wa, wb, mate);
             bad = got < 0;
             if (bad) continue;
             /* A's lid whole: with what hangs from its edge, but for the lines that hang whole under it
@@ -4047,7 +4421,7 @@ cand_done:;
             if (!got) continue;
             /* what stays with the lids (the lower lid) goes as they do */
             for (int s = 0; s < SA->nsub; s++) {
-                if (wa[s] == 4) lay_by(SA, s, SB, clsB, cf[f], 4 * step, y), wa[s] = 0;
+                if (wa[s] == 4) lay_by(SA, s, SB, clsB, cf[f], 4 * step, y, rot), wa[s] = 0;
             }
             for (int s = 0; s < SB->nsub; s++)
                 if (wb[s] == 4) wb[s] = 0;
@@ -4066,7 +4440,7 @@ cand_done:;
             for (int s = 0; s < SA->nsub; s++) {
                 if (!wa[s]) continue;
                 for (int i = SA->s0[s]; i < SA->s0[s] + SA->sn[s]; i++) {
-                    y[i] = padd(SA->p[i], m);
+                    y[i] = padd(SA->p[i], m), rot[i] = P(1, 0);
                     if (wa[s] == 2) clsA[i] = -4;
                 }
                 if (wa[s] == 2 && !shuts) dropA[s] = 2, ordB[mate[s]] = A->sp[s].shape;
@@ -4080,8 +4454,84 @@ cand_done:;
                 if (shuts) dropB[s] = 1, lkA[mate[s]] = B->sp[s].shape;
             }
         }
+        /* an eye may look aside under a lid that goes with the face, too: iris and pupil slide past the
+         * lids they touch, and the placement, which moves what touches alike, tears them, or takes the
+         * lids along. Where one move lays what is under either key's lid on the other's lines, and more of
+         * the eye than the placement does (by a tenth of it), or the placement slides a line of the lid's
+         * along the same line of the other key (by over two sample spacings, on average), the eye goes by
+         * that, and the lid and what is by it end to end on the same lines of the other key */
+        for (int k = 0; k < nstill && !bad; k++) {
+            int f = still[2 * k], g = still[2 * k + 1], got = 0, taken = 0, all = 0, one = 0, now = 0, own = 0, turn = 0;
+            double drag = 0;
+            pt m = P(0, 0), base = P(0, 0);
+            /* the lids' move: as their own lines go that are the same in both keys, end to end, or as what
+             * is round them does; and how far off that the placement has such a line, on average */
+            for (int z = a0[f]; z < a0[f + 1]; z++) {
+                int s = SA->sub[ia[z]], q = hang[s] || (z > a0[f] && SA->sub[ia[z - 1]] == s) ? -1 : same_line(SA, s, SB, clsB, cf[f], h, &turn);
+                double off = 0;
+                for (int i = 0; i < SA->sn[s] && q >= 0; i++) {
+                    pt at = laid_on(SA, s, SB, q, turn, i);
+                    base = padd(base, psub(at, SA->p[SA->s0[s] + i])), own++, off += sqrt(pd2(at, y[SA->s0[s] + i]));
+                }
+                drag = fmax(drag, off / (SA->sn[s] + 1));
+            }
+            base = own ? pmul(base, 1.0 / own) : cf[f];
+            for (int side = 0; side < 2 && got != 1 && !bad; side++) {
+                got = side ? lid_eye(SB, clsB, ib + b0[g], b0[g + 1] - b0[g], SA, clsA, pmul(base, -1), step, 1, &m, wb, wa, mate)
+                           : lid_eye(SA, clsA, ia + a0[f], a0[f + 1] - a0[f], SB, clsB, base, step, 1, &m, wa, wb, mate);
+                if (side) m = pmul(m, -1);
+                bad = got < 0;
+            }
+            if (got != 1 || pd2(m, base) <= 4 * step * step) continue;
+            for (int s = 0; s < SA->nsub; s++) taken |= wa[s] && goA[s];
+            for (int s = 0; s < SB->nsub; s++) taken |= wb[s] && goB[s];
+            if (taken) continue;
+            for (int pass = 0; pass < 2; pass++) /* how much of each key's eye lies on the other's, by the move and by the placement */
+                for (int s = 0; s < (pass ? SB : SA)->nsub; s++) {
+                    const sset *S = pass ? SB : SA, *O = pass ? SA : SB;
+                    const unsigned char *ws = pass ? wb : wa, *wo = pass ? wa : wb;
+                    for (int i = S->s0[s]; i < S->s0[s] + S->sn[s] && (ws[s] == 1 || ws[s] == 2); i++) {
+                        int by = 0, at = 0;
+                        for (int q = 0; q < O->nsub; q++)
+                            for (int j = O->s0[q]; j < O->s0[q] + O->sn[q] && (wo[q] == 1 || wo[q] == 2) && !(by && at); j++) {
+                                int a = pass ? j : i, b = pass ? i : j;
+                                if (pd2(padd(SA->p[a], m), SB->p[b]) <= 4 * step * step && fabs(pdot(SA->t[a], SB->t[b])) >= 0.8) by = 1;
+                                if (pd2(y[a], SB->p[b]) <= 4 * step * step && fabs(pdot(prot(SA->t[a], rot[a].x, rot[a].y), SB->t[b])) >= 0.8) at = 1;
+                            }
+                        all++, one += by, now += at;
+                    }
+                }
+            int take = 10 * (one - now) > all || drag > 2 * step;
+            if (dbg)
+                fprintf(stderr, "eye: under a lid that goes with the face (%.1f,%.1f), moved %.1f,%.1f: %d of %d on the other key's, %d as placed, and the lid %.1f off%s\n",
+                        base.x, base.y, m.x, m.y, one, all, now, drag, take ? ": one eye" : "");
+            if (!take) continue;
+            for (int s = 0; s < SA->nsub; s++) {
+                int near = wa[s] == 4;
+                if (wa[s] && !near) {
+                    goA[s] = nlid + k + 1;
+                    for (int i = SA->s0[s]; i < SA->s0[s] + SA->sn[s]; i++) y[i] = padd(SA->p[i], m), rot[i] = P(1, 0);
+                    continue;
+                }
+                /* what is by the lid within a line spacing (a lash at its end, the lid itself) and is the
+                 * same line in both keys goes with it: the placement took that along, too */
+                for (int i = SA->s0[s]; i < SA->s0[s] + SA->sn[s] && !near && clsA[i] == 0; i++)
+                    for (int z = a0[f]; z < a0[f + 1] && !near; z++) near = pd2(SA->p[i], SA->p[ia[z]]) <= h * h;
+                if (near && (wa[s] == 4 || same_line(SA, s, SB, clsB, base, 4 * step, &turn) >= 0)) lay_by(SA, s, SB, clsB, base, 4 * step, y, rot);
+            }
+            for (int s = 0; s < SB->nsub; s++)
+                if (wb[s] && wb[s] != 4) goB[s] = nlid + k + 1, moveB[s] = m;
+            for (int z = a0[f]; z < a0[f + 1]; z++) /* (an iris as heavy as its lid hangs from it) */
+                if (!goA[SA->sub[ia[z]]]) stA[ia[z]] = nlid + k + 1;
+            for (int z = b0[g]; z < b0[g + 1]; z++)
+                if (!goB[SB->sub[ib[z]]]) stB[ib[z]] = nlid + k + 1;
+            *neye = nlid + k + 1;
+        }
         free(wa), free(wb), free(mate);
         if (bad) goto done;
+        /* and its lines pair with its own alone */
+        for (int i = 0; i < SA->n && *neye; i++) SA->bar[i] |= goA[SA->sub[i]] > nlid ? IB_EYE : IB_REST;
+        for (int j = 0; j < SB->n && *neye; j++) SB->bar[j] |= goB[SB->sub[j]] > nlid ? IB_REST : IB_EYE;
     }
     rc = 0;
 done:
@@ -5204,6 +5654,8 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     unsigned char *eyA = NULL, *eyB = NULL, *fla = NULL, *flb = NULL;
     pt *lpb = NULL, *moveB = NULL;
     int *lsh = NULL, *gcl = NULL, *ordB = NULL, *lkA = NULL, *to = NULL, *fr = NULL, *at = NULL, *trA = NULL, *rev = NULL, *goA = NULL, *goB = NULL;
+    int *stA = NULL, *stB = NULL, neye = 0; /* the lids that stay over an eye that looks aside: per sample, the eye */
+    lidcurve *lc = NULL;                    /* their curves, by eye and key */
     grid gb, gy;
     memset(&gb, 0, sizeof gb);
     memset(&gy, 0, sizeof gy);
@@ -5235,6 +5687,8 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     fla = calloc((size_t)SA.nsub + 1, 1), flb = calloc((size_t)SB.nsub + 1, 1);
     to = malloc(sizeof(int) * (size_t)(SA.n + 1)), fr = malloc(sizeof(int) * (size_t)(SB.n + 1));
     at = malloc(sizeof(int) * (size_t)(SA.n + 1));
+    stA = calloc((size_t)SA.n + 1, sizeof(int)), stB = calloc((size_t)SB.n + 1, sizeof(int));
+    if (!stA || !stB) goto done;
     if (!y || !rot || !snap || !clsA || !clsB || !cov || !mt || !yb || !lpb || !lsh || !gcl || !lsub || !dropA || !dropB) goto done;
     if (!moveB || !eyA || !eyB || !goA || !goB || !ordB || !lkA || !fla || !flb || !to || !fr || !at || !trA || !rev) goto done;
     for (int s = 0; s < SB.nsub; s++) ordB[s] = -1;
@@ -5264,7 +5718,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     if (SA.n && SB.n && vote_field(&SA, &SB, &gb, clsA, clsB, step, h, y, rot)) goto done;
     if (SA.n && SB.n) {
         if (partners(&SA, &SB, &gb, clsA, clsB, y, rot, step, h, to, fr)) goto done;
-        if (lid_pairs(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, to, fr, lpb, lsh, lsub, cov, dropA, ordB, lkA, dropB, moveB, eyA, eyB, goA, goB)) goto done;
+        if (lid_pairs(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, rot, to, fr, lpb, lsh, lsub, cov, dropA, ordB, lkA, dropB, moveB, eyA, eyB, goA, goB, stA, stB, &neye)) goto done;
         if (cut_lines(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, &gb, cov, dropA, dropB, ordB, lkA, goA, goB)) goto done;
     }
     /* the tones under the lines pair with nothing: they are in-betweened whole, as areas
@@ -5594,7 +6048,14 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         if (bad) goto done;
     }
     /* a line of B drawn on past its partner's end: the run spread out to the end (stretch_ends) */
-    if (stretch_ends(&SA, &SB, clsA, clsB, rot, lsub, dropA, cov, step, snap, mt)) goto done;
+    unsigned char *stay = dropA;
+    if (neye) { /* (but for an eye under a lid that stays: there the rest is behind the lid) */
+        if (!(stay = malloc((size_t)SA.nsub + 1))) goto done;
+        for (int s = 0; s < SA.nsub; s++) stay[s] = dropA[s] || (goA[s] && !lsub[s]);
+    }
+    int failed = stretch_ends(&SA, &SB, clsA, clsB, rot, lsub, stay, cov, step, snap, mt);
+    if (stay != dropA) free(stay);
+    if (failed) goto done;
     /* a line's end that turns over between the keys drawn anew, not swung round (unflip_runs);
      * the rest of each line it cut laid along its partner again */
     {
@@ -5709,6 +6170,24 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             yb[j] = psub(SB.p[j], psub(y[i], SA.p[i]));
         }
     }
+    /* the lids that stay over an eye that looks aside, where they are paired along three quarters */
+    if (neye) {
+        int *ix = malloc(sizeof(int) * (size_t)(SA.n + SB.n + 1)), bad = !ix || !(lc = calloc(2 * (size_t)neye + 2, sizeof(lidcurve)));
+        for (int e = 1; e <= neye && !bad; e++) {
+            int n = 0, on = 0;
+            for (int i = 0; i < SA.n; i++)
+                if (stA[i] == e) ix[n++] = i, on += mt[i];
+            if (4 * on < 3 * n || !n) continue;
+            bad = lid_curve(SA.p, ix, n, step, &lc[2 * e]);
+            n = 0;
+            for (int j = 0; j < SB.n; j++)
+                if (stB[j] == e) ix[n++] = j;
+            bad |= n && lid_curve(SB.p, ix, n, step, &lc[2 * e + 1]);
+            if (!lc[2 * e].n || !lc[2 * e + 1].n) lc[2 * e].n = lc[2 * e + 1].n = 0;
+        }
+        free(ix);
+        if (bad) goto done;
+    }
     /* A's lines: pairs, or lines only A has */
     for (int s = 0; s < SA.nsub; s++) {
         int cnt = SA.sn[s], o = SA.s0[s];
@@ -5781,12 +6260,21 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             t->t0 = cnt - 1;
             continue;
         }
+        const lidcurve *lo = lc && goA[s] && lc[2 * goA[s]].n && !A->sh[q->shape].fill ? &lc[2 * goA[s]] : NULL;
         if (!line_pairs(nm, cnt)) {
             t->kind = TK_VANISH, t->lk = lkA[s];
             for (int k = 0; k < cnt; k++) t->pb[k] = y[o + k];
+            if (lo && under_alone(t, t->pa, lo, t->pb, lo + 1, 1) < 0) goto done;
             continue;
         }
         t->kind = TK_PAIR;
+        for (int k = 0; k < cnt && !t->edge && lc && !q->closed; k++) {
+            int e = stA[o + k];
+            if (!e || !lc[2 * e].n) continue;
+            if (!(t->edge = calloc((size_t)cnt + 1, 1))) goto done;
+            t->over = e;
+            for (int i = k; i < cnt; i++) t->edge[i] = stA[o + i] == e;
+        }
         if (!q->closed) trA[s] = tv->n;
         /* the B shape most of the samples landed on */
         int bestsh = -1, bestc = 0;
@@ -5799,6 +6287,16 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             if (bestc * 2 > nm) break;
         }
         t->sb = bestsh;
+        if (lo && !B->sh[bestsh].fill) {
+            int z = 0;
+            while (z < SB.nsub && goB[z] != goA[s]) z++;
+            z = z < SB.nsub ? under_lid(t, B, &SA, s, &SB, snap, mt, cov, moveB[z], lo, lo + 1, step, h) : 0;
+            if (z < 0) goto done;
+            if (z) {
+                trA[s] = 0;
+                continue;
+            }
+        }
         for (int k = 0; k < cnt; k++) t->pb[k] = mt[o + k] ? SB.p[snap[o + k]] : y[o + k];
         /* snapped points jitter between neighbours: smooth them along the line, but not across where it
          * parts */
@@ -5868,6 +6366,11 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         }
         if (track_looks(t, B, at, (int)ceil(h / step))) goto done;
     }
+    /* what of an eye's outline runs along a lid that stays over it is the lid's */
+    for (int j = 0; j < SB.n && lc; j++) {
+        int e = goB[SB.sub[j]];
+        if (e && lc[2 * e].n && SB.closed[SB.sub[j]] && !B->sh[B->sp[SB.sub[j]].shape].fill && lid_along(&lc[2 * e + 1], SB.p[j], SB.t[j])) cov[j] = 1;
+    }
     /* B's lines (or parts) that no line of A reached: lines only B has. rev: a sample of A that leads
      * to each of B's */
     for (int j = 0; j < SB.n; j++) rev[j] = -1;
@@ -5894,6 +6397,10 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
             t->sb = q->shape, t->eye = goB[s];
             t->ord = t->lk = ordB[s];
             for (int k = 0; k < cnt; k++) t->pb[k] = SB.p[o + k], t->pa[k] = yb[o + k];
+            if (lc && t->eye && lc[2 * t->eye].n && !B->sh[q->shape].fill) {
+                for (int k = 0; k < cnt; k++) t->pa[k] = psub(SB.p[o + k], moveB[s]);
+                if (under_alone(t, t->pb, &lc[2 * t->eye + 1], t->pa, &lc[2 * t->eye], 2) < 0) goto done;
+            }
             continue;
         }
         if (nc == cnt) continue;
@@ -5940,6 +6447,8 @@ done:
     grid_free(&gb), grid_free(&gy);
     free(y), free(yb), free(rot), free(snap), free(clsA), free(clsB), free(cov), free(mt);
     free(lpb), free(lsh), free(gcl), free(lsub), free(dropA), free(dropB), free(eyA), free(eyB), free(goA), free(goB), free(moveB), free(ordB), free(lkA);
+    for (int e = 0; lc && e < 2 * neye + 2; e++) free(lc[e].low);
+    free(lc), free(stA), free(stB);
     free(fla), free(flb), free(to), free(fr), free(at), free(trA), free(rev);
     return rc;
 }
@@ -6029,7 +6538,7 @@ static int reshift_closed(trackv *tv, double h) {
     if (!amb) return -1;
     for (int k = 0; k < nt; k++) {
         track *t = &tv->t[k];
-        if (t->kind != TK_PAIR || !t->closed || t->n < 8) continue;
+        if (t->kind != TK_PAIR || !t->closed || t->n < 8 || t->who) continue;
         int m = t->n, stride = m > 256 ? m / 256 : 1;
         pt ca = P(0, 0), cb = P(0, 0);
         for (int i = 0; i < m; i++) ca = padd(ca, t->pa[i]), cb = padd(cb, t->pb[i]);
@@ -7218,6 +7727,10 @@ typedef struct {
     double *alu, *ala, *aln;
     unsigned char *alt, *alon;
     pt *ald;
+    /* the lids that stay over an eye that looks aside: their curves in a drawing, by eye (lid_curves) */
+    int neye, *lix;
+    lidcurve *lc;
+    uint8_t *cvis; /* what they leave of a line (scratch) */
 } gap;
 
 static void gap_free(gap *g) {
@@ -7231,6 +7744,8 @@ static void gap_free(gap *g) {
     free(g->jn), free(g->pos), free(g->arc), free(g->pos0), free(g->lo), free(g->hi), free(g->drawn);
     free(g->jc), free(g->jc0), free(g->jcl), free(g->jcp), free(g->jd), free(g->jf), free(g->jw), free(g->jl), free(g->jm);
     free(g->als), free(g->alj), free(g->alu), free(g->ala), free(g->aln), free(g->alt), free(g->alon), free(g->ald);
+    for (int e = 0; g->lc && e <= g->neye; e++) free(g->lc[e].low);
+    free(g->lc), free(g->lix), free(g->cvis);
     memset(g, 0, sizeof *g);
 }
 
@@ -7327,8 +7842,8 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
         free(key);
         g->sub = malloc(sizeof(pt) * (size_t)(maxn + 3));
         g->pin = malloc((size_t)maxn + 3);
-        g->vis = malloc((size_t)maxn + 3);
-        if (!g->sub || !g->pin || !g->vis) goto done;
+        g->vis = malloc((size_t)maxn + 3), g->cvis = malloc((size_t)maxn + 3);
+        if (!g->sub || !g->pin || !g->vis || !g->cvis) goto done;
     }
     if (tone_build(g)) goto done;
     if (junctions_build(g, o->arcs)) goto done;
@@ -8570,7 +9085,9 @@ static int junctions_build(gap *g, int arcs) {
     for (int k = 0; k < nt; k++) g->pos0[k] = tot, tot += g->tv.t[k].n;
     g->pos = malloc(sizeof(pt) * (size_t)(tot + 1));
     g->arc = malloc(sizeof(double) * 3 * (size_t)(tot + 1));
-    if (!g->pos || !g->arc || along_build(g, tot)) goto done;
+    for (int k = 0; k < nt; k++) g->neye = g->tv.t[k].over > g->neye ? g->tv.t[k].over : g->neye;
+    g->lix = malloc(sizeof(int) * (size_t)(tot + 1)), g->lc = calloc((size_t)g->neye + 1, sizeof(lidcurve));
+    if (!g->pos || !g->arc || !g->lix || !g->lc || along_build(g, tot)) goto done;
     for (int key = 0; key < 2; key++) {
         for (int k = 0; k < nt; k++) { /* each line's bounds in the key */
             const track *s = &g->tv.t[k];
@@ -8590,6 +9107,7 @@ static int junctions_build(gap *g, int arcs) {
             if (t->closed || t->lid || (t->ring && key == 0) || !line_in_key(g, t, key, &lo, &hi, &wt)) continue; /* a ring has no ends */
             const pt *q = key ? t->pb : t->pa;
             for (int e = 0; e < 2; e++) {
+                if (t->who && t->who[e ? hi : lo]) continue; /* (a lid cuts it) */
                 pt E = q[e ? hi : lo];
                 double bd = 1e300;
                 int bs = -1, bj = 0;
@@ -8798,6 +9316,19 @@ static void keep_junctions(gap *g, double uc) {
     }
 }
 
+/* the lids that stay over an eye that looks aside, where they are in the drawing */
+static int lid_curves(gap *g) {
+    for (int e = 1; e <= g->neye; e++) {
+        int n = 0;
+        for (int k = 0; k < g->tv.n; k++)
+            for (int i = 0; i < g->tv.t[k].n && g->tv.t[k].over == e; i++)
+                if (g->tv.t[k].edge[i]) g->lix[n++] = g->pos0[k] + i;
+        free(g->lc[e].low);
+        if (lid_curve(g->pos, g->lix, n, g->step, &g->lc[e])) return -1;
+    }
+    return 0;
+}
+
 /* the in-between at u as SVG text */
 static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const char *note, size_t *len) {
     motion_eval(&g->M, u, arcs, shift);
@@ -8834,9 +9365,10 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         /* a line or a tone only one key has is in the drawings of its half of the move, whole,
          * as the in-betweener draws it (never drawn on, never faded); where a lid sweeps over it,
          * it shows as the lid uncovers it (or until the lid covers it). A tone shows whole, while
-         * most of its outline is uncovered. */
-        if (t->kind != TK_PAIR && !t->rv && reveal_times(g, t)) continue;
-        int nv = t->kind == TK_PAIR ? n : one_key_visible(t, uc, g->vis);
+         * most of its outline is uncovered. (What a lid that stays leaves of an eye's line is known
+         * once all are placed: under_visible.) */
+        if (t->kind != TK_PAIR && !t->who && !t->rv && reveal_times(g, t)) continue;
+        int nv = t->kind == TK_PAIR || t->who ? n : one_key_visible(t, uc, g->vis);
         if (!nv) continue;
         g->drawn[k] = (unsigned char)(nv < n ? 2 : 1);
         g->lo[k] = 0, g->hi[k] = n - 1;
@@ -8845,14 +9377,19 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
     }
     along_hold(g);
     keep_junctions(g, uc);
+    if (lid_curves(g)) {
+        free(sb.p);
+        return NULL;
+    }
     for (int oi = 0; oi < g->tv.n; oi++) {
         const track *t = &g->tv.t[g->order[oi]];
         int n = t->n;
         if (!g->drawn[g->order[oi]]) continue;
         const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sbs = t->sb >= 0 ? &B->sh[t->sb] : NULL;
         const b1u_svg_shape *base = sa ? sa : sbs;
-        int nv = t->kind == TK_PAIR ? n : one_key_visible(t, uc, g->vis);
         const pt *q = g->pos + g->pos0[g->order[oi]];
+        int nv = t->who ? under_visible(t, q, &g->lc[t->eye], uc, g->cvis) : t->kind == TK_PAIR ? n : one_key_visible(t, uc, g->vis);
+        for (int i = 0; i < n && t->who; i++) g->vis[i] = g->cvis[i];
         /* the paint, blended between the keys */
         double fc[4] = {0, 0, 0, 0}, scl[4] = {0, 0, 0, 0}, sw = 0;
         int fill = base->fill && t->closed, stroke = base->stroke != 0;
@@ -8878,7 +9415,7 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
             if (looks && ps) { /* the next look: the samples that turn to it */
                 int r = t->sk[at] < 0 ? ~t->sk[at] : t->sk[at];
                 const b1u_svg_shape *bs = &B->sh[r];
-                for (int i = lo; i <= hi; i++) g->vis[i - lo] = t->sk[i] == r || (t->sk[i] == ~r && uc < 0.5);
+                for (int i = lo; i <= hi; i++) g->vis[i - lo] = (t->sk[i] == r || (t->sk[i] == ~r && uc < 0.5)) && (!t->who || g->cvis[i]);
                 for (int seen = 1; seen && at <= hi;) {
                     seen = 0;
                     if (++at <= hi)
@@ -8891,7 +9428,7 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
             size_t mark = sb.n;
             if (looks && ps)
                 put_visible(g, &sb, q + lo, hi - lo + 1, wh, 0, tol);
-            else if (t->kind == TK_PAIR && !wh) /* the ends one key has: in that key's half, whole */
+            else if (t->kind == TK_PAIR && !wh && !t->who) /* the ends one key has: in that key's half, whole */
                 put_range(g, &sb, q, n, lo, hi, tol);
             else if (nv < n) /* the runs a lid has uncovered */
                 put_visible(g, &sb, q, n, t->closed, split && part == 0, tol);

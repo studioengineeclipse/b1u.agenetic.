@@ -4940,11 +4940,14 @@ static void ib_move_free(char **f, int n) {
  * open) and a crease over it, at 124 always; under it the iris and the pupil, look to the right of
  * the eye's middle, what the lid covers of them cut off along it. how 0: the iris outlined, along the
  * lid too where it is cut; 1: outlined in a wider, darker stroke that stops at the lid (whole where
- * it is not cut); 2: a tone, with no outline; 3: as 0, wide and dark */
+ * it is not cut); 2: a tone, with no outline; 3: as 0, wide and dark; 4 more: the pupil cut off along
+ * the lid as well */
 static char *ib_lid_key(double apex, int how, double look) {
     size_t cap = 64000, L = 0;
     char *o = malloc(cap);
     double xy[2 * 64], cut[2 * 128];
+    int low = how >= 4;
+    how &= 3;
     ib_page(o, cap, &L);
     ib_face(o, cap, &L);
     for (int e = 0; e < 2; e++) {
@@ -4960,7 +4963,8 @@ static char *ib_lid_key(double apex, int how, double look) {
         } else
             ib_poly(o, cap, &L, cut, n, 1, how == 2 ? "fill=\"#b9bfe4\"" : how == 3 || how == 1 ? "fill=\"none\" stroke=\"#3a3840\" stroke-width=\"2.3\"" : "fill=\"none\" stroke=\"#6a6870\" stroke-width=\"1.5\"");
         for (int i = 0; i < 20; i++) xy[2 * i] = ix + 4 * cos(i * M_PI / 10), xy[2 * i + 1] = 147 + 5 * sin(i * M_PI / 10);
-        ib_poly(o, cap, &L, xy, 20, 1, "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"");
+        n = low ? ib_clip_below(xy, 20, cx, apex, cut) : 20;
+        ib_poly(o, cap, &L, low ? cut : xy, n, 1, "fill=\"#202024\" stroke=\"#202024\" stroke-width=\"1\"");
         for (int i = 0; i < 25; i++) xy[2 * i] = cx - 24 + 2.0 * i, xy[2 * i + 1] = ib_lid_y(cx, apex, xy[2 * i]);
         ib_poly(o, cap, &L, xy, 25, 0, "fill=\"none\" stroke=\"#2a2930\" stroke-width=\"3\"");
         double lash[4] = {cx + 24 * side, 150, cx + 32 * side, 142};
@@ -6281,6 +6285,46 @@ static void test_inbetween_moves(void) {
             int got = ok && ib_look_at(f[shuts ? 9 : 1], 155 + look + (look < 0 ? 9 : -9), 148, 2, &w, &g);
             CHECK(got && fabs(w - wt) < 0.1 && fabs(g - sh) < 6, "and by the half-open key it is drawn nearly as that key has it: %.2f wide, shade %.0f (%.2f, %.0f)", w, g, wt, sh);
         }
+        ib_move_free(f, 10);
+        free(ka), free(kb);
+    }
+    /* and eyes that look aside under a lid that stays where it is: the iris slides under it, whole, cut
+     * where the lid is in each drawing; lid, lash and lower lid hold still. Iris and pupil were torn from
+     * the lids they touch and from each other, or took the lid along */
+    for (int c = 0; c < 18; c++) {
+        static const struct {
+            const char *what;
+            double lid;
+            int how;
+            double look;
+        } gl[9] = {{"an iris outlined, under an open lid", 130, 0, 7},
+                   {"one in a dark ring, as far aside as it goes", 130, 1, 10},
+                   {"one that is a tone", 130, 2, 7},
+                   {"an iris outlined, under a lid half open", 141, 0, 7},
+                   {"one in a dark ring that stops at the lid", 141, 1, 7},
+                   {"one as far aside as it goes", 141, 1, 10},
+                   {"one that is a tone", 141, 2, 7},
+                   {"an iris and a pupil, both cut by the lid", 145, 5, 7},
+                   {"an iris outlined, a little aside", 137, 0, 4}};
+        static const double eyes[2][4] = {{122, 122, 188, 166}, {212, 122, 278, 166}};
+        int k = c / 2, worst_n = 0;
+        double look = c % 2 ? -gl[k].look : gl[k].look, worst = 0, at[2] = {0, 0}, wu = 0;
+        char *ka = ib_lid_key(gl[k].lid, gl[k].how, -look), *kb = ib_lid_key(gl[k].lid, gl[k].how, look);
+        int ok = ib_move(ka, kb, 10, f, &st, err, sizeof err);
+        for (int i = 1; i < 10 && ok; i += 4) {
+            double u = i / 10.0;
+            char *want = ib_lid_key(gl[k].lid, gl[k].how, look * (2 * u - 1));
+            for (int e = 0; e < 2; e++) {
+                double p[2] = {0, 0}, q[2] = {0, 0}, off = ib_stray(f[i], want, eyes[e], p), miss = ib_stray(want, f[i], eyes[e], q);
+                int n = ib_unlike(f[i], want, eyes[e]) + ib_unlike(want, f[i], eyes[e]);
+                if (fmax(off, miss) > worst) worst = fmax(off, miss), at[0] = off > miss ? p[0] : q[0], at[1] = off > miss ? p[1] : q[1], wu = u;
+                if (n > worst_n) worst_n = n;
+            }
+            free(want);
+        }
+        CHECK(ok && !st.vanishing && !st.appearing && worst < 1.5 && worst_n < 5,
+              "%s, that looks %s under it: a line %.2f off the one an eye has there at worst (at u = %.1f, near %.0f, %.0f), %d pixels unlike it (%d lines in one key alone) %s", gl[k].what,
+              look > 0 ? "right" : "left", worst, wu, at[0], at[1], worst_n, st.vanishing + st.appearing, err);
         ib_move_free(f, 10);
         free(ka), free(kb);
     }
