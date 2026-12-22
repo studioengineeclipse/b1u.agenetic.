@@ -332,21 +332,29 @@ touch (610).
 
 **Eyes that open and shut.** A lid is drawn heavier than the lines round it. A line is
 heavy if it is at least a fifth wider than the drawing's median line width and darker by
-at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy pieces that touch are taken as one. Where
+at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy pieces that touch are taken as one.
+A heavy feature can be more than its lid: the animator may draw the top of the iris heavy under
+the lid, or run the lid's end on down and back round the iris. The lid is the feature's upper
+edge: each point no more than three sample spacings under the feature's top, the top taken
+within two spacings either way along it, over the feature's other lines there. The stretch of a
+point's own line through that window is not over it, so the steep ends of a lid that arches
+down to the corners are lid too. What hangs under the edge belongs to the eye under the lid. Where
 one key has an eye shut (a heavy line curving down between the corners) and the other has it
 open (a heavy lid arching up over the iris), the two heavy lines are paired along the eye,
 corner to corner: each point with the point as far along the other line. Before they are
 compared, the first key's line is carried by the face's own move there, the middle move of
 the light lines round it. Two heavy lines are a candidate pair when:
 
-- both are long and thin (across, their spread is at most a quarter of their spread along),
-  not rings;
+- both lids are long and thin (across, their spread is at most a quarter of their spread
+  along), not rings;
 - they lie the same way, within about 30°;
 - neither spans more than twice the other along the eye, and they overlap along it by three
   fifths of the shorter;
 - they lie near each other: within three pairing reaches (a reach is the larger of three
   line spacings and 1.2% of the drawing's diagonal), or three fifths of their span along
-  the eye if that is more.
+  the eye if that is more. Where what lies between them says they are a lid (below), up to
+  one and a quarter times their span: a head that nods as the eye shuts carries the shut
+  line further down.
 
 Of the candidates, the nearest pair is taken first, and each line is used once. A pair is a
 lid only if it opens or shuts. Its points must move against the face by half a pairing
@@ -357,14 +365,18 @@ with the face, and is paired as any other line.
 Unless what lies between the two lines says it is a lid. An eye drawn open with its lid's
 ends free (short of the lower lid) and squeezed shut low, where the lower lid is, has its
 whole lid come down, ends and all. Then the band between the two lines holds the iris in the
-open key and next to nothing in the shut one. So a pair whose ends move with it is a lid
-too when:
+open key and next to nothing in the shut one. An eye opens upward, so the open key is the one
+whose line is the upper (a line that comes down over the eye from above it, a brow lowered as
+the eye squeezes, is no lid). A pair whose ends move with it, or that lies further apart than
+three reaches, is a lid too when either:
 
 - the open key has light lines in the band (inside it, more than a sample spacing from
-  either line), at least as many samples as the lid spans in sample spacings;
-- the shut key has at most a quarter as many there;
-- the open key's line is the upper one. An eye opens upward, so a line that comes down
-  over the eye from above it (a brow lowered as the eye squeezes) is no lid.
+  either line), at least as many samples as the lid spans in sample spacings, and the shut
+  key at most a quarter as many there;
+- or the lid is at least a pairing reach long and the same holds of the lines drawn in
+  graphite alone (stroked grey, their red, green and blue within 10 of 255 of each other).
+  The open key draws its iris there in graphite. The shut key may shade the lid there, a
+  shadow's edge in colour or a highlight, but draws no graphite line.
 
 A lid rides on the face as a line only one key has does, but it blends between its own two
 keys. Each point is carried with the face from both keys and mixed by the drawing's share of
@@ -380,6 +392,14 @@ each point of it is drawn once the lid has swept past it, and not before. Beside
   one a little short of where the lid sets off is covered from the first in-between;
 - a line the lid sweeps over in less than half of it (a strand of hair whose tip reaches
   under a lid) is not uncovered piece by piece. It keeps to its half of the move, whole.
+
+What hangs under the open key's lid (the top of the iris drawn heavy, the lid's end running
+round the iris) is part of the eye under it. Shutting, the lid covers it as it comes down, as
+it covers the iris. Opening, it is uncovered with the iris, and the shut key's line folds onto
+the lid's edge alone. A lid times only its open key's lines. What the shut key draws over the
+lid (a shadow's edge, a highlight, the tips of a fringe reaching down over it) is no part of
+the open eye. The lid does not uncover it as it shuts; it comes in, or goes, at the middle
+drawing, as a line only one key has does.
 
 A fill partly uncovered is closed by a straight edge between the two points where the lid
 crosses its outline, and the corners there are kept, so the fill never rounds up over the
@@ -399,6 +419,34 @@ the lid's sweep uncovers it (opening) or covers it (shutting). It is drawn where
 was among the shapes, so the pupil stays over the iris. From the shut key to the half-open
 one, the cut iris is uncovered like any other part only the half-open key has, and its cut
 edge, which lies where the lid stops, stays under the lid until the key.
+
+On the reference blink, the near eye now shuts as a lid from key 1 to key 3 and from key 2 to
+key 3. Before, it changed at the middle drawing. Its shut line in key 3 lies 27 to 30 away,
+past three reaches, as the face nods while the eye shuts. Key 3 shades the lid in lavender:
+the band holds 54 of its light points against key 1's 61 (52 against key 2's 60), but of
+graphite 6 against key 1's 60 (none against key 2's 60). In key 2 the lid's line also runs on
+down round the iris, too thick to be a lid whole (across, its spread is over a third of its
+spread along). Half way, the lid is half way down over the iris. Two more pairs change. The
+far eye's lid in 1 to 3, found before, is now its upper edge: the five points hanging under
+it are covered as it comes down. And the mouth, open in key 5 (its outline heavy) and shut in
+key 7, closes with its upper edge coming down. On the five triplets (on twos), and between
+each pair of keys on ones:
+
+| | before | after |
+|---|---|---|
+| ink switching at the middle drawing, triplets (px) | 2,030, 2,602, 2,246, 1,532, 1,061 (9,471) | 2,002, 2,602, 2,246, 1,532, 1,021 (9,403) |
+| ink of the first key gone at the middle drawing (px) | 470, 676, 482, 378, 294 | 441, 676, 482, 378, 266 |
+| ink one frame after the first key, more than 2 px from any of its (px) | 31.1, 0, 0, 0, 0 | 0, 0, 0, 0, 0 |
+| ink one frame before the second key, more than 2 px from any of its (px) | 25.2, 40.0, 38.6, 13.3, 46.4 | 26.4, 40.0, 38.6, 13.3, 46.4 |
+| lines turning back on themselves in the in-betweens, triplets | 65, 29, 37, 34, 28 | 48, 29, 37, 34, 30 |
+| middle drawing against the animator's, F at 2 px | .516, .582, .684, .614, .868 | .510, .582, .685, .614, .869 |
+| line ends poking 1.5 or more through a line / touching one | 53 / 611 | 53 / 613 |
+| six neighbouring pairs: ink switching (px), pokes, touches, turn-backs | 7,259, 51, 606, 198 | 7,264, 51, 605, 200 |
+
+The 31 px that came in one frame after key 1 were the fringe's teeth: key 3 draws them down
+over the shut lid, and the lid uncovered them as it passed. Now they come in at the middle
+drawing. The middle drawing of 1 to 3 scores a little lower against the animator's, which
+still has the eyes open there: the animator shuts them late.
 
 **Features drawn anew.** Sometimes the animator does not move a feature from one key to the
 next but draws it anew. An eye squeezed shut in one key (a short heavy lid, the iris peeking
@@ -1203,10 +1251,16 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   and the five in-betweens cross 149 times, against 144, where the cut iris meets the lid.
   The far eye is not found (its shut line is one stroke with the nose beside it, and its
   open lid is heavy for 7 px), so it and the nose still cross each other on the way.
-- On the triplet before it (traced keys 1 and 3), the far eye's lid, open in the first key
-  and down in the last, is found the same way. Half way, it is half way down over the iris,
-  where the animator's middle drawing still has the eye open: the animator shuts it late.
-  That middle drawing scores .494 to .496 at 2 px, with 129 crossings, against 130.
+- On the triplet before it (traced keys 1 and 3), both eyes shut as lids. Half way they
+  are half way down over the iris, where the animator's middle drawing still has them open:
+  the animator shuts them late. That middle drawing scores .510 at 2 px (.516 with the near
+  eye changing at the middle drawing).
+- From key 2 to key 3, two short grey strokes, the top of the near eye's iris in key 2, pair
+  with the top of key 3's lavender shadow line on the lid, its nearest stroke, and poke up
+  over the lid for a few frames. Their true partner, key 2's own shadow, lies too far off, as
+  the face slides down the nodding head. Inside a lid's band, the open key's lines should not
+  pair with the shut key's there at all. Colour alone cannot tell them apart: the strokes'
+  colours run from grey to lavender with no gap between.
 - Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
   opens), the whole iris follows the pupil, but the field that carries the face takes part
   of that move onto the still lines beside it: the lower lid slides along itself, and its
@@ -1217,8 +1271,8 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   are of lines only one key has: carried by the lines round them, they cross the line they
   stand on a few pixels from the end that is held (3.1 at the median).
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
-  ones), 175 px over the reference clip's five triplets lies more than 2 px from any of the
-  key's, and 31 px of the frame after the first key (1 to 3) from any of that key's. The
+  ones), 165 px over the reference clip's five triplets lies more than 2 px from any of the
+  key's. The frame after the first key has none more than 2 px from that key's. The
   largest single piece is a line the second key's tracing dropped (the top of the head, 5 to 7): a
   line one key has along a stretch the other does not draw is drawn to the key.
 - A line's end drawn anew because it turns over is carried by the lines round it, as a line

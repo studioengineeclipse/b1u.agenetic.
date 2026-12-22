@@ -376,7 +376,8 @@ typedef struct {
      * of the motion near it in that key and their weights */
     int *anc;
     double *aw;
-    unsigned char lid; /* a pair of lids (an eye that opens or shuts), paired along the eye */
+    unsigned char lid; /* a pair of lids, paired along the eye: 1 an eye that shuts (the first key's
+                        * open), 2 one that opens */
     unsigned char ring; /* a closed line of the first key paired along part of its length only:
                          * opened at its stretch without a partner (the samples after t0), drawn
                          * whole and closed in the first key's half */
@@ -2467,13 +2468,79 @@ static double lid_match(const sset *SA, const sset *SB, const int *ia, int nf, c
     return sd / nf;
 }
 
+/* the samples of a drawing's graphite lines: stroked, light (not heavy), and not tinted. A line
+ * whose colour is 10/255 or more off grey is shading drawn in colour (the edge of a shadow or a
+ * highlight), and the outline of a fill drawn with no stroke is no drawn line at all. NULL when
+ * out of memory */
+static unsigned char *ink_samples(const drawing *d, const sset *S, const unsigned char *hv) {
+    unsigned char *k = calloc((size_t)S->n + 1, 1);
+    if (!k) return NULL;
+    for (int i = 0; i < S->n; i++) {
+        const b1u_svg_shape *sh = &d->sh[d->sp[S->sub[i]].shape];
+        const float *c = sh->stroke_rgba;
+        float mx = fmaxf(c[0], fmaxf(c[1], c[2])), mn = fminf(c[0], fminf(c[1], c[2]));
+        k[i] = !hv[i] && sh->stroke == 1 && mx - mn < 10.0f / 255;
+    }
+    return k;
+}
+
+/* the sample after (dir 1) or before (dir -1) the feature's k-th sample idx[k] along its
+ * subpath, as a position in idx (whose samples are in order along their subpaths), round a
+ * ring's ends; -1 past a line's end or where the next sample is not the feature's */
+static int edge_next(const sset *S, const int *idx, int n, int k, int dir) {
+    int i = idx[k], s = S->sub[i], j = i + dir;
+    if (j < S->s0[s] || j >= S->s0[s] + S->sn[s]) {
+        if (!S->closed[s] && !S->per[s]) return -1;
+        j = dir > 0 ? S->s0[s] : S->s0[s] + S->sn[s] - 1;
+    }
+    int m = k + (j - i);
+    if (m >= 0 && m < n && idx[m] == j) return m;
+    for (m = 0; m < n; m++)
+        if (idx[m] == j) return m;
+    return -1;
+}
+
+/* a heavy feature's upper edge (its samples S->p[idx[0 .. n - 1]]): up[k] is 1 for a sample no
+ * more than three sample spacings under the feature's top, the top taken within two spacings
+ * either way along the feature's axis, over the feature's other lines there: the stretch of the
+ * sample's own line through that window is not over it (a lid's end turning steeply down is its
+ * edge). The rest hang under the edge: an iris drawn heavy under its lid, or the end of a lid
+ * running on down and back round the iris */
+static void lid_edge(const sset *S, const int *idx, int n, double step, unsigned char *up) {
+    double el, *t = malloc(sizeof(double) * (size_t)(n + 1)), *sv = malloc(sizeof(double) * (size_t)(n + 1));
+    unsigned char *own = calloc((size_t)n + 1, 1);
+    if (!t || !sv || !own) {
+        memset(up, 1, (size_t)n);
+        free(t), free(sv), free(own);
+        return;
+    }
+    pt ax = lid_axis(S->p, idx, n, &el), nr = P(-ax.y, ax.x);
+    if (nr.y < 0) nr = pmul(nr, -1);
+    for (int k = 0; k < n; k++) t[k] = pdot(S->p[idx[k]], ax), sv[k] = pdot(S->p[idx[k]], nr);
+    for (int k = 0; k < n; k++) {
+        double top = sv[k];
+        own[k] = 1;
+        for (int dir = -1; dir <= 1; dir += 2)
+            for (int m = edge_next(S, idx, n, k, dir), c = 0; m >= 0 && !own[m] && fabs(t[m] - t[k]) <= 2 * step && c < n; m = edge_next(S, idx, n, m, dir), c++)
+                own[m] = 1;
+        for (int m = 0; m < n; m++) {
+            if (!own[m] && fabs(t[m] - t[k]) <= 2 * step) top = fmin(top, sv[m]);
+        }
+        memset(own, 0, (size_t)n);
+        up[k] = sv[k] <= top + 3 * step;
+    }
+    free(t), free(sv), free(own);
+}
+
 /* what lies between two heavy lines paired corner to corner (A's carried by cf; ax the common
  * axis, ctB B's centre): the light samples of each key (A's carried by cf too) strictly inside
- * the band the lid sweeps, more than a spacing from both lines, binned along the axis. An eye
- * that opens has its iris there in the open key and nothing in the shut one. */
-static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, const unsigned char *hvb, const int *ia, int nf, const int *ib, int b0,
-                     int b1, pt cf, pt ctB, pt ax, double step, int *nA, int *nB) {
-    *nA = *nB = 0;
+ * the band the lid sweeps, more than a spacing from both lines, binned along the axis, in *nA and
+ * *nB, and how many of those are graphite (inka, inkb: ink_samples) in *kA and *kB. An eye that
+ * opens has its iris there in the open key and nothing in the shut one. */
+static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, const unsigned char *hvb, const unsigned char *inka,
+                     const unsigned char *inkb, const int *ia, int nf, const int *ib, int b0, int b1, pt cf, pt ctB, pt ax, double step, int *nA,
+                     int *nB, int *kA, int *kB) {
+    *nA = *nB = *kA = *kB = 0;
     pt nr = P(-ax.y, ax.x);
     double t0 = 1e300, t1 = -1e300, u0 = 1e300, u1 = -1e300;
     for (int k = 0; k < nf; k++) {
@@ -2509,7 +2576,7 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
     }
     for (int pass = 0; pass < 2; pass++) {
         const sset *S = pass ? SB : SA;
-        const unsigned char *hv = pass ? hvb : hva;
+        const unsigned char *hv = pass ? hvb : hva, *ink = pass ? inkb : inka;
         pt off = pass ? P(0, 0) : cf;
         for (int i = 0; i < S->n; i++) {
             if (hv[i]) continue;
@@ -2520,7 +2587,10 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
             if (q >= nb) q = nb - 1;
             if (!ca[q] || !cb[q]) continue;
             double s = pdot(v, nr), a = sa[q] / ca[q], b = sb[q] / cb[q];
-            if (s > fmin(a, b) + step && s < fmax(a, b) - step) (pass ? (*nB)++ : (*nA)++);
+            if (s > fmin(a, b) + step && s < fmax(a, b) - step) {
+                (pass ? (*nB)++ : (*nA)++);
+                if (ink[i]) (pass ? (*kB)++ : (*kA)++);
+            }
         }
     }
     free(sa);
@@ -2530,7 +2600,9 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
  * of its lines), and a shut eye as one heavy line; between the keys the lid comes down over the
  * eye, flattening, and the shut line is where it ends. Heavy subpaths within 2.5 spacings of each
  * other are one line (a lid the tracer broke in three is one lid), carried by the median of the
- * field over the light strokes round it. A heavy line of A and one of B can pair when each is long
+ * field over the light strokes round it. The lid is the line's upper edge (lid_edge); what hangs
+ * under it (an iris drawn heavy, the lid's end running down round the iris) is the eye under the
+ * lid, and the tests below take the edges. A heavy line of A and one of B can pair when each is long
  * and thin (a lid, not a hook: across it, a quarter of the second moment along it at most), they
  * run the same way (axes within about 30 degrees), are within twice each other's length along it
  * and overlap by three fifths of the shorter, and lie within three snapping reaches or three
@@ -2544,28 +2616,38 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
  * that opens or shuts, and is paired here along the eye. So is one whose corners moved with it
  * when what lies between the two lines says it is a lid: an eye drawn open with its lid's ends free
  * (not meeting the lower lid) and squeezed shut low, where the lower lid is, has its whole lid
- * come down. Then the band between the lines holds the iris in the open key and next to nothing in
- * the shut one (a quarter as much at most), and the open key's line is the upper one. The partners go to
- * lpb (and the B shape of each to lsh), A's subpaths are marked in lsub, B's samples reached are
+ * come down. The open key is the one whose line is the upper (an eye opens upward). Then the band
+ * between the lines holds the iris in the open key and next to nothing in the shut one (a quarter
+ * as much at most); or, in a lid at least a snapping reach long, the open key's band holds its
+ * iris in graphite and the shut key's no graphite line (a quarter as many samples at most): the
+ * shut key may shade the lid there (the outline of a fill, the edge of a shadow drawn in colour),
+ * which is no drawn line. Such a pair may lie past the reach, up to 1.25 times the lid's span
+ * apart: a head that nods as the eye shuts carries the shut line further than the face's move
+ * round it says. The partners go to lpb (and the B shape of each to lsh), A's subpaths are marked
+ * in lsub (1 when the lid shuts, A the open key; 2 when it opens), B's samples reached are
  * covered, and neither line is snapped by the general pairing: their classes are set apart (-2
- * for A's, -3 for B's). Returns -1 when out of memory. */
+ * for A's, -3 for B's). B's line is its edge. A's is the whole feature; when the lid shuts, what
+ * hangs under A's edge is marked (lsh -1), the eye the lid covers as it comes down, and when it
+ * opens A's is the shut eye, which folds onto B's lid whole (a shut line drawn round, its lower
+ * stroke under the upper). Returns -1 when out of memory. */
 static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const sset *SB, int *clsA, int *clsB, double step, double h,
                      double rsnap, const pt *y, pt *lpb, int *lsh, unsigned char *lsub, unsigned char *cov) {
     int rc = -1;
     int dbg = getenv("B1U_IB_LID") != NULL;
-    unsigned char *hva = heavy_samples(A, SA), *hvb = heavy_samples(B, SB);
+    unsigned char *hva = heavy_samples(A, SA), *hvb = heavy_samples(B, SB), *inka = NULL, *inkb = NULL;
     int *fa = malloc(sizeof(int) * (size_t)(SA->n + 1)), *fb = malloc(sizeof(int) * (size_t)(SB->n + 1));
     int *ia = malloc(sizeof(int) * (size_t)(SA->n + 1)), *ib = malloc(sizeof(int) * (size_t)(SB->n + 1));
     int *ra = malloc(sizeof(int) * (size_t)(SA->nsub + 1)), *rb = malloc(sizeof(int) * (size_t)(SB->nsub + 1));
     double *dx = malloc(sizeof(double) * (size_t)(SA->n + SB->n + 1)), *dy = malloc(sizeof(double) * (size_t)(SA->n + SB->n + 1));
     double *sg = malloc(sizeof(double) * (size_t)(SB->n + 1));
     pt *cf = malloc(sizeof(pt) * (size_t)(SA->nsub + 1));
-    int *a0 = NULL, *b0 = NULL;
-    unsigned char *okf = NULL, *badA = NULL, *badB = NULL;
+    int *a0 = NULL, *b0 = NULL, *iaw = NULL, *a0w = NULL;
+    unsigned char *okf = NULL, *badA = NULL, *badB = NULL, *edA = NULL;
     pt *axA = NULL, *axB = NULL, *ctA = NULL, *ctB = NULL;
     double *elA = NULL, *elB = NULL;
     if (!hva || !hvb || !fa || !fb || !ia || !ib || !ra || !rb || !dx || !dy || !sg || !cf) goto done;
     if (heavy_features(SA, hva, step, fa) || heavy_features(SB, hvb, step, fb)) goto done;
+    if (!(inka = ink_samples(A, SA, hva)) || !(inkb = ink_samples(B, SB, hvb))) goto done;
     /* a feature with a closed line in it (a ring) is no lid */
     badA = calloc((size_t)SA->nsub + 1, 1), badB = calloc((size_t)SB->nsub + 1, 1);
     if (!badA || !badB) goto done;
@@ -2612,6 +2694,33 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
             if (fb[i] >= 0) ib[fill[rb[fb[i]]]++] = i;
         free(fill);
     }
+    /* each feature cut down to its upper edge, the lid (A's whole features kept in iaw, a0w; edA
+     * marks A's samples on the edge) */
+    iaw = malloc(sizeof(int) * (size_t)(SA->n + 1)), a0w = malloc(sizeof(int) * (size_t)(nfa + 1));
+    edA = calloc((size_t)SA->n + 1, 1);
+    {
+        unsigned char *up = malloc((size_t)(SA->n > SB->n ? SA->n : SB->n) + 1);
+        if (!iaw || !a0w || !edA || !up) {
+            free(up);
+            goto done;
+        }
+        memcpy(iaw, ia, sizeof(int) * (size_t)a0[nfa]), memcpy(a0w, a0, sizeof(int) * (size_t)(nfa + 1));
+        for (int side = 0; side < 2; side++) {
+            const sset *S = side ? SB : SA;
+            int *ix = side ? ib : ia, *x0 = side ? b0 : a0, nx = side ? nfb : nfa, w = 0;
+            for (int f = 0, s0 = 0; f < nx; f++) {
+                int s1 = x0[f + 1];
+                lid_edge(S, ix + s0, s1 - s0, step, up);
+                x0[f] = w;
+                for (int k = s0; k < s1; k++)
+                    if (up[k - s0]) ix[w++] = ix[k];
+                s0 = s1;
+            }
+            x0[nx] = w;
+        }
+        for (int k = 0; k < a0[nfa]; k++) edA[ia[k]] = 1;
+        free(up);
+    }
     /* each feature of A carried by the median of the field over the light strokes round it */
     for (int f = 0; f < nfa; f++) {
         double cx = 0, cy = 0, rr = 0;
@@ -2643,6 +2752,7 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
     int nc = 0, capc = 0;
     double *cd = NULL, *cc = NULL;
     int *cfg = NULL;
+    unsigned char *cop = NULL;
     for (int f = 0; f < nfa; f++) {
         if (!okf[f] || elA[f] > 0.25) continue;
         int nf = a0[f + 1] - a0[f];
@@ -2656,11 +2766,32 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
                                   NULL, NULL, NULL, NULL, NULL, &lid_span, &lid_span_max, &lid_corner);
             if (sd < 0 || lid_span_max > 2 * lid_span) continue;
             double rh = fmax(3 * rsnap, 0.6 * lid_span);
-            int bandA = 0, bandB = 0;
-            if (lid_corner > 0.5 || dbg)
-                lid_band(SA, SB, hva, hvb, ia + a0[f], nf, ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], step, &bandA, &bandB);
-            if (dbg) fprintf(stderr, "lid: candidate A %d B %d: dist %.1f (reach %.1f) cos %.2f corners %.2f band A %d B %d (span %.1f, step %.2f)\n", f, g, sd, rh, c, lid_corner, bandA, bandB, lid_span, step);
-            if (sd >= rh) continue;
+            /* an eye opens upward: the open key's lid (the one with the iris under it) lies above the
+             * shut line on the page. A line that moved down onto the other key's (a brow that lowers over
+             * the eye) is no lid */
+            double ya = 0, yb = 0;
+            for (int k = a0[f]; k < a0[f + 1]; k++) ya += SA->p[ia[k]].y + cf[f].y;
+            for (int k = b0[g]; k < b0[g + 1]; k++) yb += SB->p[ib[k]].y;
+            ya /= nf, yb /= ng;
+            int opA = ya < yb;
+            /* an eye drawn open with its lid's ends free (not meeting the lower lid at the corners)
+             * shuts with the whole lid coming down: its corners move as far as its middle. What the lid
+             * sweeps tells it from a line that moved whole: the band between the two holds the iris in
+             * the open key and nothing in the shut one, or no drawn line in the shut one when the open
+             * key draws the iris in graphite (the shut key may shade the lid there) */
+            int bandA = 0, bandB = 0, inkA = 0, inkB = 0, bandok = 0;
+            if (lid_corner > 0.5 || sd >= rh || dbg) {
+                lid_band(SA, SB, hva, hvb, inka, inkb, ia + a0[f], nf, ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], step,
+                         &bandA, &bandB, &inkA, &inkB);
+                int bo = opA ? bandA : bandB, bs = opA ? bandB : bandA, go = opA ? inkA : inkB, gs = opA ? inkB : inkA;
+                bandok = (bo >= lid_span / step && 4 * bs <= bo) || (lid_span >= rsnap && go >= lid_span / step && 4 * gs <= go);
+            }
+            if (dbg)
+                fprintf(stderr, "lid: candidate A %d B %d: dist %.1f (reach %.1f) cos %.2f corners %.2f band A %d B %d graphite A %d B %d%s (span %.1f, step %.2f)\n",
+                        f, g, sd, rh, c, lid_corner, bandA, bandB, inkA, inkB, bandok ? ": an eye" : "", lid_span, step);
+            /* past the reach only an eye, within 1.25 times its span: a head that nods as the eye shuts
+             * carries the shut line further than the face's move round it says */
+            if (sd >= rh && !(bandok && sd < 1.25 * lid_span)) continue;
             if (nc + 1 > capc) {
                 capc = capc ? 2 * capc : 16;
                 double *nd = realloc(cd, sizeof(double) * (size_t)capc);
@@ -2672,22 +2803,12 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
                 int *ng2 = realloc(cfg, sizeof(int) * 2 * (size_t)capc);
                 if (!ng2) goto cand_fail;
                 cfg = ng2;
+                unsigned char *no = realloc(cop, (size_t)capc);
+                if (!no) goto cand_fail;
+                cop = no;
             }
-            /* an eye drawn open with its lid's ends free (not meeting the lower lid at the corners)
-             * shuts with the whole lid coming down: its corners move as far as its middle. What the lid
-             * sweeps tells it from a line that moved whole: the band between the two holds the iris in
-             * the open key and nothing in the shut one */
-            int bmax = bandA > bandB ? bandA : bandB, bmin = bandA > bandB ? bandB : bandA;
-            /* and an eye opens upward: the open key's lid (the one with the iris under it) lies above the
-             * shut line on the page. A line that moved down onto the other key's (a brow that lowers over
-             * the eye) is no lid */
-            double ya = 0, yb = 0;
-            for (int k = a0[f]; k < a0[f + 1]; k++) ya += SA->p[ia[k]].y + cf[f].y;
-            for (int k = b0[g]; k < b0[g + 1]; k++) yb += SB->p[ib[k]].y;
-            ya /= nf, yb /= ng;
-            int up = bandB > bandA ? yb < ya : ya < yb;
-            if (lid_corner > 0.5 && bmax >= lid_span / step && 4 * bmin <= bmax && up) lid_corner = 0.5;
-            cd[nc] = sd, cc[nc] = lid_corner, cfg[2 * nc] = f, cfg[2 * nc + 1] = g, nc++;
+            if (bandok && lid_corner > 0.5) lid_corner = 0.5;
+            cd[nc] = sd, cc[nc] = lid_corner, cop[nc] = (unsigned char)opA, cfg[2 * nc] = f, cfg[2 * nc + 1] = g, nc++;
         }
     }
     /* taken nearest first, each line once: the brows pair with each other before a shut eye can
@@ -2712,18 +2833,23 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
             int lid = cd[bk] >= 0.5 * rsnap && cc[bk] <= 0.5;
             if (dbg) fprintf(stderr, "lid: A feature %d (%d at %.0f,%.0f) ~ B feature %d (%d at %.0f,%.0f): dist %.1f corners %.2f carry %.1f,%.1f: %s\n", f,
                              a0[f + 1] - a0[f], SA->p[ia[a0[f]]].x, SA->p[ia[a0[f]]].y, g, b0[g + 1] - b0[g], SB->p[ib[b0[g]]].x, SB->p[ib[b0[g]]].y, cd[bk],
-                             cc[bk], cf[f].x, cf[f].y, lid ? "a lid" : cd[bk] < 0.5 * rsnap ? "moves with the face" : "moves whole, no lid");
+                             cc[bk], cf[f].x, cf[f].y, !lid ? cd[bk] < 0.5 * rsnap ? "moves with the face" : "moves whole, no lid" : cop[bk] ? "a lid that shuts" : "a lid that opens");
             if (!lid) continue;
             double c = pdot(axA[f], axB[g]);
-            lid_match(SA, SB, ia + a0[f], a0[f + 1] - a0[f], ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], axA[f], step, sg, lpb,
-                      lsh, B, clsA, lsub, cov, NULL, NULL, NULL);
+            lid_match(SA, SB, iaw + a0w[f], a0w[f + 1] - a0w[f], ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], axA[f], step, sg,
+                      lpb, lsh, B, clsA, lsub, cov, NULL, NULL, NULL);
+            for (int k = a0w[f]; k < a0w[f + 1]; k++) {
+                int i = iaw[k];
+                if (cop[bk] && !edA[i]) lsh[i] = -1; /* hangs under the lid that covers it */
+                lsub[SA->sub[i]] = cop[bk] ? 1 : 2;
+            }
         }
         free(ua), free(ub);
     }
-    free(cd), free(cc), free(cfg);
+    free(cd), free(cc), free(cfg), free(cop);
     goto cand_done;
 cand_fail:
-    free(cd), free(cc), free(cfg);
+    free(cd), free(cc), free(cfg), free(cop);
     goto done;
 cand_done:;
     /* B's covered samples are the lid's: no other line snaps to them */
@@ -2734,6 +2860,7 @@ done:
     free(hva), free(hvb), free(fa), free(fb), free(ia), free(ib), free(ra), free(rb), free(dx), free(dy), free(sg), free(cf);
     free(a0), free(b0), free(okf), free(badA), free(badB);
     free(axA), free(axB), free(ctA), free(ctB), free(elA), free(elB);
+    free(inka), free(inkb), free(iaw), free(a0w), free(edA);
     return rc;
 }
 
@@ -4193,10 +4320,41 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         t->sa = q->shape;
         for (int k = 0; k < cnt; k++) t->pa[k] = SA.p[o + k];
         if (lsub[s]) { /* a lid: its partners along the other key's lid, evened out */
+            /* what hangs under a lid that shuts (lsh -1) is a line only A has, which the lid covers as
+             * it comes down: a subpath that hangs whole (an iris drawn heavy), and a run of two samples
+             * or more at either end of an open one (the lid's end running down round the iris), drawn
+             * from the lid's sample it hangs from */
+            int hh = 0, ht = 0;
+            while (hh < cnt && lsh[o + hh] < 0) hh++;
+            if (hh == cnt) {
+                t->kind = TK_VANISH;
+                for (int k = 0; k < cnt; k++) t->pb[k] = y[o + k];
+                continue;
+            }
+            while (lsh[o + cnt - 1 - ht] < 0) ht++;
+            if (q->closed || hh < 2) hh = 0;
+            if (q->closed || ht < 2) ht = 0;
+            if (hh + ht) {
+                size_t ti = (size_t)(t - tv->t);
+                for (int side = 0; side < 2; side++) {
+                    int len = side ? ht : hh, r0 = side ? cnt - ht - 1 : 0;
+                    if (!len) continue;
+                    track *v = tv_add(tv);
+                    if (!v || track_alloc(v, len + 1)) goto done;
+                    v->kind = TK_VANISH;
+                    v->sa = q->shape;
+                    for (int k = 0; k <= len; k++) v->pa[k] = SA.p[o + r0 + k], v->pb[k] = y[o + r0 + k];
+                }
+                t = &tv->t[ti]; /* tv_add may have moved the tracks */
+                o += hh, cnt -= hh + ht;
+                memmove(t->pa, t->pa + hh, sizeof(pt) * (size_t)cnt);
+                t->n = cnt;
+            }
             t->kind = TK_PAIR;
-            t->lid = 1;
+            t->lid = lsub[s];
             int bc = 0;
             for (int k = 0; k < cnt; k++) {
+                if (lsh[o + k] < 0) continue;
                 int c = 0;
                 for (int k2 = 0; k2 < cnt; k2++) c += lsh[o + k2] == lsh[o + k];
                 if (c > bc || (c == bc && lsh[o + k] < t->sb)) bc = c, t->sb = lsh[o + k];
@@ -5679,7 +5837,8 @@ static void put_pt(sbuf *sb, pt p) {
 
 /* when each sample of a line one key has is uncovered or covered: a lid whose path between the
  * keys, seen from the line (its own carry taken off), runs over the sample at fraction v of the
- * way. A lid that opens uncovers the iris below it as it goes, and one that shuts covers it; a
+ * way. A lid that opens uncovers the iris below it as it goes, and one that shuts covers it; it
+ * times only the open key's lines (a shut key's fringe or shadow on its path is not its own); a
  * sample short of where an opening lid sets off (by a sweep, or half the lid's length when that is
  * more) was under its fold all along (the lower iris of a shut eye) and shows from the first
  * in-between, and one as far past where a shutting lid stops shows until the last. One a little
@@ -5711,7 +5870,9 @@ static int reveal_times(gap *g, track *t) {
         int found = 0, xfound = 0, sfound = 0;
         for (int k = 0; k < g->tv.n; k++) {
             const track *e = &g->tv.t[k];
-            if (e->kind != TK_PAIR || !e->lid) continue;
+            /* a lid that shuts covers what the open key (A) has under it and uncovers nothing; one
+             * that opens uncovers what B has and covers nothing */
+            if (e->kind != TK_PAIR || e->lid != (app ? 2 : 1)) continue;
             int j0 = 0, j1 = e->n - 1;
             if (!e->closed && e->t0 > e->h0) j0 = e->h0, j1 = e->t0;
             /* the lid's fold reaches half its length past where it sets off (or stops) */
