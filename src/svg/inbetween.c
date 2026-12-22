@@ -713,6 +713,7 @@ typedef struct {
     unsigned char *bar; /* a sample pairs with none of the other key's that shares a bit of it (lid_split) */
     sides *sd; /* keys in ink: what is on each sample's two sides; else NULL */
     int nsub;
+    double box[4]; /* the frame: left, top, right, bottom */
 } sset;
 
 static sides side_at(const sset *S, int i) { return S->sd ? S->sd[i] : (sides){SIDE_ANY, SIDE_ANY}; }
@@ -724,6 +725,7 @@ static void sset_free(sset *s) {
 
 static int sset_build(sset *S, const drawing *d, const unsigned char *use, double step) {
     memset(S, 0, sizeof *S);
+    for (int k = 0; k < 4; k++) S->box[k] = d->info.viewbox[k] + (k > 1 ? d->info.viewbox[k - 2] : 0);
     S->nsub = d->nsp;
     S->s0 = calloc((size_t)d->nsp + 1, sizeof(int));
     S->sn = calloc((size_t)d->nsp + 1, sizeof(int));
@@ -1423,7 +1425,8 @@ enum {
     JT_R = 16, /* the grid of moves: so many cells out each way */
     JT_NL = 2 * JT_R + 1,
     JT_GRID = JT_NL * JT_NL,
-    JT_PL = 3, /* and the other placements */
+    JT_PANS = 3, /* the moves much of the drawing shares, at most (shared_moves) */
+    JT_PL = 3 + JT_PANS, /* and the other placements, those among them */
     JT_L = JT_GRID + JT_PL,
     JT_WAYS = 12,  /* the ways a line can run, 15 degrees apart */
     JT_PAD = 15,   /* room round a grid while a message is made: rows before and after it, cells after each row */
@@ -1447,7 +1450,9 @@ typedef struct {
     const pt *p, *t;           /* its samples as the whole's move places them, and the way they run */
     const unsigned char *fill; /* each line: the outline of a fill, not a stroke */
     int *cls;                  /* the same for each sample */
-    int np;
+    int np, npan;
+    simil pan[JT_PANS];        /* the moves much of the drawing shares: its last npan placements */
+    simil own;                 /* takes p back to where the samples are in their key */
     pt *q[JT_PL], *u[JT_PL];   /* the samples where each other placement has them, and the way they run there */
     unsigned char *in;         /* each piece: the placements that have it (a bit each) */
     int npc, ne;
@@ -1606,6 +1611,20 @@ static int jside_place(jside *a, const pt *y) {
     return 0;
 }
 
+/* another that takes them all by one similarity, a move much of the drawing shares: what goes with it has
+ * not moved any more than what stays where it is (jside_data) */
+static int jside_pan(jside *a, const simil *s) {
+    int n = a->S->n, z = a->np;
+    double m = sqrt(s->lr * s->lr + s->li * s->li);
+    a->q[z] = malloc(sizeof(pt) * (size_t)(n + 1)), a->u[z] = malloc(sizeof(pt) * (size_t)(n + 1));
+    if (!a->q[z] || !a->u[z]) return -1;
+    for (int i = 0; i < n; i++) a->q[z][i] = sim_apply(s, a->p[i]), a->u[z][i] = prot(a->t[i], s->lr / m, s->li / m);
+    for (int k = 0; k < a->npc; k++) a->in[k] |= (unsigned char)(1 << z);
+    a->pan[a->npan++] = *s;
+    a->np++;
+    return 0;
+}
+
 /* and the same the other way: where each piece of b's comes from by a's last placement. Each
  * sample goes back as the nearest of a's placed ones does, and the piece as a whole by the turn
  * and move that take its samples there best; a piece less than half of which lies on what a
@@ -1726,7 +1745,8 @@ static int jmaps_for(const jmaps *M, sides s, pt t, const pt *way, size_t cells,
 /* what each move costs each piece of a by b's lines: its samples' squared distances to the
  * nearest that runs their way (within 30 degrees), strokes to strokes and outlines to outlines (in
  * keys in ink, one whose sides go with its own), cut off at the cut. With taken, only a's pieces
- * without a partner, by b's samples not taken. */
+ * without a partner, by b's samples not taken. What a move much of the drawing shares takes out of the
+ * frame of b's key is not to be looked for there. */
 static int jside_data(jside *a, const jside *b, const unsigned char *taken, const jset *J) {
     int n = a->S->n, nb = b->S->n, ink = a->S->sd && b->S->sd;
     double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300, ext = JT_R * J->st + 2 * J->cut, step = J->step;
@@ -1787,6 +1807,13 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
             for (int z = 0; z < a->np; z++) {
                 double fx = (a->q[z][i].x - x0) / step, fy = (a->q[z][i].y - y0) / step;
                 int out = !(fx >= 0 && fy >= 0 && fx < W && fy < H);
+                if (z >= a->np - a->npan) {
+                    pt o = sim_apply(&b->own, a->q[z][i]);
+                    if (o.x < b->S->box[0] || o.y < b->S->box[1] || o.x > b->S->box[2] || o.y > b->S->box[3]) {
+                        u[JT_GRID + z] += 0.06f * (ink ? 255 : c2);
+                        continue;
+                    }
+                }
                 size_t at = out ? 0 : (size_t)(int)fy * W + (size_t)(int)fx;
                 if (ink) {
                     unsigned char least = 255;
@@ -1802,9 +1829,20 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
             for (int i = 0; i < JT_L; i++) u[i] *= c2 / 255;
         float still = (float)(J->still * a->pn[k]), side = a->cls[a->ps[k]] ? 0.5f : 1;
         int mid = a->ps[k] + a->pn[k] / 2;
+        pt pan[JT_PANS];
+        for (int z = 0; z < a->npan; z++) pan[z] = psub(sim_apply(&a->pan[z], a->p[mid]), a->p[mid]);
         for (int y = 0; y < JT_NL; y++)
-            for (int x = 0; x < JT_NL; x++) u[y * JT_NL + x] += still * (float)(((x - JT_R) * (x - JT_R) + (y - JT_R) * (y - JT_R)) * J->st * J->st);
-        for (int z = 0; z < a->np; z++) u[JT_GRID + z] += still * (float)pd2(a->q[z][mid], a->p[mid]);
+            for (int x = 0; x < JT_NL; x++) {
+                double d = ((x - JT_R) * (x - JT_R) + (y - JT_R) * (y - JT_R)) * J->st * J->st;
+                for (int z = 0; z < a->npan; z++) d = fmin(d, pd2(pan[z], P((x - JT_R) * J->st, (y - JT_R) * J->st)));
+                u[y * JT_NL + x] += still * (float)d;
+            }
+        for (int z = 0; z < a->np; z++) {
+            pt m = psub(a->q[z][mid], a->p[mid]);
+            double d = pdot(m, m);
+            for (int y = 0; y < a->npan; y++) d = fmin(d, pd2(pan[y], m));
+            u[JT_GRID + z] += still * (float)d;
+        }
         for (int i = 0; i < JT_L; i++) u[i] *= side;
         for (int z = 0; z < JT_PL; z++)
             if (!(a->in[k] >> z & 1)) u[JT_GRID + z] = 1e9f;
@@ -2165,20 +2203,138 @@ static void jside_partners(jside *a, const jside *b, const jset *J) {
     }
 }
 
-/* the first drawing's samples A, placed by the whole's move at y0 (running the ways t), moved
+static simil sim_back(const simil *s) {
+    double m = s->lr * s->lr + s->li * s->li;
+    simil b = {s->lr / m, -s->li / m, 0, 0};
+    pt t = sim_apply(&b, P(s->tx, s->ty));
+    b.tx = -t.x, b.ty = -t.y;
+    return b;
+}
+
+/* how many of A's samples of those listed (ix), taken by T, lie on a line of B's (gb over them) that runs
+ * their way and goes with their sides, within r. With px and py: the pairs. */
+static int on_lines(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, double r, pt *px, pt *py) {
+    double m = sqrt(T->lr * T->lr + T->li * T->li);
+    int c = 0;
+    for (int k = 0; k < n; k++) {
+        int i = ix[k], j = grid_like(gb, B, NULL, 0, A, i, sim_apply(T, A->p[i]), prot(A->t[i], T->lr / m, T->li / m), r, 0.9);
+        if (j < 0) continue;
+        if (px) px[c] = A->p[i], py[c] = B->p[j];
+        c++;
+    }
+    return c;
+}
+
+/* whether the move T is one that much of the drawing shares: it lays a fifth or more of the n samples listed
+ * on lines, and 1.6 times what it would by chance (as when it is a little off) */
+static int is_shared(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, double step) {
+    int on = on_lines(A, B, gb, ix, n, T, 1.5 * step, NULL, NULL), off = 0;
+    for (int z = 0; z < 4; z++) {
+        simil U = *T;
+        U.tx += (z & 1 ? 9 : -9) * step, U.ty += (z & 2 ? 8 : -8) * step;
+        off += on_lines(A, B, gb, ix, n, &U, 1.5 * step, NULL, NULL);
+    }
+    if (getenv("B1U_IB_LID")) {
+        pt c = P((A->box[0] + A->box[2]) / 2, (A->box[1] + A->box[3]) / 2), m = psub(sim_apply(T, c), c);
+        fprintf(stderr, "ib: a move of %.1f %.1f at the middle, scale %.3f: %d of %d on lines, %d by chance\n", m.x, m.y, sqrt(T->lr * T->lr + T->li * T->li), on, n, off / 4);
+    }
+    return 5 * on >= n && on >= 0.4 * off;
+}
+
+/* The moves much of the drawing shares, JT_PANS at most (how many; -1 when out of memory). What lies behind
+ * the figures pans as one, however its lines run, and from close by the next of a row of lines looks as good a
+ * partner as a line's own. Staying where it is comes first. Then each sample that does not lie on a line of
+ * B's (gb over them) as it is votes for every move, up to a fifth of the diagonal long, that lays it on one that
+ * runs its way and goes with its sides; and the move the most are for is fitted, as a similarity, to the
+ * samples it lays on lines. Then the same again for the samples that one leaves. */
+static int shared_moves(const sset *A, const sset *B, const grid *gb, double diag, double step, simil *pan) {
+    enum { VOTERS = 2000 };
+    double R = 0.2 * diag;
+    int r0 = (int)(R / step), W = 2 * r0 + 1, nl = A->n, np = 0, rc = -1;
+    int *left = malloc(sizeof(int) * 2 * (size_t)(A->n + 1)), *ix = left ? left + A->n + 1 : NULL;
+    float *hist = malloc(sizeof(float) * (size_t)W * W), *tmp = malloc(sizeof(float) * (size_t)W * W);
+    pt *px = malloc(sizeof(pt) * 2 * (VOTERS + 1)), *py = px ? px + VOTERS + 1 : NULL;
+    if (!left || !hist || !tmp || !px) goto done;
+    for (int i = 0; i < nl; i++) left[i] = i;
+    for (int round = 0; np < JT_PANS && nl > 60 && 5 * nl >= A->n; round++) {
+        int n = 0, b = 0, st = (nl + VOTERS - 1) / VOTERS;
+        simil T = {1, 0, 0, 0};
+        for (int k = 0; k < nl; k += st) ix[n++] = left[k];
+        if (round) {
+            memset(hist, 0, sizeof(float) * (size_t)W * W);
+            for (int k = 0; k < n; k++) {
+                pt p = A->p[ix[k]], t = A->t[ix[k]];
+                int cx0 = grid_cell(gb, p.x - R, gb->x0, gb->gw), cx1 = grid_cell(gb, p.x + R, gb->x0, gb->gw);
+                int cy0 = grid_cell(gb, p.y - R, gb->y0, gb->gh), cy1 = grid_cell(gb, p.y + R, gb->y0, gb->gh);
+                for (int cy = cy0; cy <= cy1; cy++)
+                    for (int e = gb->start[cy * gb->gw + cx0]; e < gb->start[cy * gb->gw + cx1 + 1]; e++) {
+                        int j = gb->idx[e];
+                        double along = pdot(t, B->t[j]);
+                        if (fabs(along) < 0.966 || (B->sd && !sides_go(B->sd[j], side_at(A, ix[k]), along > 0))) continue;
+                        int x = (int)floor((B->p[j].x - p.x) / step + 0.5) + r0, y = (int)floor((B->p[j].y - p.y) / step + 0.5) + r0;
+                        if (x >= 0 && y >= 0 && x < W && y < W) hist[(size_t)y * W + x]++;
+                    }
+            }
+            /* (a pan with a little zoom or turn: over five cells each way, twice) */
+            for (int pass = 0; pass < 4; pass++) {
+                size_t by = pass & 1 ? W : 1, o = pass & 1 ? 1 : W;
+                const float *in = pass & 1 ? tmp : hist;
+                float *to = pass & 1 ? hist : tmp;
+                for (int a = 0; a < W; a++)
+                    for (int c = 0; c < W; c++) {
+                        float v = 0;
+                        for (int d = c < 2 ? 0 : c - 2; d <= c + 2 && d < W; d++) v += in[(size_t)a * o + (size_t)d * by];
+                        to[(size_t)a * o + (size_t)c * by] = v;
+                    }
+            }
+            for (int c = 1; c < W * W; c++)
+                if (hist[c] > hist[b]) b = c;
+            T.tx = (b % W - r0) * step, T.ty = (b / W - r0) * step;
+            for (int it = 0; it < 12; it++) {
+                int m = on_lines(A, B, gb, ix, n, &T, step * (6 - it / 3.0), px, py);
+                if (m < 20) break;
+                T = procrustes(px, py, NULL, m, 0.8, 1.25);
+            }
+        }
+        if (!is_shared(A, B, gb, ix, n, &T, step)) {
+            if (round) break;
+            continue;
+        }
+        pan[np++] = T;
+        int k = 0;
+        double m = sqrt(T.lr * T.lr + T.li * T.li);
+        for (int q = 0; q < nl; q++) {
+            int i = left[q];
+            if (grid_like(gb, B, NULL, 0, A, i, sim_apply(&T, A->p[i]), prot(A->t[i], T.lr / m, T.li / m), 1.5 * step, 0.9) < 0) left[k++] = i;
+        }
+        nl = k;
+    }
+    rc = np;
+done:
+    free(left), free(hist), free(tmp), free(px);
+    return rc;
+}
+
+/* the first drawing's samples A, placed by the whole's move s at y0 (running the ways t), moved
  * onto the second's, B, each piece by the move the two drawings' lines make cheapest together;
- * nplace other placements of A's in place. fa and fb: the lines that are fills' outlines. mv gets
- * each sample's move from y0 and has whether its piece found a partner. */
-static int joint_moves(const sset *A, const sset *B, const unsigned char *fa, const unsigned char *fb, const pt *y0, const pt *t, const pt *const *place,
-                       int nplace, double step, double h, pt *mv, unsigned char *has) {
+ * nplace other placements of A's in place, and npan moves much of the drawing shares in pan. fa and
+ * fb: the lines that are fills' outlines. mv gets each sample's move from y0 and has whether its
+ * piece found a partner. */
+static int joint_moves(const sset *A, const sset *B, const unsigned char *fa, const unsigned char *fb, const simil *s, const pt *y0, const pt *t,
+                       const pt *const *place, int nplace, const simil *pan, int npan, double step, double h, pt *mv, unsigned char *has) {
     jset J = {step, h, 2 * step, 9 * step, 20 * step, 0.2, 0.004};
     jside a, b;
     unsigned char *ka = malloc((size_t)A->n + 1), *kb = malloc((size_t)B->n + 1);
     int rc = -1;
     memset(&a, 0, sizeof a), memset(&b, 0, sizeof b);
     if (!ka || !kb || jside_init(&a, A, y0, t, fa, &J) || jside_init(&b, B, B->p, B->t, fb, &J)) goto done;
-    for (int z = 0; z < nplace && z < JT_PL; z++)
+    a.own = sim_back(s), b.own = (simil){1, 0, 0, 0};
+    for (int z = 0; z < nplace && z < JT_PL - JT_PANS; z++)
         if (jside_place(&a, place[z]) || jside_unplace(&b, &a, &J)) goto done;
+    for (int z = 0; z < npan; z++) {
+        simil back = sim_back(&pan[z]);
+        if (jside_pan(&a, &pan[z]) || jside_pan(&b, &back)) goto done;
+    }
     jside_meet(&a), jside_meet(&b);
     if (jside_data(&a, &b, NULL, &J) || jside_data(&b, &a, NULL, &J) || jside_solve(&a, &J, 12) || jside_solve(&b, &J, 12)) goto done;
     if (joint_choose(&a, &b, &J)) goto done;
@@ -2606,7 +2762,15 @@ static int register_sets(const sset *A, const sset *B, const unsigned char *fa, 
      * smooth field over them, by the lines that found a partner */
     {
         const pt *place[3] = {Y[0], Y[1], Y[2]};
-        if (joint_moves(A, B, fa, fb, y0, ways, place, 3, step, h, pa, has)) goto done;
+        simil pan[JT_PANS];
+        int npan = A->sd ? shared_moves(A, B, &gb, diag, step, pan) : 0;
+        /* (from where the whole's move has them) */
+        for (int z = 0; z < npan; z++) {
+            simil back = sim_back(&s), T = pan[z];
+            pt o = sim_apply(&T, P(back.tx, back.ty));
+            pan[z] = (simil){T.lr * back.lr - T.li * back.li, T.lr * back.li + T.li * back.lr, o.x, o.y};
+        }
+        if (npan < 0 || joint_moves(A, B, fa, fb, &s, y0, ways, place, 3, pan, npan, step, h, pa, has)) goto done;
         for (int i = 0; i < n; i++) y0[i] = padd(y0[i], pa[i]);
         for (int i = 0; i < n; i++) pb[i] = prot(A->t[i], sr.x, sr.y);
         placed_ways(A, y0, pb, ways);
