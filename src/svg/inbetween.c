@@ -9039,6 +9039,7 @@ typedef struct {
     double *tu, *ta, *tn; /* how far along that, and where the point is from there, along and across the line */
     double oc[4];         /* its colour in the other key */
     unsigned char bl;     /* on what lies behind */
+    unsigned char *up;    /* then, where it is the outline of something in front (NULL: nowhere): drawn over that */
 } strand;
 
 typedef struct {
@@ -9095,6 +9096,7 @@ typedef struct {
     int back, nback[2];
     signed char *rl[2];
     unsigned char *bl;
+    unsigned char *over[2]; /* the cells of each key (as its ground's) that what is in front covers (over_front) */
     struct inklook *ink; /* what each line's ink is like (lines_behind) */
     strand *st[2]; /* each key's lines, in its order */
     int nst[2];
@@ -9107,7 +9109,7 @@ typedef struct {
 } gap;
 
 static void strand_free(strand *z) {
-    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn);
+    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->up);
 }
 
 static void gap_free(gap *g) {
@@ -9115,7 +9117,7 @@ static void gap_free(gap *g) {
         for (int i = 0; i < g->nst[key]; i++) strand_free(&g->st[key][i]);
         free(g->st[key]);
     }
-    free(g->tvis), free(g->ink);
+    free(g->tvis), free(g->ink), free(g->over[0]), free(g->over[1]);
     for (int i = 0; i < g->tv.n; i++) track_free(&g->tv.t[i]);
     free(g->tv.t);
     free(g->order);
@@ -10914,28 +10916,121 @@ static pt skin_on(const gap *g, const skin *z, int i, int key) {
     return P(o.x + z->ta[i] * c.x - z->tn[i] * c.y, o.y + z->ta[i] * c.y + z->tn[i] * c.x);
 }
 
-/* the points of a skin that lie on a line of its key: within two sample spacings of its middle */
-static void skin_bind(const gap *g, skin *z, int key, const linepts *L) {
-    for (int i = 0; i < z->n; i++) {
-        z->tk[i] = -1;
-        int b = L->n ? grid_nn(&L->g, L->p, NULL, NULL, 0, z->p[i], P(0, 0), 2 * g->step, 0) : -1;
-        if (b < 0) continue;
-        const track *t = &g->tv.t[L->k[b]];
-        const pt *q = key ? t->pb : t->pa;
-        int lo = 0, hi = t->n - 1, j = L->i[b], bj = -1;
-        double bd = 1e300, bu = 0;
-        if (key && t->kind == TK_PAIR && !t->closed) lo = t->h0, hi = t->t0;
-        for (int s = j - 1; s <= j; s++) { /* the segments on either side of that sample */
-            int a = t->closed ? (s + t->n) % t->n : s, a1 = t->closed ? (a + 1) % t->n : a + 1;
-            if (!t->closed && (a < lo || a1 > hi)) continue;
+/* The points of a skin that lie on a line of its key: within two sample spacings of its middle. Lines run close
+ * together, and part as the drawing moves; were each point put on the line nearest to it, an outline between two
+ * would go to and fro from one to the other and come apart in teeth. So it is put on them as a whole: what
+ * it costs is how far each point is off its line, and how much across it the outline runs there, and to go
+ * over to another line, or to another stretch of the same one (a lock of hair is one line, up to its tip and back),
+ * or to leave them. */
+enum { SKIN_ON = 8 }; /* places a point may have, the first of them none */
+typedef struct {
+    int k, j; /* the track (-1: none) and its segment, from sample j */
+    double u, c; /* how far along that, and what the point costs there */
+} skinat;
+
+/* the places on the lines L of a key a point of an outline that runs t may have */
+static int skin_places(const gap *g, int key, const linepts *L, pt p, pt t, skinat *at) {
+    const double st = g->step, r = 2.1 * st;
+    const grid *G = &L->g;
+    int near[96], m = 0, n = 1;
+    at[0] = (skinat){-1, 0, 0, 4};
+    if (!L->n) return n;
+    for (int y = grid_cell(G, p.y - r, G->y0, G->gh); y <= grid_cell(G, p.y + r, G->y0, G->gh); y++)
+        for (int x = grid_cell(G, p.x - r, G->x0, G->gw); x <= grid_cell(G, p.x + r, G->x0, G->gw); x++)
+            for (int e = G->start[y * G->gw + x]; e < G->start[y * G->gw + x + 1]; e++) {
+                int i = G->idx[e], w = m;
+                if (pd2(L->p[i], p) > r * r || m == 96) continue;
+                for (; w > 0 && near[w - 1] > i; w--) near[w] = near[w - 1]; /* (in their order along the lines) */
+                near[w] = i, m++;
+            }
+    for (int w = 0; w < m; w++) { /* the nearest on each stretch */
+        int i = near[w], k = L->k[i], bj = -1;
+        const track *z = &g->tv.t[k];
+        const pt *q = key ? z->pb : z->pa;
+        double d = pd2(L->p[i], p), best = 1e300, bu = 0;
+        if (w && near[w - 1] == i - 1 && L->k[i - 1] == k && pd2(L->p[i - 1], p) < d) continue;
+        if (w + 1 < m && near[w + 1] == i + 1 && L->k[i + 1] == k && pd2(L->p[i + 1], p) <= d) continue;
+        int lo = 0, hi = z->n - 1;
+        if (key && z->kind == TK_PAIR && !z->closed) lo = z->h0, hi = z->t0;
+        for (int s = L->i[i] - 1; s <= L->i[i]; s++) { /* the segments on either side of that sample */
+            int a = z->closed ? (s + z->n) % z->n : s, a1 = z->closed ? (a + 1) % z->n : a + 1;
+            if (!z->closed && (a < lo || a1 > hi)) continue;
             pt e = psub(q[a1], q[a]);
-            double l2 = pdot(e, e), u = l2 > 0 ? clampd(pdot(psub(z->p[i], q[a]), e) / l2, 0, 1) : 0, d = pd2(z->p[i], plerp(q[a], q[a1], u));
-            if (d < bd) bd = d, bj = a, bu = u;
+            double l2 = pdot(e, e), u = l2 > 0 ? clampd(pdot(psub(p, q[a]), e) / l2, 0, 1) : 0, c = pd2(p, plerp(q[a], q[a1], u)) / (st * st);
+            if (c > 4) continue;
+            if (l2 > 0) c += 0.75 * (1 - fmin(1, pdot(e, t) * pdot(e, t) / l2));
+            if (c < best) best = c, bj = a, bu = u;
         }
         if (bj < 0) continue;
-        pt c = along_dir(q, t->n, t->closed, lo, hi, bj, bu, jspan(g)), v = psub(z->p[i], plerp(q[bj], q[t->closed ? (bj + 1) % t->n : bj + 1], bu));
-        z->tk[i] = L->k[b], z->tj[i] = bj, z->tu[i] = bu, z->ta[i] = pdot(v, c), z->tn[i] = pcross(c, v);
+        if (n == SKIN_ON && best >= at[n - 1].c) continue;
+        int x = n < SKIN_ON ? n++ : n - 1; /* (the nearest first) */
+        for (; x > 1 && at[x - 1].c > best; x--) at[x] = at[x - 1];
+        at[x] = (skinat){k, bj, bu, best};
     }
+    return n;
+}
+
+/* what it costs an outline to go from one place on the lines to the next */
+static double skin_go(const gap *g, const skinat *a, const skinat *b) {
+    if (a->k < 0 || b->k < 0) return a->k == b->k ? 0 : 0.75;
+    if (a->k != b->k) return 2;
+    double d = fabs(a->j + a->u - b->j - b->u);
+    if (g->tv.t[a->k].closed) d = fmin(d, g->tv.t[a->k].n - d);
+    return d < 3 ? 0 : fmin(2, 0.25 * (d - 3));
+}
+
+static int skin_bind(const gap *g, skin *z, int key, const linepts *L) {
+    int most = 0, rc = -1;
+    for (int r = 0; r < z->nr; r++) most = z->r0[r + 1] - z->r0[r] > most ? z->r0[r + 1] - z->r0[r] : most;
+    skinat *at = malloc(sizeof(skinat) * SKIN_ON * (size_t)(most + 1));
+    double *cost = malloc(sizeof(double) * SKIN_ON * (size_t)(most + 1));
+    unsigned char *from = malloc(SKIN_ON * (size_t)(most + 1)), *num = malloc((size_t)most + 1);
+    if (!at || !cost || !from || !num) goto done;
+    for (int r = 0; r < z->nr; r++) {
+        const int a = z->r0[r], n = z->r0[r + 1] - a;
+        double sure = -1;
+        int i0 = 0, s0 = 0;
+        for (int i = 0; i < n; i++) {
+            skinat *x = at + (size_t)i * SKIN_ON;
+            num[i] = (unsigned char)skin_places(g, key, L, z->p[a + i], track_way(z->p + a, n, 1, i), x);
+            double top = 1e300, next = 1e300;
+            int b = 0;
+            for (int s = 0; s < num[i]; s++)
+                if (x[s].c < top) next = top, top = x[s].c, b = s;
+                else next = fmin(next, x[s].c);
+            if (fmin(next, 8) - top > sure) sure = fmin(next, 8) - top, i0 = i, s0 = b;
+        }
+        /* round it once, from the point that is surest of its place, and back to that */
+        for (int s = 0; s < SKIN_ON; s++) cost[s] = s == s0 ? 0 : 1e300;
+        for (int c = 1; c <= n; c++) {
+            const int i = (i0 + c) % n, pv = (i0 + c - 1) % n;
+            for (int s = 0; s < num[i]; s++) {
+                double best = 1e301;
+                for (int t = 0; t < num[pv]; t++) {
+                    double v = cost[(size_t)(c - 1) * SKIN_ON + t] + skin_go(g, &at[(size_t)pv * SKIN_ON + t], &at[(size_t)i * SKIN_ON + s]);
+                    if (v < best) best = v, from[(size_t)c * SKIN_ON + s] = (unsigned char)t;
+                }
+                cost[(size_t)c * SKIN_ON + s] = best + at[(size_t)i * SKIN_ON + s].c;
+            }
+        }
+        for (int c = n, s = s0; c > 0; c--) {
+            const int i = (i0 + c) % n, x = a + i;
+            const skinat *w = &at[(size_t)i * SKIN_ON + s];
+            s = from[(size_t)c * SKIN_ON + s];
+            z->tk[x] = w->k;
+            if (w->k < 0) continue;
+            const track *t = &g->tv.t[w->k];
+            const pt *q = key ? t->pb : t->pa;
+            int lo = 0, hi = t->n - 1;
+            if (key && t->kind == TK_PAIR && !t->closed) lo = t->h0, hi = t->t0;
+            pt d = along_dir(q, t->n, t->closed, lo, hi, w->j, w->u, jspan(g)), v = psub(z->p[x], plerp(q[w->j], q[t->closed ? (w->j + 1) % t->n : w->j + 1], w->u));
+            z->tj[x] = w->j, z->tu[x] = w->u, z->ta[x] = pdot(v, d), z->tn[x] = pcross(d, v);
+        }
+    }
+    rc = 0;
+done:
+    free(at), free(cost), free(from), free(num);
+    return rc;
 }
 
 /* the points of an outline that hold to nothing (on 0) ride, and where it leaves what holds it, what the
@@ -11371,6 +11466,8 @@ static int over_front(gap *g, int key, int z) {
         for (int s = 0; s < d->nsh; s++)
             if (lab[s] == z && (2 * num[3 * s + 1] > num[3 * s] || num[3 * s + 2] * G->cs * G->cs > 4 * g->step * g->step)) lab[s] = OWN, ch = 1;
     }
+    if (!(g->over[key] = malloc(nc + 1))) goto done;
+    for (size_t c = 0; c < nc; c++) g->over[key][c] = over[c] != 0;
     rc = 0;
 done:
     free(over), free(num);
@@ -11897,6 +11994,35 @@ static int strand_bind(const gap *g, strand *z, int key, const int *seg, int nse
     return 0;
 }
 
+/* A line shows all along in its key: where what is in front would cover one that goes with what lies behind, painted
+ * after it, the line is drawn over that. Not for the little by its ends that may run in under a figure's outline */
+static int strand_up(const gap *g, strand *z, int key) {
+    const ground *G = &g->gr[key];
+    const int n = z->n, few = 6;
+    int any = 0;
+    if (!(z->up = malloc((size_t)n + 1))) return -1;
+    for (int i = 0; i < n; i++) {
+        pt t = track_way(z->p, n, z->closed, i);
+        z->up[i] = 0;
+        for (int k = -1; k <= 1; k++) {
+            pt q = padd(z->p[i], pmul(P(-t.y, t.x), 0.35 * k * z->w[2 * i]));
+            double x = floor((q.x - G->x0) / G->cs), y = floor((q.y - G->y0) / G->cs);
+            if (x >= 0 && y >= 0 && x < G->w && y < G->h) z->up[i] |= g->over[key][(size_t)y * G->w + (size_t)x];
+        }
+    }
+    for (int on = 0; on < 2; on++)
+        for (int i = 0; i < n;) {
+            int e = i, end = i == 0;
+            while (e < n && z->up[e] == z->up[i]) e++;
+            end = !z->closed && (end || e == n);
+            if (z->up[i] == on && e - i < few && end == on) memset(z->up + i, !on, (size_t)(e - i));
+            i = e;
+        }
+    for (int i = 0; i < n; i++) any |= z->up[i];
+    if (!any) free(z->up), z->up = NULL;
+    return 0;
+}
+
 static int strands_build(gap *g, int key) {
     const drawing *d = key ? g->B : g->A, *e = key ? g->A : g->B;
     int *at = calloc((size_t)d->nsh + 2, sizeof(int)), *votes = calloc((size_t)g->tv.n + 1, sizeof(int)), *seg = NULL, rc = -1;
@@ -11972,6 +12098,7 @@ static int strands_build(gap *g, int key) {
                 for (int k = 0; k < 4; k++) z->oc[k] = sh->stroke_rgba[k];
             }
         }
+        if (z->bl && strand_up(g, z, key)) goto done;
     }
     rc = 0;
 done:
@@ -12049,7 +12176,7 @@ static int skins_build(gap *g, int arcs) {
             z->anc = calloc(n * IB_K, sizeof(int)), z->aw = calloc(n * IB_K, sizeof(double)), z->ly = calloc(n, 1);
             bad = bad || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->anc || !z->aw || !z->ly;
             if (bad) break;
-            skin_bind(g, z, key, &L);
+            if ((bad = skin_bind(g, z, key, &L))) break;
             for (int i = 0; i < z->n && M->nv > 0; i++)
                 near_anchors(&gv, key ? M->vb : M->va, z->p[i], g->h * g->h, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K);
             if (z->n > most) most = z->n;
@@ -12396,12 +12523,19 @@ static int put_ink_lines(gap *g, sbuf *sb, double uc, int which, const inkdraw *
         const strand *z = &g->st[key][si];
         unsigned char *v = g->vis;
         const int n = z->n;
-        if (z->bl == (which == LN_FRONT)) continue;
+        if (which == LN_FRONT ? z->bl && !z->up : !z->bl) continue;
         for (int i = 0; i < n && which == LN_UNDER; i++) { /* (not drawn else, so not placed) */
             int k = z->tk[i];
             if (k >= 0 && !g->drawn[k]) line_place(g, k, uc), g->drawn[k] = 3;
         }
         int nv = strand_place(g, z, key, uc, which == LN_UNDER, q, w, v);
+        if (which != LN_UNDER && z->up) { /* what of it goes over what is in front, or under it */
+            nv = 0;
+            for (int i = 0; i < n; i++) {
+                if (z->up[i] != (which == LN_FRONT)) v[i] = v[i] & 1 ? 8 : 0;
+                nv += v[i] & 1;
+            }
+        }
         if (!nv || (which == LN_UNDER && !line_bare(g, D, q, v, n))) continue;
         double c[4];
         for (int k = 0; k < 4; k++) c[k] = d->sh[z->shape].stroke_rgba[k] + (z->oc[k] - d->sh[z->shape].stroke_rgba[k]) * (key ? 1 - uc : uc);
@@ -12419,9 +12553,10 @@ static int put_ink_lines(gap *g, sbuf *sb, double uc, int which, const inkdraw *
             while (e + 1 < n && (v[(s + e) % n] & 5) == 1 && (v[(s + e + 1) % n] & 1)) e++;
             int last = (s + e) % n;
             if (e > a) { /* (g->sub[0] is left for what goes before the first) */
-                if (!whole && (z->closed || a > 0) && !(v[(i - 1 + n) % n] & 4)) g->skw[m] = w[i], g->sub[m++] = run_end(q[(i + 1) % n], q[i], q[(i - 1 + n) % n]);
+                int b = (i - 1 + n) % n, f = (last + 1) % n;
+                if (!whole && (z->closed || a > 0) && !(v[b] & 4)) g->skw[m] = v[b] & 8 ? w[b] : w[i], g->sub[m++] = v[b] & 8 ? q[b] : run_end(q[(i + 1) % n], q[i], q[b]);
                 for (int y = a; y <= e; y++) g->skw[m] = w[(s + y) % n], g->sub[m++] = q[(s + y) % n];
-                if (!whole && (z->closed || e < n - 1) && !(v[last] & 4)) g->skw[m] = w[last], g->sub[m++] = run_end(q[(last - 1 + n) % n], q[last], q[(last + 1) % n]);
+                if (!whole && (z->closed || e < n - 1) && !(v[last] & 4)) g->skw[m] = v[f] & 8 ? w[f] : w[last], g->sub[m++] = v[f] & 8 ? q[f] : run_end(q[(last - 1 + n) % n], q[last], q[f]);
                 int m0 = 1;
                 for (int x = 0; x < 2 && !z->closed && which != LN_BEHIND; x++) { /* an end at the frame's edge goes on past it */
                     int side = strand_out(g, z, key, x ? last : i), k0 = x ? m - 1 : m0, o = x ? k0 - 4 : k0 + 4;
