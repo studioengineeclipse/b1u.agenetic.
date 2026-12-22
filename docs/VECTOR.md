@@ -484,6 +484,53 @@ differently and not heavily, so it now changes over the move rather than at the 
 drawing. A nose angular in one key and round in the next (5 to 7) is half way between, more
 pointed than the animator's, which is already round there (.90 against 1.00 round it).
 
+**Lines the field carries a line spacing off.** The field bends a line with the lines round it.
+From key 1 to key 3 of the reference clip the head nods and the face slides down it, about 20,
+while the hair over the brow holds still. The field there is a blend of the two: it carried the
+shadow loop down the nose 10 down and 4 right, where it moves 20 down, two line spacings short.
+Fitted again from there, the nearest free points were the lines beside it, so the loop failed
+the test and vanished, and key 3's nose came in at the middle drawing: the nose switched. The
+field placed by block flow moves the nose the right way (1 right, 20 down), but it bends the
+drawing more, and the whole-drawing field wins in every pair of the clip. Voting region by region
+between the two fields, or blending them, traded one tear for another across the clip (one tooth
+of the fringe slashed across the others), and neither was kept.
+
+So a line two line spacings long or more is also fitted from its own shape: drawn as the first
+key has it, its middle where the field put the line's, then moved to the place within three line
+spacings that lays most of its points within 1.5 sample spacings of the second key's free points
+running its way (tried every two sample spacings, then at each one round the best). That fit is
+tried only where the place is a line spacing or more from where the field put the line, and is
+the only one: no place a line spacing or more from it lays more than 60% as many points. A strand
+among strands lays as well on the strand beside its partner, and a short line lays somewhere by
+chance, so both are left to the field. From that place the fit runs as the first does and must
+pass the same tests. Where both fits pass, the one that lays more of the line on the second key
+is kept, the field's on a tie. In the unit test, a loop that moves 16 down past a stroke only the
+second key draws, above where the loop was, switched at the middle drawing; it now pairs and is
+half way down there.
+
+On the clip it takes nine lines in the eleven runs (the six neighbouring pairs and the five
+triplets), each looked at in the in-betweens:
+- the nose's shadow loop (62 points, 61 laid on, the next best place 27) and the side of the
+  nose, 1 to 3. They move down with the face, the loop at 176, 179, 183, 189 and 192 on twos,
+  where before key 1's held still to the middle drawing and key 3's came in there;
+- a lock of hair, 2 to 4, and the outer contour of a lock, 3 to 5, which moves 28 onto key 5's;
+- the top edge of a hair ornament, 1 to 2, which moves up with the ornament (14);
+- a tuft and a stretch of the head's outline (1 to 2, 3 to 4), which the field's fit paired too.
+  The shape lays them closer (21 points of 21 on, against 17; 28 of 28, against 27);
+- two shadow patches (3 to 5, 5 to 7). The second's grey moves 14 with its patch and lightens,
+  rather than fading where it was while key 7's pale patch grows. At the middle drawing it is
+  right of the middle, where the animator's key 6 has it.
+
+| | before | after |
+|---|---|---|
+| ink switching at the middle drawing, triplets (px) | 2,286, 2,644, 2,357, 1,532, 1,096 | 2,130, 2,622, 2,285, 1,532, 1,098 |
+| ink of the first key gone at the middle drawing (px) | 554, 706, 528, 378, 310 | 470, 676, 499, 378, 310 |
+| middle drawing against the animator's, F at 2 px | .518, .579, .682, .614, .867 | .515, .583, .684, .614, .867 |
+| line ends poking 1.5 or more through a line / touching one | 55 / 609 | 55 / 612 |
+| six neighbouring pairs: ink switching (px), pokes, touches, turn-backs | 7,575, 49, 628, 198 | 7,540, 49, 622, 198 |
+
+F moves by under a hundredth either way. The five triplets take as long as before (12 s).
+
 **Line ends that turn over.** A line's end can turn the other way between the keys: a mouth's
 corner drawn turned down in one key and up in the next, the lip between them only moved. The
 field carries the lip and its corner together, and the pairing lays the first key's corner on
@@ -1622,6 +1669,8 @@ job's JSON.
   - a contour drawn twice: a stroke only the second key has, drawn over a line that holds
     still while another line swings in under it, stays within 0.25 of where the key has it
     on the line in each drawing of that half, and is the second key's alone;
+  - a loop that moves down a line spacing and more, past a stroke only the second key draws
+    near where it was: it pairs, and is half way down at the middle drawing (within 2);
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's

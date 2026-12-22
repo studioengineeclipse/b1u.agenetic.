@@ -4359,6 +4359,33 @@ static char *ib_double_key(int second) {
     return o;
 }
 
+/* a teardrop loop (pointed at the top, 12 wide and 22 tall) among four still lines, at (200, 130)
+ * in the first key and 16 lower in the second, which also draws a short stroke above and right
+ * of where the loop was */
+static char *ib_nose_key(int second) {
+    static const double lp[2 * 48] = {
+        200.00, 119.00, 200.42, 119.09, 200.85, 119.37, 201.29, 119.84, 201.76, 120.47, 202.25, 121.27, 202.76, 122.22, 203.28, 123.30,
+        203.81, 124.50, 204.33, 125.79, 204.81, 127.15, 205.24, 128.56, 205.60, 130.00, 205.86, 131.44, 206.01, 132.85, 206.02, 134.21,
+        205.89, 135.50, 205.60, 136.70, 205.16, 137.78, 204.57, 138.73, 203.84, 139.53, 202.99, 140.16, 202.05, 140.63, 201.04, 140.91,
+        200.00, 141.00, 198.96, 140.91, 197.95, 140.63, 197.01, 140.16, 196.16, 139.53, 195.43, 138.73, 194.84, 137.78, 194.40, 136.70,
+        194.11, 135.50, 193.98, 134.21, 193.99, 132.85, 194.14, 131.44, 194.40, 130.00, 194.76, 128.56, 195.19, 127.15, 195.67, 125.79,
+        196.19, 124.50, 196.72, 123.30, 197.24, 122.22, 197.75, 121.27, 198.24, 120.47, 198.71, 119.84, 199.15, 119.37, 199.58, 119.09};
+    size_t cap = 16000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    L += (size_t)snprintf(o + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                          "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
+    static const int ly[4] = {40, 80, 220, 260};
+    for (int k = 0; k < 4; k++)
+        L += (size_t)snprintf(o + L, cap - L, "<path d=\"M40 %d C140 %d 260 %d 360 %d\" %s/>\n", ly[k], ly[k] - 6, ly[k] + 6, ly[k], ink);
+    L += (size_t)snprintf(o + L, cap - L, "<path d=\"");
+    for (int i = 0; i < 48; i++) L += (size_t)snprintf(o + L, cap - L, "%s%.2f %.2f", i ? " L" : "M", lp[2 * i], lp[2 * i + 1] + (second ? 16 : 0));
+    L += (size_t)snprintf(o + L, cap - L, " Z\" %s/>\n", ink);
+    if (second) L += (size_t)snprintf(o + L, cap - L, "<path d=\"M217.57 111.78 Q208.23 112.22 209.21 121.53\" %s/>\n", ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* the first stroked line of an SVG text that comes within r of (x, y): its sampled curve into xy
  * (at most max points), how many points returned (0: no such line) */
 static int ib_line_near(const char *svg, size_t n, double x, double y, double r, double *xy, int max) {
@@ -5073,6 +5100,25 @@ static void test_inbetween(void) {
         CHECK(st.paired == 3 && st.appearing == 1 && st.vanishing == 0, "and the stroke is the second key's alone: %d lines paired, %d only in the second key, %d only in the first", st.paired,
               st.appearing, st.vanishing);
         free(ka), free(kb);
+    }
+    /* a loop that moves down a line spacing and more (ib_nose_key), past a stroke only the second
+     * key draws near where it was: the field leaves it short, and from there the nearest free
+     * samples are the stroke's, so it switched at the middle drawing (the first key's loop held
+     * still to it, the second's drawn from it on, 16 lower). Fitted from its own shape, which lays
+     * on one place only, it pairs and moves: half way down at the middle drawing */
+    {
+        static double dp[2 * 8192];
+        b1u_ib_opts so = o;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_nose_key(0), *kb = ib_nose_key(1);
+        char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, 0.5f, &len, &st, err, sizeof err);
+        int np = mid ? ib_line_near(mid, len, 194, 138, 4, dp, 8192) : 0;
+        double lo = 1e9, hi = -1e9;
+        for (int i = 0; i < np; i++) lo = fmin(lo, dp[2 * i + 1]), hi = fmax(hi, dp[2 * i + 1]);
+        CHECK(mid && np > 0 && fabs(0.5 * (lo + hi) - 138) < 2, "a loop that moves 16 down past a stroke drawn where it was: at the middle drawing it spans y %.1f to %.1f (half way: 127 to 149)", lo,
+              hi);
+        CHECK(st.paired == 5 && st.appearing == 1 && st.vanishing == 0, "and it pairs: %d lines paired, %d only in the second key, %d only in the first", st.paired, st.appearing, st.vanishing);
+        free(mid), free(ka), free(kb);
     }
     /* an eye squeezed shut, its line low (where the lower lid is), that opens to one whose heavy lid
      * ends short of the corners, well above the squeezed line: the whole lid moves, its ends nearly
