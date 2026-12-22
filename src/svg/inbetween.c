@@ -895,6 +895,21 @@ typedef struct {
 
 static pt sim_apply(const simil *s, pt a) { return P(s->lr * a.x - s->li * a.y + s->tx, s->li * a.x + s->lr * a.y + s->ty); }
 
+/* the way back */
+static simil sim_back(const simil *s) {
+    double m = s->lr * s->lr + s->li * s->li;
+    simil b = {s->lr / m, -s->li / m, 0, 0};
+    pt t = sim_apply(&b, P(s->tx, s->ty));
+    b.tx = -t.x, b.ty = -t.y;
+    return b;
+}
+
+/* b, then a */
+static simil sim_after(const simil *a, const simil *b) {
+    pt t = sim_apply(a, P(b->tx, b->ty));
+    return (simil){a->lr * b->lr - a->li * b->li, a->lr * b->li + a->li * b->lr, t.x, t.y};
+}
+
 /* the similarity that maps a to b best (weighted least squares), its scale kept in [lo, hi] */
 static simil procrustes(const pt *a, const pt *b, const double *w, int n, double lo, double hi) {
     simil s = {1, 0, 0, 0};
@@ -1443,6 +1458,13 @@ enum {
 typedef struct {
     double step, h, st, cut, tear, tie, still;
 } jset;
+
+/* the moves much of the drawing shares, from the first key to the second (shared_moves), and where they take
+ * each key's places in the drawing at hand (layers_at) */
+typedef struct {
+    simil s[JT_PANS], at[2][JT_PANS];
+    int n;
+} layers;
 
 /* one drawing's side of it */
 typedef struct {
@@ -2203,57 +2225,89 @@ static void jside_partners(jside *a, const jside *b, const jset *J) {
     }
 }
 
-static simil sim_back(const simil *s) {
-    double m = s->lr * s->lr + s->li * s->li;
-    simil b = {s->lr / m, -s->li / m, 0, 0};
-    pt t = sim_apply(&b, P(s->tx, s->ty));
-    b.tx = -t.x, b.ty = -t.y;
-    return b;
-}
-
 /* how many of A's samples of those listed (ix), taken by T, lie on a line of B's (gb over them) that runs
- * their way and goes with their sides, within r. With px and py: the pairs. */
-static int on_lines(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, double r, pt *px, pt *py) {
+ * their way and goes with their sides, within r. With px, py and pn: the pairs, and the way across B's line. */
+static int on_lines(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, double r, pt *px, pt *py, pt *pn) {
     double m = sqrt(T->lr * T->lr + T->li * T->li);
     int c = 0;
     for (int k = 0; k < n; k++) {
         int i = ix[k], j = grid_like(gb, B, NULL, 0, A, i, sim_apply(T, A->p[i]), prot(A->t[i], T->lr / m, T->li / m), r, 0.9);
         if (j < 0) continue;
-        if (px) px[c] = A->p[i], py[c] = B->p[j];
+        if (px) px[c] = A->p[i], py[c] = B->p[j], pn[c] = P(-B->t[j].y, B->t[j].x);
         c++;
     }
     return c;
 }
 
+/* T moved on to where it lays the samples a on the lines through b (n the way across each) the closest: along
+ * its line a sample's partner is only the nearest there is and says nothing, so nothing is made of how far off that is,
+ * and what no line tells of stays as T has it. 0 where that makes T larger or smaller by over a quarter. */
+static int fit_across(simil *T, const pt *a, const pt *b, const pt *n, int m, double size) {
+    double N[4][5] = {{0}}, cx = 0, cy = 0;
+    for (int i = 0; i < m; i++) cx += a[i].x / m, cy += a[i].y / m;
+    for (int i = 0; i < m; i++) {
+        double x = (a[i].x - cx) / size, y = (a[i].y - cy) / size;
+        pt o = sim_apply(T, a[i]);
+        double row[3][5] = {{n[i].x * x + n[i].y * y, n[i].y * x - n[i].x * y, n[i].x, n[i].y, pdot(n[i], b[i])}, {x, -y, 1, 0, o.x}, {y, x, 0, 1, o.y}};
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < 4; j++)
+                for (int k = j; k < 5; k++) N[j][k] += (r ? 0.01 : 1) * row[r][j] * row[r][k];
+    }
+    for (int j = 0; j < 4; j++) { /* (it is positive definite: no pivoting) */
+        for (int k = 0; k < j; k++) N[j][k] = N[k][j];
+        if (N[j][j] < 1e-9) return 0;
+    }
+    double x[4];
+    for (int j = 0; j < 4; j++)
+        for (int i = j + 1; i < 4; i++) {
+            double f = N[i][j] / N[j][j];
+            for (int k = j; k < 5; k++) N[i][k] -= f * N[j][k];
+        }
+    for (int j = 3; j >= 0; j--) {
+        x[j] = N[j][4];
+        for (int k = j + 1; k < 4; k++) x[j] -= N[j][k] * x[k];
+        x[j] /= N[j][j];
+    }
+    simil s = {x[0] / size, x[1] / size, 0, 0};
+    double z = s.lr * s.lr + s.li * s.li;
+    if (!(z >= 0.64 && z <= 1.5625)) return 0;
+    s.tx = x[2] - (s.lr * cx - s.li * cy), s.ty = x[3] - (s.li * cx + s.lr * cy);
+    *T = s;
+    return 1;
+}
+
 /* whether the move T is one that much of the drawing shares: it lays a fifth or more of the n samples listed
- * on lines, and 1.6 times what it would by chance (as when it is a little off) */
-static int is_shared(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, double step) {
-    int on = on_lines(A, B, gb, ix, n, T, 1.5 * step, NULL, NULL), off = 0;
+ * on lines, and 1.6 times what it would by chance (as when it is a little off). And it lays them right on them:
+ * those there by chance are as many further off as close by (near: how many within half as far), and what is over
+ * that is a twelfth of the samples or more. */
+static int is_shared(const sset *A, const sset *B, const grid *gb, const int *ix, int n, const simil *T, int near, double step) {
+    int on = on_lines(A, B, gb, ix, n, T, 1.5 * step, NULL, NULL, NULL), off = 0;
     for (int z = 0; z < 4; z++) {
         simil U = *T;
         U.tx += (z & 1 ? 9 : -9) * step, U.ty += (z & 2 ? 8 : -8) * step;
-        off += on_lines(A, B, gb, ix, n, &U, 1.5 * step, NULL, NULL);
+        off += on_lines(A, B, gb, ix, n, &U, 1.5 * step, NULL, NULL, NULL);
     }
     if (getenv("B1U_IB_LID")) {
         pt c = P((A->box[0] + A->box[2]) / 2, (A->box[1] + A->box[3]) / 2), m = psub(sim_apply(T, c), c);
-        fprintf(stderr, "ib: a move of %.1f %.1f at the middle, scale %.3f: %d of %d on lines, %d by chance\n", m.x, m.y, sqrt(T->lr * T->lr + T->li * T->li), on, n, off / 4);
+        fprintf(stderr, "ib: a move of %.1f %.1f at the middle, scale %.3f: %d of %d on lines, %d close by, %d by chance\n", m.x, m.y, sqrt(T->lr * T->lr + T->li * T->li), on, n, near, off / 4);
     }
-    return 5 * on >= n && on >= 0.4 * off;
+    return 5 * on >= n && on >= 0.4 * off && 12 * (2 * near - on) >= n;
 }
 
 /* The moves much of the drawing shares, JT_PANS at most (how many; -1 when out of memory). What lies behind
  * the figures pans as one, however its lines run, and from close by the next of a row of lines looks as good a
- * partner as a line's own. Staying where it is comes first. Then each sample that does not lie on a line of
- * B's (gb over them) as it is votes for every move, up to a fifth of the diagonal long, that lays it on one that
- * runs its way and goes with its sides; and the move the most are for is fitted, as a similarity, to the
- * samples it lays on lines. Then the same again for the samples that one leaves. */
+ * partner as a line's own. Staying where it is comes first, or close to there, where that lays a tenth more
+ * samples on lines of B's (gb over them). Then each sample that does not lie on one as it is votes for every
+ * move, up to a fifth of the diagonal long, that lays it on one that runs its way and goes with its sides; and the
+ * move the most are for is fitted, as a similarity, to the samples it lays on lines. Then the same again for the
+ * samples that one leaves. */
 static int shared_moves(const sset *A, const sset *B, const grid *gb, double diag, double step, simil *pan) {
     enum { VOTERS = 2000 };
     double R = 0.2 * diag;
     int r0 = (int)(R / step), W = 2 * r0 + 1, nl = A->n, np = 0, rc = -1;
     int *left = malloc(sizeof(int) * 2 * (size_t)(A->n + 1)), *ix = left ? left + A->n + 1 : NULL;
     float *hist = malloc(sizeof(float) * (size_t)W * W), *tmp = malloc(sizeof(float) * (size_t)W * W);
-    pt *px = malloc(sizeof(pt) * 2 * (VOTERS + 1)), *py = px ? px + VOTERS + 1 : NULL;
+    pt *px = malloc(sizeof(pt) * 3 * (VOTERS + 1)), *py = px ? px + VOTERS + 1 : NULL, *pn = px ? py + VOTERS + 1 : NULL;
     if (!left || !hist || !tmp || !px) goto done;
     for (int i = 0; i < nl; i++) left[i] = i;
     for (int round = 0; np < JT_PANS && nl > 60 && 5 * nl >= A->n; round++) {
@@ -2291,12 +2345,19 @@ static int shared_moves(const sset *A, const sset *B, const grid *gb, double dia
                 if (hist[c] > hist[b]) b = c;
             T.tx = (b % W - r0) * step, T.ty = (b / W - r0) * step;
             for (int it = 0; it < 12; it++) {
-                int m = on_lines(A, B, gb, ix, n, &T, step * (6 - it / 3.0), px, py);
+                int m = on_lines(A, B, gb, ix, n, &T, step * (6 - it / 3.0), px, py, pn);
                 if (m < 20) break;
                 T = procrustes(px, py, NULL, m, 0.8, 1.25);
             }
         }
-        if (!is_shared(A, B, gb, ix, n, &T, step)) {
+        simil U = T;
+        for (int it = 0; it < 8; it++) {
+            int m = on_lines(A, B, gb, ix, n, &U, step * (3 - it / 4.0), px, py, pn);
+            if (m < 20 || !fit_across(&U, px, py, pn, m, diag / 4)) break;
+        }
+        int on = on_lines(A, B, gb, ix, n, &T, 0.75 * step, NULL, NULL, NULL), on2 = on_lines(A, B, gb, ix, n, &U, 0.75 * step, NULL, NULL, NULL);
+        if (on2 > (round ? 1 : 1.1) * on) T = U, on = on2;
+        if (!is_shared(A, B, gb, ix, n, &T, on, step)) {
             if (round) break;
             continue;
         }
@@ -2398,9 +2459,9 @@ done:
  * moves chosen together (joint_moves), which may take any of the three where it is the cheapest, and
  * a last, finer displacement over those, by the lines that found a partner. fa and fb: the lines
  * that are fills' outlines. y gets where each sample lands and rot its turn (a unit complex
- * number). */
+ * number), and ly the moves much of the drawing shares (in keys in ink). */
 static int register_sets(const sset *A, const sset *B, const unsigned char *fa, const unsigned char *fb, double diag, double step, double h, simil *gs,
-                         pt *y, pt *rot) {
+                         pt *y, pt *rot, layers *ly) {
     grid gb, ga;
     memset(&ga, 0, sizeof ga);
     if (grid_build(&gb, B->p, B->n, fmax(4 * step, diag / 200))) {
@@ -2765,11 +2826,9 @@ static int register_sets(const sset *A, const sset *B, const unsigned char *fa, 
         simil pan[JT_PANS];
         int npan = A->sd ? shared_moves(A, B, &gb, diag, step, pan) : 0;
         /* (from where the whole's move has them) */
-        for (int z = 0; z < npan; z++) {
-            simil back = sim_back(&s), T = pan[z];
-            pt o = sim_apply(&T, P(back.tx, back.ty));
-            pan[z] = (simil){T.lr * back.lr - T.li * back.li, T.lr * back.li + T.li * back.lr, o.x, o.y};
-        }
+        simil back = sim_back(&s);
+        for (int z = 0; z < npan; z++) ly->s[z] = pan[z], pan[z] = sim_after(&pan[z], &back);
+        ly->n = npan > 0 ? npan : 0;
         if (npan < 0 || joint_moves(A, B, fa, fb, &s, y0, ways, place, 3, pan, npan, step, h, pa, has)) goto done;
         for (int i = 0; i < n; i++) y0[i] = padd(y0[i], pa[i]);
         for (int i = 0; i < n; i++) pb[i] = prot(A->t[i], sr.x, sr.y);
@@ -6038,6 +6097,7 @@ typedef struct {
      * far along that, and where the point is from there, along and across the line */
     int *tk, *tj;
     double *tu, *ta, *tn;
+    signed char *ly;    /* and the move much of the drawing shares that a point off the lines goes with, or -1 (skins_layers) */
     /* a solid: where each point is in the other key, and what it is: 0 this key's alone, 1 both keys',
      * 2 this key's, drawn in to its foot in the other, 3 the other's, drawn out from its foot in this */
     pt *o;
@@ -6054,7 +6114,7 @@ typedef struct {
 } solids;
 
 static void skin_free(skin *z) {
-    free(z->r0), free(z->p), free(z->pin), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->anc), free(z->aw);
+    free(z->r0), free(z->p), free(z->pin), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->anc), free(z->aw), free(z->ly);
     free(z->o), free(z->f), free(z->oan), free(z->oaw);
     memset(z, 0, sizeof *z);
 }
@@ -6705,7 +6765,7 @@ done:
 }
 
 static int match_geometry(const drawing *A, const drawing *B, const ground *gr, const unsigned char *useA, const unsigned char *useB, double step,
-                          double h, solids *so, trackv *tv) {
+                          double h, solids *so, layers *ly, trackv *tv) {
     sset SA, SB;
     memset(&SA, 0, sizeof SA);
     memset(&SB, 0, sizeof SB);
@@ -6774,7 +6834,7 @@ static int match_geometry(const drawing *A, const drawing *B, const ground *gr, 
     }
     simil gs = {1, 0, 0, 0};
     if (SA.n && SB.n) {
-        if (register_sets(&SA, &SB, fla, flb, diag, step, h, &gs, y, rot)) goto done;
+        if (register_sets(&SA, &SB, fla, flb, diag, step, h, &gs, y, rot, ly)) goto done;
     } else
         for (int i = 0; i < SA.n; i++) y[i] = SA.p[i], rot[i] = P(1, 0);
     if (grid_build(&gb, SB.p, SB.n, fmax(4 * step, diag / 200))) goto done;
@@ -8642,6 +8702,33 @@ static pt spiral_at(const simil *s, double th, double sc, pt ca, pt cb, double u
     return P(mr * ca.x - mi * ca.y + s->tx * fr - s->ty * fi, mi * ca.x + mr * ca.y + s->tx * fi + s->ty * fr);
 }
 
+/* the similarity u of the way from leaving things be to s, as a part of the drawing goes that s takes */
+static simil sim_part(const simil *s, double u, int arcs) {
+    simil r = {1, 0, u * s->tx, u * s->ty};
+    double dr = s->lr - 1, di = s->li, den = dr * dr + di * di, m, sn, cs;
+    if (!arcs) return (simil){1 + u * dr, u * di, r.tx, r.ty};
+    if (den < 1e-14) return r;
+    ib_sincos(ib_atan2(s->li, s->lr) * u, &sn, &cs);
+    m = 1 - u + u * sqrt(s->lr * s->lr + s->li * s->li);
+    r.lr = m * cs, r.li = m * sn;
+    double qr = r.lr - 1, fr = (qr * dr + r.li * di) / den, fi = (r.li * dr - qr * di) / den;
+    r.tx = s->tx * fr - s->ty * fi, r.ty = s->tx * fi + s->ty * fr;
+    return r;
+}
+
+/* where the moves much of the drawing shares take each key's places at u. What stays where it is stays; the
+ * bend of the path through the keys (shift) is for the others, when nothing does */
+static void layers_at(layers *L, double u, int arcs, pt shift) {
+    int stay = 0;
+    for (int z = 0; z < L->n; z++) stay |= L->s[z].lr == 1 && L->s[z].li == 0 && L->s[z].tx == 0 && L->s[z].ty == 0;
+    for (int z = 0; z < L->n; z++) {
+        simil b = sim_back(&L->s[z]);
+        L->at[0][z] = sim_part(&L->s[z], u, arcs);
+        if (!stay) L->at[0][z].tx += shift.x, L->at[0][z].ty += shift.y;
+        L->at[1][z] = sim_after(&L->at[0][z], &b);
+    }
+}
+
 /* the vertices at u: every link turned by its share of its rotation and stretched by its share
  * of its change of length, fitted by least squares; each part's centre on its spiral, plus the
  * bend of the path through the keys (shift). arcs = 0: the straight average, for comparison. */
@@ -8984,6 +9071,7 @@ typedef struct {
     /* keys in ink: their solids; each key's solids and colour areas (skins_build), in its order; how
      * many of the tracks are lines (the rest are the solids' outlines, rims_build) */
     ground gr[2];
+    layers ly;
     solids so;
     skin *sk[2], **fills[2]; /* (its colour areas, and all of them in its order) */
     int nsk[2], nfills[2], nline;
@@ -9094,7 +9182,7 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
                         break;
                     }
             }
-        if (match_geometry(A, B, g->gr, useA, useB, g->step, g->h, &g->so, &g->tv)) goto done;
+        if (match_geometry(A, B, g->gr, useA, useB, g->step, g->h, &g->so, &g->ly, &g->tv)) goto done;
     } else if (A->kind && solids_as_paired(g)) goto done;
     for (int i = 0; i < g->tv.n; i++) {
         int k = g->tv.t[i].kind;
@@ -9490,21 +9578,33 @@ static int cmp_xing(const void *a, const void *b) {
 /* the cells of a w x h grid (cells of cs from (x0, y0)) whose centres a shape covers: its rings
  * (closed, rn[k] points at ring[k]) by its fill rule; those cells are set to val, others left */
 static int fill_shape(int *m, int w, int h, double x0, double y0, double cs, pt *const *ring, const int *rn, int nr, int evenodd, int val) {
-    int ne = 0;
-    for (int k = 0; k < nr; k++) ne += rn[k];
-    xing *xs = malloc(sizeof(xing) * (size_t)(ne + 1));
-    if (!xs) return -1;
-    for (int j = 0; j < h; j++) {
-        double yc = y0 + (j + 0.5) * cs;
-        int nx = 0;
+    int *row = calloc((size_t)h + 2, sizeof(int)); /* where each row's crossings start */
+    xing *all = NULL;
+    if (!row) return -1;
+    for (int pass = 0; pass < 2; pass++) {
         for (int k = 0; k < nr; k++)
             for (int i = 0; i < rn[k]; i++) {
-                pt a = ring[k][i], b = ring[k][(i + 1) % rn[k]];
-                if ((a.y <= yc) == (b.y <= yc)) continue;
-                xs[nx].x = a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y);
-                xs[nx].dir = b.y > a.y ? 1 : -1;
-                nx++;
+                pt a = ring[k][i], b = ring[k][i + 1 < rn[k] ? i + 1 : 0];
+                double lo = (fmin(a.y, b.y) - y0) / cs - 1.5, hi = (fmax(a.y, b.y) - y0) / cs + 0.5; /* (a row to spare each way) */
+                if (!(hi >= 0 && lo < h)) continue;
+                for (int j = lo > 0 ? (int)lo : 0; j < h && j <= hi; j++) {
+                    double yc = y0 + (j + 0.5) * cs;
+                    if ((a.y <= yc) == (b.y <= yc)) continue;
+                    if (pass) all[row[j]++] = (xing){a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y), b.y > a.y ? 1 : -1};
+                    else row[j + 1]++;
+                }
             }
+        if (pass) break;
+        for (int j = 0; j < h; j++) row[j + 1] += row[j];
+        if (!(all = malloc(sizeof(xing) * (size_t)(row[h] + 1)))) {
+            free(row);
+            return -1;
+        }
+    }
+    for (int j = 0, at = 0; j < h; j++) { /* (row j's end is now in row[j]) */
+        xing *xs = all + at;
+        int nx = row[j] - at;
+        at = row[j];
         if (nx < 2) continue;
         qsort(xs, (size_t)nx, sizeof(xing), cmp_xing);
         int wind = 0;
@@ -9517,7 +9617,7 @@ static int fill_shape(int *m, int w, int h, double x0, double y0, double cs, pt 
             for (int i = a; i < b; i++) m[(size_t)j * w + i] = val;
         }
     }
-    free(xs);
+    free(row), free(all);
     return 0;
 }
 
@@ -10649,6 +10749,7 @@ static int lid_curves(gap *g) {
  * the drawing is one of the second key's half of the move (0: the first key's) */
 static int lines_place(gap *g, double u, int half, int arcs, pt shift) {
     motion_eval(&g->M, u, arcs, shift);
+    layers_at(&g->ly, u, arcs, shift);
     double uc = clampd(u, 0, 1), uh = half ? fmax(uc, 0.5) : fmin(uc, 0.5 - 1e-9);
     for (int k = 0; k < g->tv.n; k++) {
         track *t = &g->tv.t[k];
@@ -10818,16 +10919,315 @@ static void skin_even(const gap *g, const skin *z, pt *q, const pt *miss, const 
     }
 }
 
+/* the edges between two of a key's colours where they show, as points: the area each is an edge of and its
+ * point, where it is, the way it runs, the colours on its left and right, and which of the few of the two
+ * keys those are (FEW: none) */
+typedef struct {
+    int *z, *i, n;
+    pt *p, *t;
+    float *c;
+    unsigned char *few;
+    grid g;
+} edgepts;
+
+static void edgepts_free(edgepts *E) {
+    free(E->z), free(E->i), free(E->p), free(E->t), free(E->c), free(E->few), grid_free(&E->g);
+}
+
+static int edgepts_build(const gap *g, int key, edgepts *E) {
+    int tot = 0;
+    double off = 1.2 * g->step;
+    for (int s = 0; s < g->nsk[key]; s++) tot += g->sk[key][s].n;
+    E->z = malloc(sizeof(int) * (size_t)(tot + 1)), E->i = malloc(sizeof(int) * (size_t)(tot + 1)), E->few = malloc(2 * (size_t)(tot + 1));
+    E->p = malloc(sizeof(pt) * (size_t)(tot + 1)), E->t = malloc(sizeof(pt) * (size_t)(tot + 1)), E->c = malloc(sizeof(float) * 6 * (size_t)(tot + 1));
+    if (!E->z || !E->i || !E->p || !E->t || !E->c || !E->few) return -1;
+    for (int s = 0; s < g->nsk[key]; s++) {
+        const skin *z = &g->sk[key][s];
+        for (int r = 0; r < z->nr; r++) {
+            int a = z->r0[r], n = z->r0[r + 1] - a;
+            for (int i = 0; i < n; i++) {
+                pt p = z->p[a + i], t = pnorm(psub(z->p[a + (i + 1) % n], z->p[a + (i + n - 1) % n])), o = pmul(P(-t.y, t.x), off);
+                float *c = E->c + 6 * E->n, d = 0;
+                if (ground_at(&g->gr[key], padd(p, o), c) != 1 || ground_at(&g->gr[key], psub(p, o), c + 3) != 1) continue;
+                for (int k = 0; k < 3; k++) d += (c[k] - c[3 + k]) * (c[k] - c[3 + k]);
+                if (d < 4) continue;
+                E->z[E->n] = s, E->i[E->n] = a + i, E->p[E->n] = p, E->t[E->n++] = t;
+            }
+        }
+    }
+    return grid_build(&E->g, E->p, E->n, 4 * g->step);
+}
+
+/* how far across it, within r (three sample spacings at most), the nearest edge of E's is that is like edge k of O's
+ * taken by T: it runs its way, and what the one side has over the other is much the same; r when there
+ * is none. at: which */
+static double edge_off(const edgepts *E, const edgepts *O, int k, const simil *T, double step, double r, int *at) {
+    const grid *g = &E->g;
+    const float *c = O->c + 6 * k;
+    double m = sqrt(T->lr * T->lr + T->li * T->li), best = r;
+    pt q = sim_apply(T, O->p[k]), t = prot(O->t[k], T->lr / m, T->li / m);
+    float d[3], d2 = 0;
+    *at = -1;
+    if (!E->n) return r;
+    for (int i = 0; i < 3; i++) d[i] = c[i] - c[3 + i], d2 += d[i] * d[i];
+    int cx = grid_cell(g, q.x, g->x0, g->gw), cy = grid_cell(g, q.y, g->y0, g->gh);
+    for (int y = cy > 0 ? cy - 1 : 0; y <= cy + 1 && y < g->gh; y++)
+        for (int x = cx > 0 ? cx - 1 : 0; x <= cx + 1 && x < g->gw; x++)
+            for (int e = g->start[y * g->gw + x]; e < g->start[y * g->gw + x + 1]; e++) {
+                int j = g->idx[e];
+                pt v = psub(q, E->p[j]);
+                double along = pdot(t, E->t[j]), ac = fabs(pcross(E->t[j], v));
+                if (ac >= best || fabs(pdot(E->t[j], v)) > step || fabs(along) < 0.85) continue;
+                const float *f = E->c + 6 * j;
+                float o = 0;
+                for (int i = 0; i < 3; i++) {
+                    float w = d[i] - (along > 0 ? f[i] - f[3 + i] : f[3 + i] - f[i]);
+                    o += w * w;
+                }
+                if (o <= 0.4f * d2 + 9) best = ac, *at = j;
+            }
+    return best;
+}
+
+/* What goes with the moves much of the drawing shares (layers), of what is round each place of a key: how much with
+ * each, and how much with none, in cells a line spacing wide, apart for each of the few colours */
+typedef struct {
+    float *h;
+    int w, hh, n;
+    double x0, y0, cs;
+} layplane;
+
+static float *plane_at(const layplane *L, pt p) {
+    double fx = floor((p.x - L->x0) / L->cs), fy = floor((p.y - L->y0) / L->cs);
+    int x = fx > 0 ? fx < L->w - 1 ? (int)fx : L->w - 1 : 0, y = fy > 0 ? fy < L->hh - 1 ? (int)fy : L->hh - 1 : 0;
+    return L->h + ((size_t)y * L->w + x) * (FEW + 1) * (size_t)(L->n + 1);
+}
+
+/* blurred: 1 2 1 each way, twice */
+static void plane_blur(layplane *L, float *line) {
+    size_t v = (FEW + 1) * (size_t)(L->n + 1);
+    for (int pass = 0; pass < 4; pass++) {
+        int along = pass & 1 ? L->hh : L->w, rows = pass & 1 ? L->w : L->hh;
+        size_t by = pass & 1 ? L->w * v : v, o = pass & 1 ? v : L->w * v;
+        for (int r = 0; r < rows; r++)
+            for (size_t k = 0; k < v; k++) {
+                float *q = L->h + r * o + k;
+                for (int i = 0; i < along; i++) line[i] = q[(size_t)i * by];
+                for (int i = 0; i < along; i++) q[(size_t)i * by] = 2 * line[i] + (i ? line[i - 1] : 0) + (i + 1 < along ? line[i + 1] : 0);
+            }
+    }
+}
+
+/* the moves much of the drawing shares fitted to the edges of its colour areas as well, each to those it lays
+ * near one like them */
+static int layers_fit(gap *g, const edgepts *E) {
+    int st = E[0].n / 4000 + 1, m0 = E[0].n / st + 2;
+    pt *a = malloc(sizeof(pt) * 3 * (size_t)m0);
+    if (!a) return -1;
+    for (int z = 0; z < g->ly.n; z++) {
+        simil T = g->ly.s[z], U = T;
+        int on[2] = {0, 0};
+        for (int it = 0; it < 7; it++) {
+            int m = 0, c = 0, j;
+            double r = g->step * fmax(0.75, 2 - it / 4.0);
+            for (int k = 0; k < E[0].n; k += st) {
+                double d = edge_off(&E[1], &E[0], k, &U, g->step, r, &j);
+                if (j < 0) continue;
+                c += d < 0.5 * g->step, a[m] = E[0].p[k], a[m0 + m] = E[1].p[j], a[2 * m0 + m++] = P(-E[1].t[j].y, E[1].t[j].x);
+            }
+            if (!it) on[0] = c;
+            on[1] = c;
+            if (it == 6 || m < 100 || !fit_across(&U, a, a + m0, a + 2 * m0, m, 0.25 * g->A->diag)) break;
+        }
+        if (getenv("B1U_IB_LID")) {
+            pt c = P(g->A->info.viewbox[2] / 2, g->A->info.viewbox[3] / 2), p = psub(sim_apply(&T, c), c), q = psub(sim_apply(&U, c), c);
+            fprintf(stderr, "ib: layer %d %.1f %.1f x%.3f: %d edges of %d; fitted %.1f %.1f x%.3f: %d\n", z, p.x, p.y, sqrt(T.lr * T.lr + T.li * T.li), on[0], m0, q.x, q.y, sqrt(U.lr * U.lr + U.li * U.li), on[1]);
+        }
+        if (on[1] > 1.1 * on[0] + 10) g->ly.s[z] = U;
+    }
+    free(a);
+    return 0;
+}
+
+/* What the edges of the colour areas go with. One on a line goes with the line. An edge between two colours
+ * with no line on it goes with one of the moves much of the drawing shares, where the other key has an edge like
+ * it there: as those within four line spacings of it along the outline are for, between where that leaves a line
+ * and where it meets one, and as most of what is round it with its colours goes, edges and lines. What does not show,
+ * under the edge of another area, goes as that one. What none of the moves explains rides (skin_place). */
+static int skins_layers(gap *g) {
+    enum { N = JT_PANS + 1 };
+    edgepts E[2];
+    layplane L = {NULL, 0, 0, g->ly.n, g->A->info.viewbox[0], g->A->info.viewbox[1], g->h};
+    const int nl = g->ly.n, W = (int)ceil(4 * g->h / g->step);
+    int rc = -1, most = 1, np = 0, *ix = NULL, *who = NULL, *o0 = NULL;
+    double *cum = NULL, pal[FEW][3];
+    float *ev = NULL, *win = NULL, *col = NULL, *line = NULL;
+    unsigned char *known = NULL;
+    signed char *lab = NULL;
+    memset(E, 0, sizeof E);
+    for (int key = 0; key < 2; key++)
+        for (int s = 0; s < g->nsk[key]; s++) {
+            memset(g->sk[key][s].ly, -1, (size_t)g->sk[key][s].n + 1);
+            most = g->sk[key][s].n > most ? g->sk[key][s].n : most;
+        }
+    if (!nl) return 0;
+    L.w = (int)ceil(g->A->info.viewbox[2] / L.cs) + 1, L.hh = (int)ceil(g->A->info.viewbox[3] / L.cs) + 1;
+    const size_t cells = (size_t)L.w * L.hh * (FEW + 1) * (size_t)(nl + 1);
+    if (edgepts_build(g, 0, &E[0]) || edgepts_build(g, 1, &E[1]) || layers_fit(g, E)) goto done;
+    {
+        int n = 2 * (E[0].n + E[1].n);
+        col = malloc(sizeof(float) * 3 * (size_t)(n + 1)), known = malloc((size_t)n + 1);
+        if (!col || !known) goto done;
+        memset(known, 1, (size_t)n + 1);
+        memcpy(col, E[0].c, sizeof(float) * 6 * (size_t)E[0].n), memcpy(col + 6 * E[0].n, E[1].c, sizeof(float) * 6 * (size_t)E[1].n);
+        if ((np = few_colours(col, known, n, pal)) < 0) goto done;
+        for (int key = 0; key < 2; key++)
+            for (int k = 0; k < 2 * E[key].n; k++) {
+                int f = few_of(pal, np, E[key].c + 3 * k);
+                E[key].few[k] = (unsigned char)(f < 0 ? FEW : f);
+            }
+    }
+    L.h = malloc(sizeof(float) * (cells + 1)), line = malloc(sizeof(float) * (size_t)(L.w > L.hh ? L.w : L.hh));
+    cum = malloc(sizeof(double) * (size_t)(most + 1) * N), ix = malloc(sizeof(int) * (size_t)(most + 1));
+    if (!L.h || !line || !cum || !ix) goto done;
+    for (int key = 0; key < 2; key++) {
+        const edgepts *e = &E[key];
+        simil to[JT_PANS];
+        int tot = 0;
+        free(ev), free(win), free(lab), free(who), free(o0);
+        ev = malloc(sizeof(float) * (size_t)(e->n + 1) * nl), win = calloc((size_t)(e->n + 1) * N, sizeof(float)), lab = malloc((size_t)e->n + 1);
+        o0 = malloc(sizeof(int) * (size_t)(g->nsk[key] + 1));
+        if (!ev || !win || !lab || !o0) goto done;
+        for (int s = 0; s < g->nsk[key]; s++) o0[s] = tot, tot += g->sk[key][s].n;
+        if (!(who = malloc(sizeof(int) * (size_t)(tot + 1)))) goto done;
+        memset(who, -1, sizeof(int) * (size_t)(tot + 1));
+        for (int z = 0; z < nl; z++) to[z] = key ? sim_back(&g->ly.s[z]) : g->ly.s[z];
+        for (int k = 0; k < e->n; k++) {
+            who[o0[e->z[k]] + e->i[k]] = k;
+            for (int z = 0; z < nl; z++) {
+                int j;
+                double d = edge_off(&E[!key], e, k, &to[z], g->step, 2 * g->step, &j) / (2 * g->step);
+                ev[k * nl + z] = (float)(1 - d * d);
+            }
+        }
+        /* what the edges near each along its outline are for (win: each move's, and how many they are) */
+        for (int s = 0; s < g->nsk[key]; s++) {
+            const skin *z = &g->sk[key][s];
+            for (int r = 0; r < z->nr; r++) {
+                int a = z->r0[r], n = z->r0[r + 1] - a, i0 = 0;
+                while (i0 < n && z->tk[a + i0] < 0) i0++;
+                int ring = i0 == n;
+                for (int i = ring ? 0 : 1; i < (ring ? 1 : n);) {
+                    int m = 0;
+                    if (!ring && z->tk[a + (i0 + i) % n] >= 0) {
+                        i++;
+                        continue;
+                    }
+                    while (m < n && (ring || z->tk[a + (i0 + i + m) % n] < 0)) ix[m] = who[o0[s] + a + (ring ? m : (i0 + i + m) % n)], m++;
+                    i += m;
+                    for (int c = 0; c < N; c++) cum[c] = 0;
+                    for (int k = 0; k < m; k++)
+                        for (int c = 0; c < N; c++) cum[(k + 1) * N + c] = cum[k * N + c] + (ix[k] < 0 ? 0 : c == JT_PANS ? 1 : c < nl ? ev[ix[k] * nl + c] : 0);
+                    for (int k = 0; k < m; k++) {
+                        int lo = k - W, hi = k + W + 1;
+                        if (ix[k] < 0) continue;
+                        if (ring && hi - lo > m) lo = 0, hi = m;
+                        for (int c = 0; c < N; c++) {
+                            double v = 0;
+                            for (int w = ring ? -1 : 0; w <= (ring ? 1 : 0); w++) { /* (a ring's go round it) */
+                                int x0 = lo - w * m > 0 ? lo - w * m : 0, x1 = hi - w * m < m ? hi - w * m : m;
+                                if (x1 > x0) v += cum[x1 * N + c] - cum[x0 * N + c];
+                            }
+                            win[ix[k] * N + c] = (float)v;
+                        }
+                    }
+                }
+            }
+        }
+        for (int round = 0; round < 3; round++) {
+            memset(L.h, 0, sizeof(float) * cells);
+            for (int k = 0; k < e->n; k++) {
+                float *q = plane_at(&L, e->p[k]), top = 0;
+                for (int f = 0; f < 2; f++) {
+                    float *h = q + e->few[2 * k + f] * (nl + 1);
+                    if (round) {
+                        h[lab[k] < 0 ? nl : lab[k]] += 1;
+                        continue;
+                    }
+                    for (int z = 0; z < nl; z++) h[z] += ev[k * nl + z], top = fmaxf(top, ev[k * nl + z]);
+                    h[nl] += 0.5f * (1 - top);
+                }
+            }
+            for (int k = 0; k < g->nline; k++) { /* the lines both keys have, on one colour */
+                const track *t = &g->tv.t[k];
+                if (t->kind != TK_PAIR || t->rim) continue;
+                for (int i = 0; i < t->n; i++) {
+                    int a = i ? i - 1 : i, b = i + 1 < t->n ? i + 1 : i;
+                    if (key && t->sk && t->sk[i] < 0) continue;
+                    pt d = pnorm(psub(t->pb[b], t->pb[a])), o = key ? d : pnorm(psub(t->pa[b], t->pa[a]));
+                    unsigned char kn[2];
+                    float c[6], top = 0;
+                    int sh = key ? t->sk ? t->sk[i] : t->sb : t->sa;
+                    ground_sides(&g->gr[key], sh, key ? t->pb[i] : t->pa[i], o, c, kn);
+                    if (kn[0] != 1 || kn[1] != 1) continue;
+                    int f = few_of(pal, np, c), f2 = few_of(pal, np, c + 3);
+                    if (f != f2) continue;
+                    float *h = plane_at(&L, key ? t->pb[i] : t->pa[i]) + (f < 0 ? FEW : f) * (nl + 1);
+                    for (int z = 0; z < nl; z++) {
+                        double ac = pcross(d, psub(sim_apply(&g->ly.s[z], t->pa[i]), t->pb[i])) / (2 * g->step);
+                        float v = ac * ac < 1 ? (float)(1 - ac * ac) : 0;
+                        h[z] += 2 * v, top = fmaxf(top, v);
+                    }
+                    h[nl] += 2 * (1 - top);
+                }
+            }
+            plane_blur(&L, line);
+            for (int k = 0; k < e->n; k++) {
+                const float *q = plane_at(&L, e->p[k]), *w = win + k * N;
+                double sum = 0, v[N], sure = w[JT_PANS] / (w[JT_PANS] + 6.0), bs = 0;
+                for (int c = 0; c <= nl; c++) sum += v[c] = q[e->few[2 * k] * (nl + 1) + c] + q[e->few[2 * k + 1] * (nl + 1) + c];
+                lab[k] = -1;
+                if (w[JT_PANS] <= 0) continue;
+                for (int c = nl; c >= 0; c--) {
+                    double sc = sure * (c == nl ? 0.35 : w[c] / w[JT_PANS]) + (1 - 0.5 * sure) * (sum > 0 ? v[c] / sum : 0);
+                    if (sc >= bs) bs = sc, lab[k] = (signed char)(c == nl ? -1 : c);
+                }
+            }
+        }
+        for (int k = 0; k < e->n; k++) g->sk[key][e->z[k]].ly[e->i[k]] = lab[k];
+        int num[JT_PANS + 2] = {0};
+        for (int s = 0; s < g->nsk[key]; s++) {
+            skin *z = &g->sk[key][s];
+            for (int i = 0; i < z->n; i++) {
+                if (z->tk[i] >= 0) z->ly[i] = -1;
+                else if (who[o0[s] + i] < 0) { /* as the nearest edge that shows, within three sample spacings */
+                    int j = e->n ? grid_nn(&e->g, e->p, NULL, NULL, 0, z->p[i], P(0, 0), 3 * g->step, 0) : -1;
+                    if (j >= 0) z->ly[i] = lab[j];
+                }
+                num[z->tk[i] >= 0 ? JT_PANS + 1 : z->ly[i] < 0 ? JT_PANS : z->ly[i]]++;
+            }
+        }
+        if (getenv("B1U_IB_LID"))
+            fprintf(stderr, "ib: key %d's area edges: %d on lines, %d %d %d with a shared move, %d ride\n", key + 1, num[JT_PANS + 1], num[0], num[1], num[2], num[JT_PANS]);
+    }
+    rc = 0;
+done:
+    edgepts_free(&E[0]), edgepts_free(&E[1]);
+    free(cum), free(ix), free(who), free(o0), free(ev), free(win), free(col), free(line), free(known), free(lab), free(L.h);
+    return rc;
+}
+
 /* where a colour area is in the drawing at hand (lines_place): its points into q, and how it lies as a
- * whole. A point on a line is where the line has it; the others ride (skin_even) */
+ * whole. A point on a line is where the line has it, one that goes with a move much of the drawing shares
+ * where that takes it; the others ride (skin_even) */
 static void skin_place(gap *g, skin *z, int key, pt *q, pt *miss, unsigned char *on) {
     const motion *M = &g->M;
     const pt *ref = key ? M->vb : M->va;
     for (int i = 0; i < z->n; i++) {
         q[i] = ride(M, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K, ref, z->p[i], M->x);
-        on[i] = z->tk[i] >= 0 && g->drawn[z->tk[i]];
+        on[i] = z->ly[i] >= 0 || (z->tk[i] >= 0 && g->drawn[z->tk[i]]);
         if (!on[i]) continue;
-        pt o = skin_on(g, z, i, key);
+        pt o = z->ly[i] >= 0 ? sim_apply(&g->ly.at[key][z->ly[i]], z->p[i]) : skin_on(g, z, i, key);
         miss[i] = psub(o, q[i]), q[i] = o;
     }
     skin_even(g, z, q, miss, on);
@@ -10913,13 +11313,15 @@ static void fill_at(const b1u_svg_shape *s, pt q, double *c) {
     for (int k = 0; k < 4; k++) c[k] = a[1 + k] + (b[1 + k] - a[1 + k]) * f;
 }
 
-/* a key's skins over a grid of cells: per cell the last over it, 1 on, or 0. at: their points (NULL: as in the key) */
-static int skins_grid(const gap *g, int key, pt *const *at, int *cell, int w, int h, double cs) {
+/* a key's skins (areas: its colour areas alone) over a grid of cells: per cell the last over it, 1 on, or 0.
+ * at: their points (NULL: as in the key) */
+static int skins_grid(const gap *g, int key, int areas, pt *const *at, int *cell, int w, int h, double cs) {
     const drawing *d = key ? g->B : g->A;
     pt **ring = NULL;
     int *rn = NULL, cap = 0, rc = -1;
     for (int i = 0; i < g->nfills[key]; i++) {
         const skin *z = g->fills[key][i];
+        if (areas && z->f) continue;
         if (z->nr > cap) {
             cap = z->nr;
             pt **r2 = realloc(ring, sizeof(pt *) * (size_t)cap);
@@ -10960,7 +11362,7 @@ static int skins_colour(gap *g, int arcs) {
             if (!z->f) skin_place(g, z, key, at[i], g->skq, g->vis), o += z->n;
         }
         memset(own, 0, sizeof(int) * nc), memset(oth, 0, sizeof(int) * nc);
-        bad = bad || skins_grid(g, key, at, own, w, h, cs) || skins_grid(g, !key, NULL, oth, w, h, cs);
+        bad = bad || skins_grid(g, key, 0, at, own, w, h, cs) || skins_grid(g, !key, 0, NULL, oth, w, h, cs);
         for (size_t c = 0; c < nc && !bad; c++) {
             if (!own[c]) continue;
             skin *z = g->fills[key][own[c] - 1];
@@ -11007,8 +11409,8 @@ static int skins_build(gap *g, int arcs) {
             size_t n = (size_t)z->n + 1;
             z->tk = malloc(sizeof(int) * n), z->tj = malloc(sizeof(int) * n);
             z->tu = malloc(sizeof(double) * n), z->ta = malloc(sizeof(double) * n), z->tn = malloc(sizeof(double) * n);
-            z->anc = calloc(n * IB_K, sizeof(int)), z->aw = calloc(n * IB_K, sizeof(double));
-            bad = bad || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->anc || !z->aw;
+            z->anc = calloc(n * IB_K, sizeof(int)), z->aw = calloc(n * IB_K, sizeof(double)), z->ly = calloc(n, 1);
+            bad = bad || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->anc || !z->aw || !z->ly;
             if (bad) break;
             skin_bind(g, z, key, &L);
             for (int i = 0; i < z->n && M->nv > 0; i++)
@@ -11018,6 +11420,7 @@ static int skins_build(gap *g, int arcs) {
         linepts_free(&L), grid_free(&gv);
         if (bad) return -1;
     }
+    if (skins_layers(g)) return -1;
     /* scratch as long as the longest outline and the longest line */
     for (int k = 0; k < g->tv.n; k++) most = g->tv.t[k].n > most ? g->tv.t[k].n : most;
     most = 8 * most + 64;
@@ -11079,22 +11482,20 @@ static void skin_spill(const gap *g, const skin *z, int key, pt *q) {
     }
 }
 
-/* the solids and the colour areas of one key, where they are in the drawing at hand, in its order and
- * its groups; w: how far their colour has turned to the other key's */
-static int put_skins(gap *g, sbuf *sb, int key, double w, double tol) {
+/* the solids and the colour areas of one key, at their points (at) in the drawing at hand, in its order and
+ * its groups; w: how far their colour has turned to the other key's. With only: those it names, in a group
+ * of their own. */
+static int put_skins(gap *g, sbuf *sb, int key, pt *const *at, const unsigned char *only, double w, double tol) {
     const drawing *d = key ? g->B : g->A;
     const char *layer = "";
     for (int i = 0; i < g->nfills[key]; i++) {
         skin *z = g->fills[key][i];
         const b1u_svg_shape *s = &d->sh[z->shape];
-        if (!z->n) continue;
-        pt *q = g->skq;
-        if (z->f) memcpy(q, g->pos + g->pos0[z->rim], sizeof(pt) * (size_t)z->n);
-        else skin_place(g, z, key, q, q + z->n, g->vis);
-        skin_spill(g, z, key, q);
-        if (strcmp(layer, s->layer)) {
+        const pt *q = at[i];
+        if (!z->n || (only && !only[i])) continue;
+        if (strcmp(layer, only ? "under" : s->layer)) {
             if (layer[0]) sb_str(sb, "</g>\n");
-            layer = s->layer, sb_printf(sb, "<g id=\"%s\">\n", layer);
+            layer = only ? "under" : s->layer, sb_printf(sb, "<g id=\"%s\">\n", layer);
         }
         double c[4];
         if (s->nstop) {
@@ -11245,13 +11646,58 @@ static int runs_out(const gap *g, const track *t, int i, int half) {
     return side;
 }
 
+/* The colours of a drawing of a move between keys in ink at u: the solids and the colour areas of the key whose
+ * half of the move it is. Where a figure goes from what is behind it, or lines part, that key's colours leave a
+ * hole: what is there is in the other key, so its colour areas that show there, where they are by now, go under
+ * them. */
+static int put_colours(gap *g, sbuf *sb, double u, double tol) {
+    const float *vb = g->A->info.viewbox;
+    int half = u >= 0.5, rc = -1, w, h;
+    double cs = 0.5 * g->step;
+    while ((double)vb[2] * vb[3] > 4e6 * cs * cs) cs *= 2;
+    w = (int)ceil(vb[2] / cs), h = (int)ceil(vb[3] / cs);
+    pt *q[2] = {NULL, NULL}, **at[2] = {NULL, NULL};
+    int *own = calloc((size_t)w * h, sizeof(int)), *oth = calloc((size_t)w * h, sizeof(int));
+    unsigned char *show = calloc((size_t)g->nfills[!half] + 1, 1);
+    if (!own || !oth || !show) goto done;
+    for (int key = 0; key < 2; key++) {
+        int tot = 0, n = g->nfills[key];
+        for (int i = 0; i < n; i++) tot += g->fills[key][i]->n;
+        q[key] = malloc(sizeof(pt) * (size_t)(tot + 1)), at[key] = malloc(sizeof(pt *) * (size_t)(n + 1));
+        if (!q[key] || !at[key]) goto done;
+        for (int i = 0, o = 0; i < n; i++) {
+            skin *z = g->fills[key][i];
+            at[key][i] = q[key] + o, o += z->n;
+            if (z->f) memcpy(at[key][i], g->pos + g->pos0[z->rim], sizeof(pt) * (size_t)z->n);
+            else skin_place(g, z, key, at[key][i], g->skq, g->vis);
+            skin_spill(g, z, key, at[key][i]);
+        }
+    }
+    if (skins_grid(g, half, 0, at[half], own, w, h, cs) || skins_grid(g, !half, 1, at[!half], oth, w, h, cs)) goto done;
+    int any = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            if (own[(size_t)y * w + x]) continue;
+            for (int b = y > 0 ? y - 1 : 0; b <= y + 1 && b < h; b++)
+                for (int a = x > 0 ? x - 1 : 0; a <= x + 1 && a < w; a++)
+                    if (oth[(size_t)b * w + a]) show[oth[(size_t)b * w + a] - 1] = 1, any = 1;
+        }
+    if (any && put_skins(g, sb, !half, at[!half], show, half ? u : 1 - u, tol)) goto done;
+    if (put_skins(g, sb, half, at[half], NULL, half ? 1 - u : u, tol)) goto done;
+    rc = 0;
+done:
+    for (int key = 0; key < 2; key++) free(q[key]), free(at[key]);
+    free(own), free(oth), free(show);
+    return rc;
+}
+
 /* a drawing of a move between keys in ink, its lines placed (lines_place) */
 static int put_ink(gap *g, sbuf *sb, double u, double tol) {
     const drawing *A = g->A, *B = g->B;
     double uc = clampd(u, 0, 1);
     int half = uc >= 0.5;
     g->npaint = 0;
-    if (put_skins(g, sb, half, half ? 1 - uc : uc, tol)) return -1;
+    if (put_colours(g, sb, uc, tol)) return -1;
     sb_str(sb, "<g id=\"lines\">\n");
     for (int oi = 0; oi < g->nline; oi++) {
         int k = g->order[oi], n = g->tv.t[k].n;
