@@ -229,10 +229,9 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
   unless the pairs then lie far apart;
 - otherwise by geometry. The first key is registered onto the second. A similarity for the
   whole drawing comes first, kept only if it fits better than no move. Then three
-  placements are tried, each finished by a smooth displacement field refined coarse to
-  fine. Each is scored by how well it lays the two keys on each other, both ways, plus
-  half how much it bends the drawing; the lowest score is kept (the bend is explained
-  below the list):
+  placements are made, each finished by a smooth displacement field refined coarse to
+  fine, and the lines' moves are chosen together, from a grid of moves and from what the
+  three say (**Moves chosen together**, below). The three are:
   - the pieces of line, each placed by its own similarity. Placing starts from what has
     not moved. Each piece joined to a placed one is turned about the point where they
     meet, by the turn that lays it best on the other key (searched all round), and then
@@ -245,31 +244,36 @@ b1u animate ib/ -o shot.avi                                     # play it back: 
     a still outline: a face turning under hair that stays, where the nearest line would
     pull each feature onto the hair.
 
-  **The bend.** Around every few points of the first key, the similarity that best carries
-  its neighbours (within 3% of the diagonal) to where the placement put them is fitted by
-  least squares. The bend is the mean squared distance that fit leaves. A part carried
-  whole costs nothing. A line slid along itself past its neighbours costs, and so does a
-  feature torn from the lines round it.
+  **Moves chosen together.** A smooth field, or a piece fitted on its own, takes a line to
+  whatever lies nearest. So where two things side by side go different ways (a face that
+  slides down inside a head whose outline holds still, as it nods; a lock of hair over a
+  brow), the lines of one are pulled onto the other's. So both drawings are cut into short
+  pieces of line, and the pieces' moves are chosen together, for the least total of:
 
-  Without the bend, the flow won on traced pencil keys because it fits closest. It fits
-  closest by sliding lines along themselves. In a blink with a head turn, it carried the
-  shut eye's fold onto the cheek and slid the jaw line 25 px down itself.
+  - how far each piece, so moved, lies from the nearest line of the other key that runs its
+    way (squared, up to nine sample spacings: a line the other key has not costs that much
+    and no more, wherever it goes);
+  - how differently two pieces move that follow on along a line, or lie near each other
+    (squared, up to twenty sample spacings: things may part, and it costs that much and no
+    more). A tie between two lines is as strong as where they lie further apart, in one key
+    or the other. A brow drawn across the hair in one key and clear of it in the other goes
+    with the face.
 
-  Measured on five consecutive key triplets of a reference clip, with the first and last
-  keys in-betweened and the middle drawing scored against the animator's own frame. With
-  the bend, the whole drawing's placement was kept on all five:
+  A piece may take any of 33 × 33 moves round the whole drawing's, or go where one of the
+  three placements has it: an arm swung about its shoulder goes further than the grid
+  reaches. A low total is searched for by sequential tree-reweighted message passing
+  (V. Kolmogorov, 2006), which need not find the lowest.
 
-  | | without the bend | with the bend |
-  |---|---|---|
-  | F-score at 2 px (summed over 5) | 3.224 | 3.235 |
-  | F-score at 4 px (summed) | 4.279 | 4.308 |
-  | chamfer distance (summed, px) | 10.44 | 10.38 |
-  | blink: left eye / right eye / nose (F at 2 px) | .461 / .502 / .401 | .607 / .602 / .721 |
-  | lines crossing in the in-betweens: blink / turn | 169 / 200 | 144 / 191 |
+  It is solved from the first key and from the second, each on its own, then once more
+  each from the other's answer. Where the two differ, the one that costs both keys less
+  stands, a region at a time. From one side only, the brows of a face that slides up can
+  look at home where the eyes were. A line has a partner when it leads to a line that
+  leads back to it. Then twice more: what has a partner is taken, and a line without one
+  looks only among what is not. A last smooth field, by the lines that found a partner,
+  finishes the placement.
 
-  The flow is still kept where it fits far better without bending much. The synthetic face
-  that turns under still bangs is one: its flow fits to 0.09 against the whole's 15.3, and
-  bends about as little.
+  This replaced a choice between the three placements: the one that fitted best and bent
+  the drawing least was kept for all of it.
 
   Where a region holds still beside one that moves, the smooth field mixes the two motions:
   an eye that slides with the face under hair that holds still lands part way, on a strand
@@ -332,7 +336,8 @@ touch (610).
 
 **Eyes that open and shut.** A lid is drawn heavier than the lines round it. A line is
 heavy if it is at least a fifth wider than the drawing's median line width and darker by
-at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy pieces that touch are taken as one.
+at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy
+pieces that touch are taken as one, but for closed lines: an iris ringed dark is no lid.
 A heavy feature can be more than its lid: the animator may draw the top of the iris heavy under
 the lid, or run the lid's end on down and back round the iris. The lid is the feature's upper
 edge: each point no more than three sample spacings under the feature's top, the top taken
@@ -364,19 +369,23 @@ with the face, and is paired as any other line.
 
 Unless what lies between the two lines says it is a lid. An eye drawn open with its lid's
 ends free (short of the lower lid) and squeezed shut low, where the lower lid is, has its
-whole lid come down, ends and all. Then the band between the two lines holds the iris in the
-open key and next to nothing in the shut one. An eye opens upward, so the open key is the one
-whose line is the upper (a line that comes down over the eye from above it, a brow lowered as
-the eye squeezes, is no lid). A pair whose ends move with it, or that lies further apart than
+whole lid come down, ends and all. Then the band between the two lines (inside it, more than a
+sample spacing from either) holds the iris in the open key and next to nothing in the shut one.
+An eye opens upward, so the open key is the one whose line is the upper (a line that comes down
+over the eye from above it, a brow lowered as the eye squeezes, is no lid). Only lines without a
+partner in the other key count: the hair round a brow that comes down with the face lies in the
+band too, but both keys have it. A pair whose ends move with it, or that lies further apart than
 three reaches, is a lid too when either:
 
-- the open key has light lines in the band (inside it, more than a sample spacing from
-  either line), at least as many samples as the lid spans in sample spacings, and the shut
-  key at most a quarter as many there;
-- or the lid is at least a pairing reach long and the same holds of the lines drawn in
-  graphite alone (stroked grey, their red, green and blue within 10 of 255 of each other).
-  The open key draws its iris there in graphite. The shut key may shade the lid there, a
-  shadow's edge in colour or a highlight, but draws no graphite line.
+- the band holds, in the open key, at least as many such samples as the lid spans in sample
+  spacings, and in the shut key at most a quarter as many. Every line counts that is not on an
+  edge of a lid, so an iris drawn as dark as its lid counts too. (Not where the placement lays
+  half of either line on the other: such a pair needs what follows);
+- or the lid is at least a pairing reach long, and the band holds half as many samples as that
+  or more in graphite in the open key (stroked grey, red, green and blue within 10 of 255 of
+  each other), and a quarter of those at most in the shut key. The open key draws its iris there
+  in graphite. The shut key may shade the lid there, a shadow's edge in colour or a highlight,
+  but draws no graphite line.
 
 A lid rides on the face as a line only one key has does, but it blends between its own two
 keys. Each point is carried with the face from both keys and mixed by the drawing's share of
@@ -426,6 +435,47 @@ the lid's sweep uncovers it (opening) or covers it (shutting). It is drawn where
 was among the shapes, so the pupil stays over the iris. From the shut key to the half-open
 one, the cut iris is uncovered like any other part only the half-open key has, and its cut
 edge, which lies where the lid stops, stays under the lid until the key.
+
+**An eye moves as one.** Between two keys that both show the iris (half open and open), its lines
+used to pair one at a time. Such short lines fit whatever lies near about as well as what they
+are, so they went part of the way and both keys' irises showed side by side. Now what the less
+open key has under its lid, down to half the lid's length below it, is laid on the other key's
+lines by one move, the one that fits it best within half the lid's length of the lids' own:
+
+- the strokes there must say where the eye goes: as many samples as the lid is long, running more
+  ways than one (a lower lid alone slides along anything). What runs along the lid itself, an iris
+  closed along it, says nothing;
+- a line that lies on the other key's where the lids take it as well as where the eye goes stays
+  with the lids. The lower lid holds still while the eye looks aside;
+- three in four of the samples must then lie within two sample spacings of the other key's lines,
+  and more of them in lines that key draws whole than in lines it has not. The eye is then one:
+  each line the other key draws whole is drawn as that key has it, moved by the one move and cut by
+  the lid. It has the look of the one iris at each key;
+- where no one move does that, the animator drew two different eyes, and each key's is in its own
+  half of the move.
+
+**An eye that looks aside under a lid that stays.** Here the lids hold still but for the face's
+own move, and the iris and the pupil slide behind them. The placement carries what touches alike.
+So it tore the iris off the lid, stopped it short of the lid, or slid the lash line along itself.
+Now each pair of heavy lines that moves with the face is tried for an eye under it, as above, with
+these differences:
+
+- either key may be the one whose lines are laid on the other's, and the outline of a tone counts
+  too when the other key has a tone of its colour there: an iris drawn as a flat colour has no
+  other line. A pupil the lid cuts, drawn across it, goes with the eye;
+- the lids' own move is taken from the lines of theirs that are the same in both keys, laid end to
+  end. The eye goes as one when its move differs from that by more than two sample spacings, and
+  either lays a tenth more of the eye on the other key's than the placement does, or the placement
+  slides a line of the lid's by over two sample spacings along itself. The lid, a lash that joins
+  it and the lower lid are then laid end to end on the same lines of the other key;
+- an outline that the lid cuts at a different place in each key is made one line, as far as
+  either key draws it. The lid shows more of the iris on one side in one key and on the other side
+  in the next. What one key alone draws goes by the same move, from the end of what both draw.
+  Where neither key draws the iris's top, under the lid, it is closed over by a smooth curve. An
+  outline the animator closed along the lid is opened there: that edge is the lid's;
+- in each drawing the lid cuts the iris where the lid is then. What one key alone draws shows,
+  outward from what both draw, up to where it is as close under the lid's line as the iris comes
+  in the keys.
 
 On the reference blink, the near eye now shuts as a lid from key 1 to key 3 and from key 2 to
 key 3. Before, it changed at the middle drawing. Its shut line in key 3 lies 27 to 30 away,
@@ -553,10 +603,12 @@ while the hair over the brow holds still. The field there is a blend of the two:
 shadow loop down the nose 10 down and 4 right, where it moves 20 down, two line spacings short.
 Fitted again from there, the nearest free points were the lines beside it, so the loop failed
 the test and vanished, and key 3's nose came in at the middle drawing: the nose switched. The
-field placed by block flow moves the nose the right way (1 right, 20 down), but it bends the
-drawing more, and the whole-drawing field wins in every pair of the clip. Voting region by region
-between the two fields, or blending them, traded one tear for another across the clip (one tooth
-of the fringe slashed across the others), and neither was kept.
+field placed by block flow moves the nose the right way (1 right, 20 down), but it bent the
+drawing more, and lost to the whole-drawing field in every pair of the clip. Voting region by
+region between the two fields, or blending them, traded one tear for another across the clip (one
+tooth of the fringe slashed across the others), and neither was kept. (The moves chosen together
+came later. They carry the face down with the nod, and this still takes the lines they leave a
+spacing off.)
 
 So a line two line spacings long or more is also fitted from its own shape: drawn as the first
 key has it, its middle where the field put the line's, then moved to the place within three line
@@ -654,7 +706,7 @@ A closed line paired all round one line has no ends. Cut wherever the line turne
 inner cuts tangled a hair clip on the reference clip (3 to 5) and poked more than before.
 
 The mouth now moves 14 down whole, the first key's corner on it till the middle drawing and
-the second key's from there, within 0.72 of where it belongs. On the five triplets of the
+the second key's from there, within 0.14 of where it belongs. On the five triplets of the
 reference clip (the first and last keys in-betweened, on twos):
 
 | | before | after |
@@ -687,9 +739,9 @@ onto one end of an open line (all but the one furthest from it). That stretch is
 first key's alone, as the ends of a line paired along part of it are: it rides the lines round
 it and goes at the middle drawing. The first key's half draws the ring whole and closed.
 
-The ring that opens into a C is now the first key's ring till the middle drawing, within 0.51
-of it, and a C from there, within 0.19 of the ring moved, its mouth 94° wide at 0.6 of the way
-and 105° at three quarters: it closes in from the 300° of the ring that pair to the second
+The ring that opens into a C is now the first key's ring till the middle drawing, within 0.58
+of it, and a C from there, within 0.26 of the ring moved, its mouth 90° wide at 0.6 of the way
+and 102° at three quarters: it closes in from the 300° of the ring that pair to the second
 key's 240°. On the reference clip, one ring is opened (the near eye, 3 to 5). Of the ink drawn
 one frame before the second key (on ones), the part more than 2 px from any of the key's falls
 there from 102 to 61 px (the five triplets: 58, 81, 61, 15 and 75). The middle drawing scores
@@ -902,6 +954,77 @@ first key has are as they were. Between each pair of keys on ones, the switch is
 7,379 px, and ends poke through a line 51 times, not 49: a junction that poked by 1.5 px in two
 drawings does so in two more (05-06), and a line that comes in at the middle drawing pokes 1.8
 px past another (06-07).
+
+**A line that parts.** A line of the first key can pair along one stretch with one line of the
+second and along the next with another, a line spacing or more away, or with a line on both
+sides of a gap in it. The second key draws nothing between the two. The bridge across was drawn
+all the way to the key, longer and longer, and went at once there. Now the line is whole in the
+first key's half, and from the middle drawing on it is what it turns into: two lines, or one with
+a gap. The samples where it parts pair with nothing. They are as many as there are steps in how
+far apart the two runs' moves take the line sideways, but no more than half of either run, and
+they go by the two moves blended, so the line bends over to both. Lids and the outlines of filled
+shapes stay whole.
+
+**A piece goes on from its own line.** Where part of a line of the second key pairs, the rest of
+it is a line only that key has, and rides the lines nearest it. Beside a line that moves another
+way it came away from its own line at an angle, or crossed what its own line keeps clear of. So
+from where the paired part ends, up to four line spacings along, the vertices of its own line
+count as nearer than any other's, less the further along, and the piece goes on from its own line.
+
+**A line in two weights.** One key can draw as one stroke what the other draws as two of
+different weight or shade: a brow heavy along most of it and light at its end. The whole line used
+to turn to the look of one of them, and to change at the key. Now each stretch turns to the look
+of the stroke it lies on, and the line is drawn in as many parts as it has looks.
+
+**What these changed.** The moves chosen together, the eye that goes as one, and the three rules
+above went in together. On the reference clip, the five triplets with their first and last keys
+in-betweened on twos, and each pair of neighbouring keys on ones:
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .510, .582, .685, .614, .869 | .503, .635, .736, .599, .908 |
+| ink that changes at the middle drawing (switch, px) | 2,016, 2,602, 2,246, 1,532, 1,021 (9,417) | 1,219, 1,455, 1,821, 1,133, 1,109 (6,737) |
+| line ends poking 1.5 or more through a line | 8, 12, 19, 9, 4 (52) | 6, 4, 8, 1, 3 (22) |
+| line ends touching a line | 618 | 590 |
+| places where a line turns back more than 120° within 2 px | 178 | 133 |
+| ink of the frame before the second key (on ones) more than 2 px from any of the key's | 165 | 33 |
+| six neighbouring pairs: switch (px), pokes, touches, turn-backs | 7,273, 51, 601, 200 | 5,374, 9, 717, 162 |
+
+The nose, the mouth and the eyes now move down with the face as the head nods, where many of them
+used to stay in place till the middle drawing. Two middle drawings score a little lower (1 to 3
+and 4 to 6), and more line ends touch a line in the neighbouring pairs.
+
+The rules were then tried on drawings they were not made with, from another clip: a man closing a
+fist and a big figure in dense ink (9 slow moves), crossed arms and fast action (13 fast ones). Each
+drawing was left out in turn and in-betweened from the two beside it, with the same settings, and
+the middle drawing scored against the animator's own:
+
+| | before | after |
+|---|---|---|
+| slow moves: F at 2 px | .712 | .718 |
+| slow moves: ink of the frame before the second key more than 2 px from any of the key's | 305 | 65 |
+| slow moves: ink that changes at the middle drawing | 9,540 | 7,052 |
+| fast moves: F at 2 px | .295 | .306 |
+| fast moves: ink of the frame before the second key more than 2 px from any of the key's | 2,230 | 317 |
+| fast moves: ink that changes at the middle drawing | 60,706 | 53,279 |
+
+An animator's middle drawing is seldom half way: it is held, or favours one key. So each move's
+drawings were also scored one by one, and the nearest to the animator's own taken:
+
+| | before | after | the nearer key, on its own |
+|---|---|---|---|
+| slow moves: F at 2 px | .838 | .847 | .812 |
+| fast moves: F at 2 px | .444 | .453 | .421 |
+
+So on fast action an in-between is only a little nearer the animator's drawing than the nearer key
+is. These drawings are inked, and the tracer breaks their fine lines and solid blacks into pieces
+that differ from key to key, which leaves little to pair. And a limb that crosses half the frame
+between two keys needs a breakdown drawn in between, as on paper.
+
+A head that nods by 6 to 30 of a 400 × 300 page, each way, in steps of 4, its hair and outline
+holding still: the middle drawing is within 1.5 of where the face belongs, with no line missing,
+in 12 of the 14, against 3 before. The two left are the nods of 30, further than the grid of moves
+reaches in full.
 
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
@@ -1149,33 +1272,33 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
 - A fold (out 60 along a gentle curve, round and back 4 below) that the second key draws as
   two lines broken in its turn, and moves 3 down, under a drawing that holds still, on even
   spacing with the lines paired by shape: all 11 lines pair, none in one key only, and a
-  quarter, half and three quarters of the way the fold is one line, 0.16, 0.22 and 0.27 off
+  quarter, half and three quarters of the way the fold is one line, 0.13, 0.16 and 0.20 off
   where it belongs, its whole length. Before, the fold was gone from the middle drawing and
   the second key's two lines were there instead, 1.56 off.
 - A mouth (a lip 40 long and its corner 20 long) that moves 14 down, its corner turned down
   in the first key and up in the second, under a drawing that holds still, on even spacing
   with the lines paired by shape: at a quarter, 0.4, half, 0.6 and three quarters of the way,
   the mouth is the first key's (before half way) or the second key's, moved that share of
-  the 14, within 0.72 of it, 97% to 100% of its length, and no curve goes back along itself.
+  the 14, within 0.14 of it, 99% to 100% of its length, and no curve goes back along itself.
   Only the second key's corner is drawn as a line of its own. Before, the corner swung round
   through the lip, 7.47 to 9.38 off.
 - A ring (radius 12) that the second key draws open, a C with its right third gone, 10 to the
   right, under a drawing that holds still, on even spacing with the lines paired by shape: a
-  quarter and 0.4 of the way it is the first key's ring, whole and closed, within 0.30 and 0.51
+  quarter and 0.4 of the way it is the first key's ring, whole and closed, within 0.32 and 0.58
   of it moved that share of the 10; at 0.6 and three quarters it is a C on the ring so moved,
-  within 0.19 and 0.17, its mouth on the right 94° and 105° wide. One line, no curve going back
+  within 0.26 and 0.24, its mouth on the right 90° and 102° wide. One line, no curve going back
   along itself, and the ring pairs with the C. Before, the ring was pressed into a D, its mouth
   shut up to the key, 1.06 to 3.95 off the ring.
 - A line 36.5 long under a drawing that holds still, which the second key draws in three
   pieces: its first 4, a bar 1.5 long just below it 13 further on with a leg down to the left
   (a Γ), and its last 4, on even spacing with the lines paired by shape. At a quarter, half and
-  three quarters of the way the line is drawn once, never going back along itself, 36.7, 37.0
-  and 37.5 long. Before, the samples at the first piece's end were left alone on the Γ's leg:
+  three quarters of the way the line is drawn once, never going back along itself, 36.5 long
+  each time. Before, the samples at the first piece's end were left alone on the Γ's leg:
   the line went back on itself by 1.05 and 2.57 at half and three quarters, 41.1 and 43.5 long.
 - A line 90 long on the right of a drawing that holds still, which the second key draws 5 to
   the right as two strokes joined end to end half way down, the lower one bent 4 to the left,
   on even spacing with the lines paired by shape: a quarter, half and three quarters of the
-  way it is one line, 0.25, 0.30 and 0.25 off where it belongs, 100%, 100% and 99% of its
+  way it is one line, 0.10, 0.14 and 0.10 off where it belongs, 100% to 101% of its
   length, and all 11 lines pair, none in one key only. Before, from the middle drawing the
   lower stroke's start was drawn as a line of its own as well: two lines, 0.45 and 0.40 off
   where the line belongs, 113% of its length, and one line only in the second key.
@@ -1184,7 +1307,7 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   moves with the drawing 8 to the left while the neck holds still (or 12 to the left, the neck
   moving 3 to the right) and draws as two strokes meeting at the corner, on even spacing with
   the lines paired by shape: a quarter, half and three quarters of the way the neck is where
-  its share of the move puts it, within 0.05, down to its end and no further, nothing comes in
+  its share of the move puts it, within 0.10, down to its end and no further, nothing comes in
   beside it, and all 12 lines pair. Before, the neck's end was carried over toward the line
   beside it, 2.57, 5.35 and 8.21 off (4.79, 9.39 and 13.79 with the neck moving), on past the
   neck's end to y 193.6, and the part of the neck it left came in at the middle drawing as a
@@ -1192,8 +1315,8 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
 - A line 40 long on the right of a drawing that holds still, beside a line 8 to its left that
   holds still too, which the second key draws 25 longer at its lower end (or 15 longer and 2
   to the right, the still line 10 to its left), on even spacing with the lines paired by
-  shape: a quarter, half and three quarters of the way the line ends within 0.06 of its share
-  of the way to the second key's end and lies within 0.12 of its place across, nothing comes
+  shape: a quarter, half and three quarters of the way the line ends within 0.07 of its share
+  of the way to the second key's end and lies within 0.13 of its place across, nothing comes
   in beside it, and all 12 lines pair. Before, its end held at the first key's (y 180), or
   lagged 1.3 to 3.8 behind its share with the line moving, and the rest came in at the middle
   drawing as a line only in the second key.
@@ -1212,15 +1335,41 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   lines pair. Before, the first key's four strokes and the second key's four were each in one
   key only, and the middle drawing had the second key's iris where that key has it (x 314, or
   305, where half way is 312, or 307.5).
+- A head that nods: the face (brows, eyes, nose, mouth, jaw) slides 14 down, 14 up or 22 up inside
+  a head whose outline and hair hold still, on even spacing with the lines paired by shape. All 27
+  lines pair, and a quarter, half and three quarters of the way every line is within 0.46 of where
+  it belongs, with none missing by more than 0.82. Before, brows and eyes were pulled onto the hair
+  and onto each other.
+- Two, three or four creases 9 apart that move 3, 6 or 9 up or down on a drawing that holds still:
+  half way each is within 0.13 of where it belongs. Moved by 9, a crease lands where its neighbour
+  was; before, they paired one along.
+- A line that the second key has two for, 14 apart, or in two dashes with a gap of 14 or 20: whole
+  in the first key's half (140.4 and 141.3 long, of 140), and from the middle drawing on the two,
+  each on its way, within 0.25. No bridge between them.
+- A brow that the second key draws half heavy and half light: half way it is 3.00 wide on the left
+  and 1.75 on the right, and at 0.95 of the way 3.90 and 1.53, as the two weights blended.
+- An eye between half open and open, both ways: its iris outlined, in a dark ring, or a tone; cut
+  along the lid in the half-open key or stopping at it; looking ahead or aside. At a tenth, half
+  and nine tenths of the way there is one iris, within 0.71 of the one an eye has there, with at
+  most 10 pixels unlike it, in the weight and shade between the keys'.
+- An eye that looks aside under a lid that stays: nine eyes, each way (an iris outlined, in a dark
+  ring or a tone, under a lid open or half open; an iris and a pupil both cut by the lid; a small
+  look and one as far as it goes). At a tenth, half and nine tenths of the way the iris is within
+  1.30 of the one an eye has there, with no pixel unlike it, and no line is in one key alone. Before,
+  all eighteen were wrong, most by 4 to 10. Over 62 such glances measured apart from the tests (the
+  lid at six heights, holding still or moving by 2 or 3), at most 2 pixels are unlike the eye
+  wanted in every one, against 10 of the 62 before.
+- A brow that comes down past a short stroke only the first key has: the stroke goes with the brow
+  till the middle drawing, 2 wide as drawn.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
   strip, far from any other tone, only the first key has. At nine shares of the move:
-  - the shared patch's centre is within 0.24 of its share of the way;
-  - the tone's area is within 2.8% of the keys' areas blended by the share (the shared
-    patch's within 1.5%): no dip and no swell;
+  - the shared patch's centre is within 0.11 of its share of the way;
+  - the tone's area is within 2.6% of the keys' areas blended by the share (the shared
+    patch's within 2.1%): no dip and no swell;
   - a patch only one key has shrinks away, or grows, within 8% of evenly;
-  - the far strip thins over the move and never goes at once: 180 of its 311 pixels at the
+  - the far strip thins over the move and never goes at once: 184 of its 311 pixels at the
     middle drawing;
   - at either end, the tone is that key's (they overlap by 1.000);
   - the middle drawing is in the keys' own grey, #b4b4be, not faded;
@@ -1244,10 +1393,10 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   over different stretches (a jaw line that runs higher in one key and lower in the
   other) does not. Such lines are each in their own key's half of the drawings. Give the
   keys matching ids, or draw a breakdown between them.
-- On the reference blink with a head turn (keys 3 and 5), 1,975 px of the second key's
-  lines still come in at the middle drawing. About 7% of it is round the far eye, found
-  drawn anew. The rest is the eyes opening, the mouth opening, the hair's whorl and the
-  tips of the bangs redrawn, and the jaw and neck drawn over different stretches.
+- On the reference blink with a head turn (keys 3 and 5), 1,546 px of the second key's lines
+  still come in at the middle drawing: the far eye, the nose and the lower lip, which the two
+  keys draw differently, the side of the face beside that eye, two hair clips and the tips of
+  the bangs.
 - A line the tracer breaks into many short pieces (an eye half hidden under hair) can pair
   piece by piece with the wrong pieces, and the pieces cross on the way.
 - A lid is found only where it is drawn heavier than most of the line, and only where its
@@ -1260,34 +1409,28 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   across the eye with the iris below it, as in the animator's frame; before, the eye was
   already open there, its iris whole. The animator's frame has the iris under the
   middle of the lid; ours has it where the open key has it, toward the outer corner, about 9
-  away, since only the open key has an iris. Scored as lines round that eye, the middle
-  drawing is more precise against the animator's (.481 to .518 within 2 px) but finds less
-  of it (.605 to .464): F at 2 px .536 to .490. Over the face, F at 2 px is .676 to .673,
-  and the five in-betweens cross 149 times, against 144, where the cut iris meets the lid.
-  The far eye is not found (its shut line is one stroke with the nose beside it, and its
-  open lid is heavy for 7 px), so it and the nose still cross each other on the way.
+  away, since only the open key has an iris. The far eye is not found (its shut line is one
+  stroke with the nose beside it, and its open lid is heavy for 7 px), so it changes at the
+  middle drawing.
 - On the triplet before it (traced keys 1 and 3), both eyes shut as lids. Half way they
   are half way down over the iris, where the animator's middle drawing still has them open:
-  the animator shuts them late. That middle drawing scores .510 at 2 px (.516 with the near
-  eye changing at the middle drawing).
-- Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
-  opens), the whole iris follows the pupil, but the field that carries the face takes part
-  of that move onto the still lines beside it: the lower lid slides along itself, and its
-  end shows as a separate short piece.
+  the animator shuts them late. That middle drawing scores .503 at 2 px, the lowest of the
+  five.
+- An eye goes as one only where the two keys' irises lie on each other by one move (three in four
+  of their samples). Where the animator drew the iris anew, larger or turned, each key's is in its
+  own half of the move and changes at the middle drawing. And one opened from half shut while it
+  looks aside is up to 10 pixels off at its edges.
+- A face that slides by more than 32 sample spacings from the whole drawing's move (23 on a
+  400 × 300 page) is past the grid of moves, and goes only as far as one of the three
+  placements takes it: a nod of 26 still comes out whole, one of 30 does not.
 - A junction holds a paired line's end only part of the way to the line it meets (the
   motion's own place for the end counts as much), so the stems' feet above still miss the
-  bar by up to 1.4. Of the 55 ends still poking through a line on the reference clip, 34
-  are of lines only one key has: carried by the lines round them, they cross the line they
-  stand on a few pixels from the end that is held (3.1 at the median).
+  bar by up to 1.4. Of the 22 ends still poking through a line on the reference clip's
+  triplets, 7 can be seen: they stand out past the line by more than 1. The others stop within
+  1 of it, inside its width.
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
-  ones), 165 px over the reference clip's five triplets lies more than 2 px from any of the
-  key's. The frame after the first key has none more than 2 px from that key's. The
-  largest single piece is a line the second key's tracing dropped (the top of the head, 5 to 7): a
-  line one key has along a stretch the other does not draw is drawn to the key.
-- A line's end drawn anew because it turns over is carried by the lines round it, as a line
-  only one key has is, not by the line it continues. Beside eyes that hold still, the
-  mouth's turned-up corner moves less than its lip: at the middle drawing its tip is 1.3
-  short of where the lip's move puts it, and the lip's end curls up into the corner by 0.9.
+  ones), 33 px over the reference clip's five triplets lies more than 2 px from any of the
+  key's. The frame after the first key has none more than 2 px from that key's.
 - The lines move in the plane. A turn in depth needs the animator's breakdowns, as on
   paper.
 - Tone goes into levels by lightness, with the warm tones in a stack of their own. Tones of
@@ -1870,7 +2013,18 @@ job's JSON.
     tone, the greys are the keys' own, and the same bytes twice;
   - a warm highlight as light as the shading round it, the shading a level darker in the
     second key: the shading keeps the keys' lavender, the highlight its cream and its place,
-    and no paper shows between them.
+    and no paper shows between them;
+  - which line goes where (each measured both ways: every line drawn against where it belongs,
+    and every line wanted against what is drawn):
+    - a face that slides 14 or 22 inside a head that holds still, and creases that move as far
+      as they lie apart;
+    - a line that parts in two, or into dashes: whole, then the two, with no bridge;
+    - a brow in two weights; a brow that comes down past a stroke only one key has;
+    - lines a little longer in one key, a stroke in the open that only one key has, a line that
+      turns off at its end, and one that stops short of another;
+    - an eye between half open and open, its iris outlined, ringed or a tone, looking ahead or
+      aside: one iris all the way, drawn as both keys draw it;
+    - an eye that looks aside under a lid that stays: nine eyes, each way.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.
