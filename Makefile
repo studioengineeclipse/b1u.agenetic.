@@ -14,7 +14,7 @@ CFLAGS  += -Iinclude -D_DEFAULT_SOURCE
 LDLIBS  += -lm -lpthread
 
 SRC_LIB := $(wildcard src/core/*.c src/fabric/*.c src/codec/*.c src/sem/*.c src/render/*.c \
-                      src/motion/*.c src/audio/*.c src/quantum/*.c src/serve/*.c src/game/*.c src/engine/*.c src/paint/*.c src/synth/*.c src/svg/*.c \
+                      src/motion/*.c src/audio/*.c src/quantum/*.c src/serve/*.c src/game/*.c src/engine/*.c src/paint/*.c src/synth/*.c src/svg/*.c src/nn/*.c \
                       src/ffi/*.c)
 OBJ_LIB := $(SRC_LIB:%.c=build/%.o)
 DEPS    := $(OBJ_LIB:.o=.d)
@@ -24,6 +24,9 @@ all: bin/b1u bin/b1u-test bin/b1u-game-demo
 build/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+# the weights the enlarger's object holds
+build/src/nn/enlarge_pack.o build/pic/src/nn/enlarge_pack.o: src/nn/realesr-animevideov3.b1w
 
 build/libb1u.a: $(OBJ_LIB)
 	@mkdir -p build

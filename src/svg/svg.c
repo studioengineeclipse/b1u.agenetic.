@@ -158,7 +158,17 @@ typedef struct {
     float vr[4];    /* Blink's visual rect for the shape (its drawable bounds), in root space */
     int vr_ok;      /* vr is known (no rotation or skew, not text or a marker's content) */
     int id1;        /* 1 + the offset of the element's id in b1u_svg.idpool, or 0 */
+    int layer1;     /* the same for the id of the outermost group it is in */
+    int mid1;       /* 1 + the index of its middle line in b1u_svg.mid, or 0 */
 } shape;
+
+/* a stroke drawn as its outline: its middle line (data-mid) and widths along it (data-width) */
+typedef struct {
+    pcmd *cmd;
+    int nc;
+    float *w;
+    int nw;
+} middle;
 
 typedef struct {
     char sel[96];
@@ -215,6 +225,8 @@ struct b1u_svg {
     int npat, cappat;
     char *idpool; /* the ids of shapes' elements, each ending in a NUL */
     int nidpool, capidpool;
+    middle *mid;
+    int nmid, capmid;
 };
 
 /* parsing context (not kept) */
@@ -253,6 +265,8 @@ typedef struct {
     long vr_unknown;    /* drawings Blink bounds that B1U does not keep (alpha 0, opacity 0) */
     const char *shape_id; /* the id of the element whose shape is being added (shape_idl bytes) */
     int shape_idl;
+    const char *layer;    /* the id of the outermost group being walked (layerl bytes), or NULL */
+    int layerl;
     int geom;           /* the shape being added: 0 a path, polyline or polygon, 1 a line, 2 a rect,
                          * circle or ellipse (LayoutSVGShape's geometry types) */
 } pctx;
@@ -1747,6 +1761,22 @@ static void shape_vr(const pctx *X, const style *st, shape *sh) {
     sh->vr_ok = isfinite(sh->vr[0]) && isfinite(sh->vr[1]) && isfinite(sh->vr[2]) && isfinite(sh->vr[3]);
 }
 
+/* an id into the pool: 1 + its offset there, or 0 for none. The same one again keeps its place. */
+static int keep_id(pctx *X, const char *id, int L) {
+    b1u_svg *s = X->s;
+    if (!id || L <= 0 || L >= 256) return 0;
+    int at = s->nsh ? s->sh[s->nsh - 1].layer1 : 0; /* the last shape's layer, most often */
+    if (at && !strncmp(s->idpool + at - 1, id, (size_t)L) && !s->idpool[at - 1 + L]) return at;
+    if (grow((void **)&s->idpool, &s->capidpool, s->nidpool + L + 1, 1)) {
+        X->failed = 1;
+        return 0;
+    }
+    memcpy(s->idpool + s->nidpool, id, (size_t)L);
+    s->idpool[s->nidpool + L] = 0;
+    s->nidpool += L + 1;
+    return s->nidpool - L;
+}
+
 static void add_shape(pctx *X, const style *st) {
     b1u_svg *s = X->s;
     int plain_rect = X->plain_rect; /* read before a pattern's content is walked */
@@ -1795,16 +1825,10 @@ static void add_shape(pctx *X, const style *st) {
         X->failed = 1;
         return;
     }
-    if (X->shape_id && !X->in_clip && !X->in_marker && X->shape_idl > 0 && X->shape_idl < 256) {
-        int L = X->shape_idl;
-        if (grow((void **)&s->idpool, &s->capidpool, s->nidpool + L + 1, 1)) {
-            X->failed = 1;
-            return;
-        }
-        memcpy(s->idpool + s->nidpool, X->shape_id, (size_t)L);
-        s->idpool[s->nidpool + L] = 0;
-        sh.id1 = s->nidpool + 1;
-        s->nidpool += L + 1;
+    if (!X->in_clip && !X->in_marker) {
+        sh.id1 = keep_id(X, X->shape_id, X->shape_idl);
+        sh.layer1 = keep_id(X, X->layer, X->layerl);
+        if (X->failed) return;
     }
     sh.c0 = s->ncmd;
     sh.nc = X->nloc;
@@ -1839,6 +1863,37 @@ static void add_shape(pctx *X, const style *st) {
     memcpy(X->shape_ctm, st->ctm, sizeof X->shape_ctm);
     if (push_item(X, IT_SHAPE, s->nsh) < 0) return;
     s->nsh++;
+}
+
+/* the middle line and widths an outlined stroke carries (data-mid, data-width) to its shape */
+static void add_middle(pctx *X, const xtag *t, const style *st, int shape) {
+    b1u_svg *s = X->s;
+    const xattr *a = attr(t, "data-mid"), *b = attr(t, "data-width");
+    if (!a || !b) return;
+    X->nloc = 0;
+    parse_path(X, a->v, a->v + a->vl);
+    middle m = {0};
+    float sc = mat_scale(st->ctm), v;
+    int cap = 0;
+    for (const char *p = b->v, *e = b->v + b->vl, *q;; p = q) {
+        p = skip_wsc(p, e);
+        if ((q = parse_float(p, e, &v)) == p || v < 0) break;
+        if (grow((void **)&m.w, &cap, m.nw + 1, sizeof(float))) X->failed = 1;
+        else m.w[m.nw++] = v * sc;
+        if (X->failed) break;
+    }
+    if (X->nloc > 1 && m.nw && !X->failed) m.cmd = malloc(sizeof(pcmd) * (size_t)X->nloc);
+    if (!m.cmd || grow((void **)&s->mid, &s->capmid, s->nmid + 1, sizeof(middle))) {
+        free(m.w), free(m.cmd);
+        return;
+    }
+    for (int i = 0; i < X->nloc; i++) {
+        pcmd c = X->loc[i];
+        for (int j = 0; j < (c.op == PC_CUBIC ? 3 : c.op == PC_CLOSE ? 0 : 1); j++) mat_apply(st->ctm, c.p[2 * j], c.p[2 * j + 1], &c.p[2 * j], &c.p[2 * j + 1]);
+        m.cmd[m.nc++] = c;
+    }
+    s->mid[s->nmid++] = m;
+    s->sh[shape].mid1 = s->nmid;
 }
 
 static float attr_len(const xtag *t, const char *name, float ref, float def) {
@@ -4048,7 +4103,11 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
             if (!st.overflow_vis && !t->selfclose) vc = vclip_begin(X);
         }
         if (t->selfclose) return p;
+        const xattr *ida = attr(t, "id");
+        int outer = !X->layer && ida && name_is(ln, lnl, "g");
+        if (outer) X->layer = ida->v, X->layerl = ida->vl;
         const char *r = walk_children(X, p, &st, depth + 1);
+        if (outer) X->layer = NULL;
         if (vc >= 0) vclip_end(X, vc, vr, vm);
         return r;
     }
@@ -4110,11 +4169,14 @@ static const char *walk_content(pctx *X, const xtag *t, const char *ln, int lnl,
         const xattr *ida = attr(t, "id");
         X->shape_id = ida ? ida->v : NULL;
         X->shape_idl = ida ? ida->vl : 0;
+        int before = X->s->nsh;
         add_shape(X, &st);
+        int me = X->s->nsh > before ? X->s->nsh - 1 : -1;
         X->shape_id = NULL;
         if (!X->in_clip && (st.mk[0][0] || st.mk[1][0] || st.mk[2][0]) &&
             (name_is(ln, lnl, "path") || name_is(ln, lnl, "line") || name_is(ln, lnl, "polyline") || name_is(ln, lnl, "polygon")))
             draw_markers(X, &st, depth);
+        if (me >= 0 && !X->in_clip && !X->in_marker) add_middle(X, t, &st, me);
         return SKIP();
     }
     /* unknown elements: draw their children as a group would */
@@ -4495,6 +4557,8 @@ void b1u_svg_free(b1u_svg *s) {
     free(s->fx);
     free(s->pat);
     free(s->idpool);
+    for (int i = 0; i < s->nmid; i++) free(s->mid[i].cmd), free(s->mid[i].w);
+    free(s->mid);
     free(s);
 }
 
@@ -4586,7 +4650,18 @@ b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
         o->join = sh->join;
         o->evenodd = sh->evenodd;
         if (sh->id1) snprintf(o->id, sizeof o->id, "%s", s->idpool + sh->id1 - 1);
+        if (sh->layer1) snprintf(o->layer, sizeof o->layer, "%s", s->idpool + sh->layer1 - 1);
         k++;
+        if (!sh->mid1) continue;
+        const middle *m = &s->mid[sh->mid1 - 1];
+        o->mid = malloc(sizeof(b1u_path_cmd) * (size_t)m->nc), o->width = malloc(sizeof(float) * (size_t)m->nw);
+        if (!o->mid || !o->width) {
+            b1u_svg_shapes_free(out, k);
+            return NULL;
+        }
+        for (int c = 0; c < m->nc; c++) o->mid[c].op = m->cmd[c].op, memcpy(o->mid[c].p, m->cmd[c].p, sizeof m->cmd[c].p);
+        memcpy(o->width, m->w, sizeof(float) * (size_t)m->nw);
+        o->nmid = m->nc, o->nwidth = m->nw;
     }
     *n = k;
     if (!k) {
@@ -4598,7 +4673,7 @@ b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
 
 void b1u_svg_shapes_free(b1u_svg_shape *sh, int n) {
     if (!sh) return;
-    for (int i = 0; i < n; i++) free(sh[i].cmd);
+    for (int i = 0; i < n; i++) free(sh[i].cmd), free(sh[i].mid), free(sh[i].width);
     free(sh);
 }
 

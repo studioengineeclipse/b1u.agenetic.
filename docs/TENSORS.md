@@ -6,8 +6,9 @@ light, and grading. The tools below work at the level of individual bits: diffs 
 ULP distance (how many representable floats apart two values are), and packs are sealed
 with SHA-256.
 
-B1U has no trained weights. Its parameters are authored by people or derived procedurally
-by the compilers. Learned corpora (`b1u learn`, see [SYNTH.md](SYNTH.md)) are data, not fitted
+The parameters of B1U's own engine are authored by people or derived procedurally by the
+compilers, not trained. One pack holds trained weights: the enlarger's network
+(`src/nn/realesr-animevideov3.b1w`, from Real-ESRGAN; see [VECTOR.md](VECTOR.md)). Learned corpora (`b1u learn`, see [SYNTH.md](SYNTH.md)) are data, not fitted
 parameters: real frames with their sources and captions. Every pack records where its numbers
 came from.
 

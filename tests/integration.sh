@@ -284,6 +284,16 @@ run "an ink drawing to png" "$B" svg "$OUT/ink.svg" -w 400 -o "$OUT/ink.png"
 if "$B" vectorize "$OUT/ink.png" --engine native -o "$OUT/ink-traced.svg" 2>&1 | grep -q "line art, 2 strokes"; then
     ok "a drawing on paper traces as line art: two strokes"
 else bad "line art not found in the ink drawing"; fi
+run "the same drawing, smaller" "$B" svg "$OUT/ink.svg" -w 240 -o "$OUT/ink-small.png"
+run "traced in ink mode" "$B" vectorize "$OUT/ink-small.png" --mode ink -o "$OUT/ink-mode.svg"
+if [ "$(grep -c data-width "$OUT/ink-mode.svg")" = 2 ] && grep -q "Real-ESRGAN" "$OUT/ink-mode.svg"; then
+    ok "ink mode: the same two strokes, with their widths, and the network named"
+else bad "ink mode"; fi
+run "enlarge a picture on 1 thread" "$B" enlarge "$OUT/ink-small.png" -o "$OUT/big1.png" --threads 1
+run "the same on 4 threads" "$B" enlarge "$OUT/ink-small.png" -o "$OUT/big4.png" --threads 4
+if cmp -s "$OUT/big1.png" "$OUT/big4.png" && [ "$(od -An -tu1 -j16 -N8 "$OUT/big1.png" | tr -s ' ')" = " 0 0 3 192 0 0 2 208" ]; then
+    ok "enlarged: 960 x 720, 4 threads = 1 thread, byte for byte"
+else bad "enlarge differs across threads or in size"; fi
 if command -v ffmpeg >/dev/null 2>&1; then
     run "vectorize a GIF's frames natively" "$B" vectorize "$OUT/sky.gif" --engine native --every 0.25 -o "$OUT/traced-gif"
     if grep -q "traced by the native tracer" "$OUT/traced-gif/frames.txt" 2>/dev/null; then ok "the frame list names the tracer"; else bad "frames.txt"; fi

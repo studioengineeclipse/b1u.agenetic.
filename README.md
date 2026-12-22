@@ -2,17 +2,23 @@
 
 B1U is a deterministic generative media engine. You give it a prompt, a scene file, or
 a hand-written atom program. It returns images, video with synchronized audio, live
-streams, and quantum-circuit results. Everything is computed by **B1U's own machine, the
-Atom Fabric**, from (input, seed). The engine uses no neural networks, no machine
-learning, no external image or audio services, and no third-party libraries. Every
-component lives in this repository: the virtual machine, the compilers, every codec, the
-synthesizer, the SVG rasterizer, and the HTTP server. It is C11 that builds with only a C
-compiler, `libc`, `libm`, and pthreads.
+streams, and quantum-circuit results. Everything a prompt makes is computed by **B1U's own
+machine, the Atom Fabric**, from (input, seed), with no neural networks and no external image
+or audio services. Every component lives in this repository: the virtual machine, the
+compilers, every codec, the synthesizer, the SVG rasterizer, and the HTTP server. It is C11
+that builds with only a C compiler, `libc`, `libm`, and pthreads, and no third-party
+libraries.
 
-The one exception is optional: `b1u vectorize` can trace pictures and video frames into
-SVG with Baidu's Unlimited-SVG model, run as a Python sidecar. Without the model it uses
-B1U's own tracer in C: cel frames become shaded colour regions, and line art becomes
-strokes. B1U's own code then draws and animates the SVGs. See [docs/VECTOR.md](docs/VECTOR.md).
+B1U also works from drawings: it traces frames and keys into SVG and draws the in-betweens.
+See [docs/VECTOR.md](docs/VECTOR.md). Two trained networks can help there, and both only
+redraw pictures you give them:
+
+- a small one is built in: `realesr-animevideov3` from
+  [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause, 1.25 MB). It enlarges
+  anime frames four times with sharp lines. `b1u enlarge` and `b1u vectorize --mode ink` use it,
+  run by B1U's own C code;
+- a large one is optional: Baidu's Unlimited-SVG, run as a Python sidecar, traces pictures into
+  SVG. Without it `b1u vectorize` uses B1U's own tracer in C.
 
 ```
 prompt ──► semantic compiler ──► scene IR (.b1s) ──► compiler ──► atom program (.b1a / .b1x)
@@ -28,7 +34,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 892 unit/property + 107 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 1198 unit/property + 113 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -230,7 +236,9 @@ different world. The world can be painted, drawn, or printed with the STROKE fin
 
 ```sh
 ./bin/b1u vectorize ref.png -o ref.svg --png        # the picture as SVG: Unlimited-SVG if installed, else the native tracer
-./bin/b1u vectorize key.png --engine native -o key.svg   # the native tracer: no model, same bytes on every machine
+./bin/b1u vectorize key.png --engine native -o key.svg   # the native tracer: same bytes on every machine
+./bin/b1u vectorize frame.png --mode ink -o frame.svg    # an inked or painted anime frame: tapering lines, solid blacks, colour
+./bin/b1u enlarge frame.png -o frame-4x.png         # four times the size, with sharp lines (Real-ESRGAN's anime network)
 ./bin/b1u vectorize clip.mp4 --every 0.5 -o shots/  # frames of a video, with frames.txt timing
 ./bin/b1u svg ref.svg -w 3840 -o ref-4k.png         # B1U's own rasterizer, any size
 ./bin/b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swing.gif   # the drawings between keys
@@ -447,10 +455,10 @@ Live streaming adapts resolution to hold the requested frame rate.
 
 ## What is real, precisely
 
-- **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library. Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
+- **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library (the one built-in network runs in B1U's own C code). Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
 - **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
-- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer posterizes soft film frames into bands of flat or shaded regions, and gives each line-art stroke one width. Drawing, animating and encoding the SVGs are B1U's own code.
+- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer posterizes soft film frames into bands of flat or shaded regions, and its line-art mode gives each stroke one width. Its ink mode keeps tapering lines and solid blacks; it first enlarges the frame with a network from Real-ESRGAN, which guesses fine detail, and the SVG says so. Drawing, animating and encoding the SVGs are B1U's own code.
 - **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
 
 ## Layout
@@ -464,7 +472,8 @@ src/render/      3D scene compiler, host animation, combat choreography
 src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
-src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing, native tracer, in-betweener
+src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing, native tracer (colour, line art, ink), in-betweener
+src/nn/          the enlarger: Real-ESRGAN's anime network (weights as a .b1w pack, with its licence) and the C code that runs it
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio
@@ -473,6 +482,7 @@ tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
 tools/eval/      evaluation gate (Python): metrics, baseline, regression check
 tools/usvg/      Unlimited-SVG sidecar (Python): image -> SVG on CUDA or CPU, used by b1u vectorize
+tools/nn/        packs the enlarger's published weights into a .b1w (Python, checks their SHA-256)
 tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
 tools/farm/      render farm (Go, stdlib only): shards a video across processes, bit-identical
 tools/api/       the HTTP API as a typed contract + client (TypeScript), with a contract test

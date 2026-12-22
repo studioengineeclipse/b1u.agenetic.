@@ -2,13 +2,12 @@
 
 B1U has a vector path next to its procedural one. A picture or a video frame is redrawn
 as an SVG by Baidu's [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG) model (MIT),
-or, with no model, by B1U's own tracer in C. The SVG is drawn by B1U's own rasterizer at
-any size. SVG layers are animated by a scene file (keys, camera, parallax, sway, traced
+or by B1U's own tracer in C. The SVG is drawn by B1U's own rasterizer at any size. SVG layers are animated by a scene file (keys, camera, parallax, sway, traced
 sequences) and exported as video with the engine's music.
 
 ```
 image / video ──► b1u vectorize ──┬─► Unlimited-SVG (Python sidecar) ──► .svg (+ cache)
-                                  └─► native tracer (C, no model) ─────► .svg
+                                  └─► native tracer (C) ───────────────► .svg
                                                                           │
 key drawings (.svg, or pencil keys traced) ──► b1u inbetween ──► in-betweens + frames.txt
                                                                           │
@@ -25,23 +24,36 @@ The pictures it traces come from somewhere else: your references, frames of a cl
 art you made. B1U's text prompts still go to the procedural engine. The procedural
 painter (PAINT/STROKE) is kept as it is; no further work is planned on it.
 
-The model is the one part of B1U that is machine learning. It runs only inside `b1u
-vectorize`, in Python (PyTorch), as a separate process. Everything after tracing is
-B1U's own C code: reading SVG, rasterizing, animating, encoding.
+Two parts of B1U are machine learning, and both work on pictures you give them:
+
+- Unlimited-SVG, which is optional. It runs inside `b1u vectorize`, in Python (PyTorch), as
+  a separate process.
+- The enlarger (below), a small network from Real-ESRGAN whose trained numbers are built
+  into the library. `b1u enlarge` and the native tracer's ink mode use it.
+
+Everything else is B1U's own C code: tracing, reading SVG, rasterizing, animating, encoding.
 
 `vectorize` picks its engine with `--engine auto|native|model`. `auto`, the default, uses
-the model when `vectorize --check` passes. Otherwise it says so and uses the native tracer
-(below). Every SVG names the engine that traced it: the native tracer writes a comment, and
-a traced video's `frames.txt` names the engine too.
+the model when `vectorize --check` passes and no `--mode` is given: the modes are the native
+tracer's. Otherwise it says so and uses the native tracer (below). Every SVG names the
+engine that traced it: the native tracer writes a comment, which also says when the enlarger
+was used, and a traced video's `frames.txt` names the engine too.
 
-## The native tracer (no model)
+## The native tracer
 
-`src/svg/ntrace.c` traces in C, with no model and no Python. It is deterministic: it uses
-only + − × ÷ and square roots (no libm powers or exponentials), sorts with fixed
-tie-breaks, and runs on one thread, so the same picture gives the same SVG bytes on every
-machine. It has two modes. `--mode auto` (the default) picks line art when the picture is
-mostly paper (at least 80% of pixels near the local paper level and 85% nearly grey),
-and colour otherwise.
+`src/svg/ntrace.c` and `src/svg/ink.c` trace in C, with no Python. They are deterministic:
+only + − × ÷ and square roots (no libm powers or exponentials), and sorts with fixed
+tie-breaks, so the same picture gives the same SVG bytes on every machine and with any
+number of threads. There are three modes: colour, line art and ink. `--mode auto` (the
+default) picks line art when the picture is mostly paper (at least 80% of pixels near the
+local paper level and 85% nearly grey), and colour otherwise. It never picks ink, which
+takes twenty times as long; ask for that with `--mode ink`.
+
+| the picture | mode |
+|---|---|
+| a finished anime or manga frame: inked lines, flat or shaded colour, solid blacks | `ink` |
+| a pencil key or rough, with or without shading | `line` |
+| film stills, soft or painted pictures, and where speed matters | `color` |
 
 **Colour** (cel frames, film stills):
 
@@ -114,8 +126,68 @@ traces a key: the lines once each, apart from the shading.
    with round caps and joins over the tone regions, over a rectangle of the paper's
    colour.
 
-**Measured** on frames from the reference clips (not in the repository). Each SVG was
-drawn back by B1U at the frame's size and compared with the frame, on this machine:
+**Ink** (`src/svg/ink.c`: inked frames and cel-painted anime) keeps what the other two modes
+lose: lines that swell and taper, hair-thin lines, crisp solid blacks, and colour that runs
+right up to a line.
+
+1. **A fine grid.** A frame up to 863 pixels wide is enlarged four times by the enlarger, one
+   up to 1,727 twice, and an HD one is used as it is; larger ones are made smaller. A line a
+   pixel and a half wide becomes six samples of clean black. Every size below is given in
+   units: a pixel of a picture 576 wide. The same drawing therefore traces the same at any
+   size. A 576-pixel frame, and the same frame given at 2304 pixels, come out as the same 184
+   strokes, 2 blacks and 332 areas. With `--no-enlarge` a small frame is enlarged smoothly
+   instead.
+2. **Ink.** A sample is ink where it is darker than half way between the darkest place within
+   a unit and what lies beside a line there, if those differ enough for the `--detail` asked.
+   What is as dark as the drawing's own lines is ink however wide it is. How dark that is
+   comes from the drawing: its lines' darkest fifth, then the lightness 6 to 18 above that of
+   which the picture has least. It stops at 22, so that the dark places of a film frame stay
+   colours. A drawing in grey or brown lines has nothing between its ink and its colours, and
+   there it goes higher. Pieces too small or too faint to be drawn go, and so do pinholes.
+3. **Solid blacks.** The hearts of the ink more than six units thick, and all ink within three
+   units of them. A tuft that leaves a solid and comes to a point belongs to it.
+4. **The net of lines.** The rest is thinned to centre lines and read as a net: arcs between the
+   places where lines meet, end, or run into a solid. Spurs shorter than 0.6 are cut. Meeting
+   places less than a line's width apart are one place, as where two lines cross.
+5. **Strokes.** Where lines meet, the two arcs that turn least into each other are one stroke,
+   if they turn by less than 40°, then the next two. Every bit of ink goes to the stroke whose
+   centre line is nearest through the ink.
+6. **Middle lines and widths.** A stroke's centre line is evened, set half way between the two
+   edges of its ink, and carried out to the point of a tapered end. Its width is the distance
+   between those edges.
+7. **Output,** from the back, in groups:
+   - `areas`: the colour areas, cut as colour mode cuts them, from the picture with its ink
+     taken out. Each place under a line, and in a rim of 0.6 beside it, takes the colour
+     nearest it, so two areas meet under the middle of the line between them.
+   - `blacks`: the solids, each in its own colour, and `on-black`, what is drawn on them: areas
+     that differ from the solid, the smaller the more.
+   - `lines`: the strokes, lightest first. Each is a filled path, the outline of its own ink,
+     in the colour of the darkest third of its middle. Its middle line is kept as `data-mid`
+     and its widths at even steps along that as `data-width`, for the in-betweener.
+
+The widths were checked on straight lines at four angles, drawn black with round ends on skin
+colour. From 1.6 to 6 units wide they come out within 0.1 of what was drawn. Thinner ones come
+out about a unit wide and lighter: 0.6 gives 1.0, 1.2 gives 1.2.
+
+**Measured** on 15 frames from the reference clips, at the source's size (PSNR and mean
+absolute error against the frame) and at four times that, against the enlarged picture (how
+much of the ink is in the same place, as overlap over union, and the mean error in L\*):
+
+| frames | mode | PSNR | mean abs error | ink overlap | L\* error |
+|---|---|---|---|---|---|
+| 8 inked frames, 576 × 262 | ink | 27.0 dB | 5.3 | 95.9% | 1.35 |
+| | colour | 23.4 dB | 6.1 | 81.9% | 3.34 |
+| | line art | 16.6 dB | 14.4 | 70.4% | 6.07 |
+| 7 colour frames, 576 × 324 and 460 | ink | 30.3 dB | 5.3 | 90.6% | 1.12 |
+| | colour | 31.1 dB | 4.0 | 82.4% | 2.39 |
+| | line art | 22.3 dB | 10.4 | 73.6% | 4.62 |
+
+On colour frames, colour mode is nearer to the frame at the frame's own size: it traces the
+frame itself, blur and all, while ink mode traces a sharpened one. A frame has 15–500 strokes
+and 142–832 areas, and takes 1.4 s on four threads or 2–5 s on one, most of it in the network.
+
+**Measured**, colour and line art, on frames from the reference clips (not in the
+repository). Each SVG was drawn back by B1U at the frame's size and compared with the frame, on this machine:
 
 | frame | mode | paths | segments | time | PSNR | mean abs error |
 |---|---|---|---|---|---|---|
@@ -135,12 +207,52 @@ The 1080p run peaked at 169 MB. Frames of a 576 × 1024 clip took 0.32–0.42 s 
 - Faint lines go. Ink lines fainter than 8 in L\* merge into their surroundings, and
   sketchy construction lines drop out of line art at the default detail (`--detail 1`
   keeps more).
-- Line-art strokes have one width each, so tapering is not kept. Dense hatching (an iris
-  drawn with many lines) thins to its outline.
+- Line-art strokes have one width each, so tapering is not kept (ink mode keeps it). Dense
+  hatching (an iris drawn with many lines) thins to its outline.
+- Ink mode redraws what the enlarger made of the frame, and the enlarger guesses fine detail. In
+  a blurred frame it draws edges round the soft parts, which are then traced as bands. Soft
+  shading becomes flat or evenly shaded steps, and small white lettering breaks up.
+- In ink mode, a line wider than about two units is a colour area, not a stroke, where the
+  picture has other dark colours near its own lightness (a brown line in a dim scene).
 - A line broken where the pencil skipped, or crossed by hair, is traced as several short
   strokes. The shading under line art is kept as flat tone regions, without its grain.
 - Video frames are traced one by one, so regions can change from frame to frame.
 - Transparent parts of a picture are traced over white.
+
+## The enlarger (`b1u enlarge`)
+
+Frames taken from compressed video have soft, smeared lines. `b1u enlarge` draws a picture at
+four times its size with sharp ones.
+
+```sh
+b1u enlarge frame.png -o big.png         # 576 x 324 -> 2304 x 1296
+b1u enlarge frames/*.png -o big/         # each into big/
+```
+
+The network is `realesr-animevideov3` from
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others, trained on
+anime video. Its licence is BSD-3-Clause (`src/nn/LICENSE.realesrgan`). It has 18 small
+convolutions and 621,424 trained numbers. The code that runs it (`src/nn/enlarge.c`) is B1U's
+own C, with no ML runtime.
+
+- **The weights** are in `src/nn/realesr-animevideov3.b1w`, a sealed pack like any other of B1U's
+  (`b1u tensor info` lists it, with its author, source, licence and SHA-256). They are the
+  published numbers, unchanged, as 16-bit floats. `tools/nn/pack_realesrgan.py` made the pack
+  from the copy in the PyPI package `realesrgan-ncnn-py` 2.0.0, and refuses any file with
+  another SHA-256. The pack (1.25 MB) is linked into the library. A build with
+  `-DB1U_NO_PACKS` leaves it out; `--net FILE.b1w` then gives it.
+- **Speed.** Each 3 × 3 convolution is done on 4 × 4 blocks at once (Winograd's method). On this
+  machine a 576 × 262 frame takes 1.4 s on one thread and 0.4 s on four with AVX-512, 1.7 s and
+  0.5 s with AVX2, and 3.3 s and 1.1 s in the portable build.
+- **The same bits everywhere.** The vector widths, compilers (GCC and Clang) and thread counts
+  tried all gave the same bytes. A tall picture is worked in bands that overlap by more than the
+  network can see, so no seam shows.
+- **Against PyTorch** running the same network in its plain form, two frames came out the same
+  but for 0.002% of the values, which were one level off.
+- **It redraws.** Detail that is not in the picture is guessed: lines come out crisp, and very
+  soft parts can get edges they did not have. Transparent parts are drawn over white.
+
+`include/b1u/enlarge.h` is the C interface.
 
 ## Setup
 
@@ -185,12 +297,15 @@ b1u video scene.b1v -w 1920 -h 1080 -o scene.avi
 `vectorize` options:
 
 - `--engine auto|native|model` chooses the tracer (above).
-- `--mode auto|color|line`, `--detail 0..1` and `--tolerance PX` steer the native tracer.
-  Images other than PNG (JPEG, WebP, BMP) reach it through ffmpeg.
+- `--mode auto|color|line|ink`, `--detail 0..1` and `--tolerance PX` steer the native tracer
+  (`--tolerance` not in ink mode). A `--mode` alone picks it. Images other than PNG (JPEG, WebP,
+  BMP) reach it through ffmpeg.
+- `--no-enlarge` leaves the network out of ink mode.
 - `--max-tokens N` sets the decoding limit (30000, as upstream). An SVG cut off by the
   limit keeps its complete elements and is closed. The run reports this as "cut off at
   the token limit and closed".
-- `--device auto|cpu|cuda`, `--threads N` choose where and how the model runs.
+- `--device auto|cpu|cuda` chooses where the model runs, `--threads N` how many threads it or
+  the enlarger uses.
 - `--keep-pad` keeps the padded square as the viewBox.
 - `--no-cache` traces again even when the cache has a result.
 
@@ -213,7 +328,8 @@ with the source picture, and the grey border falls outside the view.
 
 An animator draws the keys and the breakdowns; the in-betweens are the drawings between
 them. `b1u inbetween` makes the in-betweens from key drawings. A key is an SVG, or a picture
-of a pencil or ink drawing, which the native tracer first traces as line art.
+of a pencil or ink drawing, which the native tracer first traces as line art (`--mode ink`
+traces it as an inked frame).
 
 ```sh
 b1u inbetween k1.svg k2.svg -o ib/ --at 0,12 --png             # two keys 12 frames apart, on twos
@@ -2025,6 +2141,18 @@ job's JSON.
     - an eye between half open and open, its iris outlined, ringed or a tone, looking ahead or
       aside: one iris all the way, drawn as both keys draw it;
     - an eye that looks aside under a lid that stays: nine eyes, each way.
+  For the enlarger and the ink tracer, they cover:
+  - the network against itself written out plainly in double precision; the bytes every build
+    gives, by their SHA-256; one thread and five; a tall picture with no seam between its bands;
+    transparency; an empty size, a pack with one bit flipped, another kind of pack and a missing
+    one, each refused with its reason;
+  - a drawing with a tapering line, crossing lines, a solid black with a light drawn on it and
+    two colours that meet under a line: the strokes, their ends and widths, the layers, and the
+    picture drawn back within 28 dB (26 dB through the network, the same bytes on one thread and
+    three);
+  - one drawing at 576, 1,158 and 3,462 pixels wide, which traces alike;
+  - broad lines in dark and in lighter grey: two strokes, and nothing of them left to the areas;
+  - pictures of one and two pixels, all paper and all black.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.
@@ -2037,7 +2165,8 @@ job's JSON.
   reported as not drawn when there are no fonts), and patterns, markers and a symbol
   (1 thread = 4 threads, nothing reported as not drawn). For the native tracer, it checks
   the same bytes twice, the engine named, a preview drawn, an ink drawing traced as two
-  strokes, and a GIF's frames traced and rendered back. For `inbetween`, it checks:
+  strokes, in ink mode as two tapering ones, and a GIF's frames traced and rendered back. For
+  the enlarger, it checks the size, and one thread against four. For `inbetween`, it checks:
   - seven drawings on twos, with the keys as drawn and previews;
   - the same bytes twice;
   - pencil keys given as pictures, traced and labelled, in-betweened into a GIF;

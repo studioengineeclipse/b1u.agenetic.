@@ -3855,6 +3855,333 @@ static void test_ntrace(void) {
     free(img), free(px);
 }
 
+/* ---- the enlarger */
+
+/* a small picture out of whole numbers: two flat fields, a ramp and a dark slanting line; rows repeat
+ * after period (0: never) */
+static uint8_t *en_picture(int w, int h, int period) {
+    uint8_t *px = malloc((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int yy = period ? y % period : y, d = abs(3 * x - 2 * yy - 7), k = d < 4 ? 40 + 50 * d : 255;
+            uint8_t *p = px + 4 * ((size_t)y * w + x);
+            p[0] = (uint8_t)((x < w / 2 ? 240 : 150) * k / 255), p[1] = (uint8_t)((yy < 9 ? 225 : 180) * k / 255);
+            p[2] = (uint8_t)((200 + (x * 7 + yy * 5) % 23) * k / 255), p[3] = 255;
+        }
+    return px;
+}
+
+extern const uint8_t b1u_enlarge_pack[], b1u_enlarge_pack_end[];
+
+/* the network as it is written down, in double precision and without any rearranging */
+static uint8_t *en_direct(const uint8_t *px, int w, int h) {
+    b1u_tpack p;
+    char err[128];
+    if (b1u_tpack_read(&p, b1u_enlarge_pack, (size_t)(b1u_enlarge_pack_end - b1u_enlarge_pack), err, sizeof err)) return NULL;
+    int R = 10, W = (w + 2 * R + 3) / 4 * 4, H = (h + 2 * R + 3) / 4 * 4, s = W + 2;
+    size_t pl = (size_t)s * (H + 2);
+    double *a = calloc(pl * 64, sizeof(double)), *b = calloc(pl * 64, sizeof(double));
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int c = 0; c < 3; c++) {
+                int xx = abs(x - R), yy = abs(y - R);
+                while (xx >= w || yy >= h) { /* mirrored as often as it takes */
+                    if (xx >= w) xx = abs(2 * (w - 1) - xx);
+                    if (yy >= h) yy = abs(2 * (h - 1) - yy);
+                }
+                a[pl * c + (size_t)(y + 1) * s + x + 1] = px[4 * ((size_t)yy * w + xx) + c] / 255.0;
+            }
+    for (int l = 0, in = 3; l < 18; l++, in = 64) {
+        char nk[32], nb[32], ns[32];
+        snprintf(nk, sizeof nk, "conv%02d", l), snprintf(nb, sizeof nb, "bias%02d", l), snprintf(ns, sizeof ns, "slope%02d", l);
+        const b1u_tensor *k = b1u_tpack_find(&p, nk), *bi = b1u_tpack_find(&p, nb), *sl = b1u_tpack_find(&p, ns);
+        for (int o = 0; k && bi && o < (int)k->shape[0]; o++) {
+            double *d = b + pl * o;
+            for (size_t i = 0; i < pl; i++) d[i] = b1u_tensor_get(bi, (size_t)o);
+            for (int i = 0; i < in; i++)
+                for (int q = 0; q < 9; q++) {
+                    double v = b1u_tensor_get(k, ((size_t)o * in + i) * 9 + q);
+                    const double *e = a + pl * i + (q / 3 - 1) * s + (q % 3 - 1);
+                    for (int y = 1; y <= H; y++)
+                        for (size_t t = (size_t)y * s + 1; t <= (size_t)y * s + W; t++) d[t] += v * e[t];
+                }
+            for (int y = 0; y < H + 2; y++)
+                for (int x = 0; x < s; x++) {
+                    double *v = d + (size_t)y * s + x;
+                    if (x < 1 || y < 1 || x > W || y > H) *v = 0;
+                    else if (sl && *v < 0) *v *= b1u_tensor_get(sl, (size_t)o);
+                }
+        }
+        double *t = a;
+        a = b, b = t;
+    }
+    uint8_t *out = malloc((size_t)w * h * 16 * 4);
+    for (int y = 0; y < 4 * h; y++)
+        for (int x = 0; x < 4 * w; x++)
+            for (int c = 0; c < 4; c++) {
+                double v = c == 3 ? 1 : a[pl * (size_t)(c * 16 + (y & 3) * 4 + (x & 3)) + (size_t)(y / 4 + R + 1) * s + x / 4 + R + 1] + px[4 * ((size_t)(y / 4) * w + x / 4) + c] / 255.0;
+                v = v * 255 + 0.5;
+                out[4 * ((size_t)y * 4 * w + x) + c] = v < 0 ? 0 : v >= 255 ? 255 : (uint8_t)v;
+            }
+    free(a), free(b);
+    b1u_tpack_free(&p);
+    return out;
+}
+
+static int en_apart(const uint8_t *a, const uint8_t *b, size_t n) {
+    int m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (abs(a[i] - b[i]) > m) m = abs(a[i] - b[i]);
+    return m;
+}
+
+static void test_enlarge(void) {
+    section("enlarger: the anime network, the same bits on any thread count and vector width");
+    char err[256] = "", about[256], hx[65];
+    b1u_enlarger *m = b1u_enlarger_open(NULL, err, sizeof err);
+    CHECK(m != NULL, "the built-in network opens: %s", err);
+    if (!m) return;
+    CHECK(!strcmp(b1u_enlarger_about(m, "name", about, sizeof about), "realesr-animevideov3"), "it says what it is: %s", about);
+    CHECK(strstr(b1u_enlarger_about(m, "license", about, sizeof about), "BSD-3-Clause") != NULL, "and its licence: %s", about);
+    CHECK(!strcmp(b1u_enlarger_about(m, "nothing", about, sizeof about), ""), "what the pack does not say is empty");
+    /* the same numbers as the network written out plainly */
+    int w = 9, h = 6;
+    uint8_t *px = en_picture(w, h, 0), *a = NULL, *b = NULL, *d = en_direct(px, w, h);
+    CHECK(!b1u_enlarge(m, px, w, h, 1, &a) && a && d, "a small picture is enlarged");
+    if (a && d) CHECK(en_apart(a, d, (size_t)w * h * 64) <= 1, "within a level of the network computed directly: %d", en_apart(a, d, (size_t)w * h * 64));
+    free(px), free(a), free(d), a = NULL;
+    /* the same bits here as on every machine */
+    w = 37, h = 22;
+    px = en_picture(w, h, 0);
+    CHECK(!b1u_enlarge(m, px, w, h, 1, &a) && !b1u_enlarge(m, px, w, h, 5, &b), "enlarged on one thread and on five");
+    if (a && b) {
+        uint8_t dg[32];
+        CHECK(!memcmp(a, b, (size_t)w * h * 64), "the same bytes");
+        b1u_sha256_oneshot(a, (size_t)w * h * 64, dg), b1u_hex(dg, 32, hx);
+        CHECK(!strcmp(hx, "e04f6db8bbde0ad91eabe124c06c0e47eda09b3069d34fd4ac6024f13fdfe283"), "the bytes every build gives: %s", hx);
+    }
+    /* what is transparent lies over white */
+    free(b), b = NULL;
+    for (int i = 0; i < w * h; i++) px[4 * i] = px[4 * i + 1] = px[4 * i + 2] = 9, px[4 * i + 3] = 0;
+    CHECK(!b1u_enlarge(m, px, w, h, 1, &b) && b && b[4 * (4 * w * 40 + 70)] > 250 && b[3] == 255, "an empty picture is white: %d", b ? b[4 * (4 * w * 40 + 70)] : -1);
+    free(px), free(a), free(b), a = b = NULL;
+    /* a tall picture is worked in bands: rows that repeat come out the same on both sides of a seam */
+    w = 5, h = 700;
+    px = en_picture(w, h, 40);
+    CHECK(!b1u_enlarge(m, px, w, h, 0, &a), "a tall picture is enlarged");
+    int most = 0;
+    for (int y = 60; a && y < 600; y++) {
+        int k = en_apart(a + (size_t)y * w * 64, a + (size_t)(y + 40) * w * 64, (size_t)w * 64);
+        if (k > most) most = k;
+    }
+    CHECK(most <= 1, "no seam between bands: %d levels", most);
+    CHECK(b1u_enlarge(m, px, 0, 5, 1, &b) && !b, "an empty size is refused");
+    free(px), free(a);
+    b1u_enlarger_close(m);
+    /* packs that are not such a network */
+    char dir[512], path[600];
+    snprintf(dir, sizeof dir, "%s/b1u-enlarge-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (mkdtemp(dir)) {
+        size_t n = (size_t)(b1u_enlarge_pack_end - b1u_enlarge_pack);
+        uint8_t *c = malloc(n);
+        memcpy(c, b1u_enlarge_pack, n);
+        snprintf(path, sizeof path, "%s/net.b1w", dir);
+        b1u_write_file(path, c, n);
+        m = b1u_enlarger_open(path, err, sizeof err);
+        CHECK(m != NULL, "a pack from a file opens: %s", err);
+        b1u_enlarger_close(m);
+        c[n / 2] ^= 1;
+        b1u_write_file(path, c, n);
+        CHECK(!b1u_enlarger_open(path, err, sizeof err) && strstr(err, "seal"), "a flipped bit is refused: %s", err);
+        free(c);
+        b1u_tpack p;
+        b1u_tpack_init(&p);
+        float v[3] = {1, 2, 3};
+        b1u_tpack_add_f32(&p, "conv00", v, 3);
+        b1u_tpack_save(&p, path);
+        b1u_tpack_free(&p);
+        CHECK(!b1u_enlarger_open(path, err, sizeof err) && strstr(err, "conv00"), "another pack is refused by name: %s", err);
+        snprintf(path, sizeof path, "%s/none.b1w", dir);
+        CHECK(!b1u_enlarger_open(path, err, sizeof err) && strstr(err, "none.b1w"), "a missing pack is named: %s", err);
+        rm_tree(dir);
+    }
+}
+
+/* ---- the ink tracer */
+
+static int nt_taper(double x, double y, const double *a) { /* a line a0,a1 -> a2,a3 as wide as a4 there and a5 here */
+    double dx = a[2] - a[0], dy = a[3] - a[1], t = ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    double ex = a[0] + t * dx - x, ey = a[1] + t * dy - y, r = (a[4] + (a[5] - a[4]) * t) / 2;
+    return ex * ex + ey * ey < r * r;
+}
+
+/* where a middle line is a share u of the way along its commands' ends (they are near even) */
+static void nt_mid_ends(const b1u_svg_shape *s, float *x0, float *y0, float *x1, float *y1) {
+    const b1u_path_cmd *c = &s->mid[s->nmid - 1];
+    *x0 = s->mid[0].p[0], *y0 = s->mid[0].p[1];
+    *x1 = c->op == B1U_PATH_CUBIC ? c->p[4] : c->p[0], *y1 = c->op == B1U_PATH_CUBIC ? c->p[5] : c->p[1];
+}
+
+static double nt_apart(float x0, float y0, float x1, float y1, const double *a) { /* the ends against a line's, either way round */
+    double p = hypot(x0 - a[0], y0 - a[1]) + hypot(x1 - a[2], y1 - a[3]), q = hypot(x0 - a[2], y0 - a[3]) + hypot(x1 - a[0], y1 - a[1]);
+    return p < q ? p : q;
+}
+
+/* one drawing at any size, k pixels to its unit and 576 x 240 units: a tapering line, one across it, a
+ * black disc and a field of colour */
+static uint8_t *nt_sized(double k, int *w, int *h) {
+    *w = (int)(576 * k + 0.5), *h = (int)(240 * k + 0.5);
+    uint8_t *px = malloc((size_t)*w * *h * 4);
+    static const double L[2][6] = {{60, 40, 300, 90, 4, 1.2}, {200, 30, 160, 200, 2, 2}};
+    for (int y = 0; y < *h; y++)
+        for (int x = 0; x < *w; x++) {
+            double X = (x + 0.5) / k, Y = (y + 0.5) / k, d = sqrt((X - 430) * (X - 430) + (Y - 120) * (Y - 120)) - 40;
+            for (int i = 0; i < 2; i++) {
+                double dx = L[i][2] - L[i][0], dy = L[i][3] - L[i][1], t = ((X - L[i][0]) * dx + (Y - L[i][1]) * dy) / (dx * dx + dy * dy);
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                double ex = L[i][0] + t * dx - X, ey = L[i][1] + t * dy - Y, e = sqrt(ex * ex + ey * ey) - (L[i][4] + (L[i][5] - L[i][4]) * t) / 2;
+                if (e < d) d = e;
+            }
+            double ink = 0.5 - d * k, sky = (X - 350) * k + 0.5;
+            ink = ink < 0 ? 0 : ink > 1 ? 1 : ink, sky = sky < 0 ? 0 : sky > 1 ? 1 : sky;
+            uint8_t *p = px + 4 * ((size_t)y * *w + x);
+            const double a[3] = {250, 236, 224}, b[3] = {150, 190, 230};
+            for (int c = 0; c < 3; c++) p[c] = (uint8_t)((a[c] + (b[c] - a[c]) * sky) * (1 - ink) + 18 * ink + 0.5);
+            p[3] = 255;
+        }
+    return px;
+}
+
+static void test_ntrace_ink(void) {
+    section("ink tracer: strokes that taper, solid blacks, colour areas under them");
+    int w = 200, h = 140;
+    uint8_t *img = malloc((size_t)w * h * 4), *px = malloc((size_t)w * h * 3);
+    for (int i = 0; i < w * h; i++) img[4 * i] = 252, img[4 * i + 1] = 230, img[4 * i + 2] = 246, img[4 * i + 3] = 255;
+    double skin[4] = {20, 20, 110, 120}, blue[4] = {110, 20, 180, 120}, wall[6] = {110, 14, 110, 126, 2, 2}, hair[6] = {30, 34, 98, 60, 3.4, 0.9};
+    double c1[6] = {124, 40, 170, 70, 1.6, 1.6}, c2[6] = {130, 76, 162, 32, 1.6, 1.6}, black[3] = {60, 92, 17}, light[6] = {52, 98, 68, 86, 2.4, 2.4};
+    nt_paint(img, w, h, nt_rect, skin, 250, 214, 190);
+    nt_paint(img, w, h, nt_rect, blue, 120, 170, 215);
+    nt_paint(img, w, h, nt_disc, black, 14, 12, 16);
+    nt_paint(img, w, h, nt_taper, light, 235, 235, 240);
+    nt_paint(img, w, h, nt_taper, wall, 20, 18, 22);
+    nt_paint(img, w, h, nt_taper, hair, 20, 18, 22);
+    nt_paint(img, w, h, nt_taper, c1, 20, 18, 22);
+    nt_paint(img, w, h, nt_taper, c2, 20, 18, 22);
+    b1u_ntrace_opts o;
+    b1u_ntrace_defaults(&o);
+    CHECK(o.enlarge == 1 && o.threads == 0, "the network is on unless turned off");
+    o.mode = B1U_NTRACE_INK, o.enlarge = 0;
+    b1u_ntrace_stats st;
+    size_t len = 0, len2 = 0;
+    char *svg = b1u_ntrace(img, w, h, &o, &len, &st), err[256];
+    CHECK(svg && st.mode == B1U_NTRACE_INK && !st.enlarged, "traced in ink mode without the network: mode %d", st.mode);
+    CHECK(st.strokes == 4 && st.blacks == 1, "four strokes, one solid black: %d, %d", st.strokes, st.blacks);
+    CHECK(svg && strstr(svg, "ink tracer") && !strstr(svg, "Real-ESRGAN"), "the SVG says what made it");
+    double psnr = svg ? nt_back(svg, len, img, w, h, px) : -1;
+    CHECK(psnr > 28, "drawn back within 28 dB of the picture: %.2f dB", psnr);
+    const uint8_t *l = px + 3 * (80 * w + 107), *r = px + 3 * (80 * w + 112), *on = px + 3 * (80 * w + 110), *hi = px + 3 * (92 * w + 60);
+    CHECK(abs(l[0] - 250) < 6 && abs(l[2] - 190) < 6 && abs(r[0] - 120) < 6 && abs(r[2] - 215) < 6, "each colour runs up to the line: %d,%d and %d,%d", l[0], l[2], r[0], r[2]);
+    CHECK(on[0] < 70, "the line between them is ink: %d", on[0]);
+    CHECK(hi[0] > 150, "the light drawn on the black shows: %d", hi[0]);
+    b1u_svg *s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+    int n = 0, found[4] = {0, 0, 0, 0}, taper = 0, straight = 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &n);
+    const double *want[4] = {wall, hair, c1, c2};
+    int blacks = 0, lines = 0, areas = 0;
+    for (int i = 0; i < n; i++) {
+        blacks += !strcmp(sh[i].layer, "blacks"), lines += !strcmp(sh[i].layer, "lines"), areas += !strcmp(sh[i].layer, "areas");
+        if (!sh[i].mid) continue;
+        float x0, y0, x1, y1;
+        nt_mid_ends(&sh[i], &x0, &y0, &x1, &y1);
+        for (int k = 0; k < 4; k++) {
+            if (nt_apart(x0, y0, x1, y1, want[k]) > 5) continue;
+            found[k]++;
+            float a = sh[i].width[sh[i].nwidth / 8], b = sh[i].width[sh[i].nwidth - 1 - sh[i].nwidth / 8];
+            if (k == 1) taper = a > b ? a > 2.6 && b < 1.7 && b > 0.6 : b > 2.6 && a < 1.7 && a > 0.6;
+            if (k == 0) straight = fabsf(x0 - 110) < 0.4f && fabsf(x1 - 110) < 0.4f && a > 1.5f && a < 2.6f && b > 1.5f && b < 2.6f;
+        }
+    }
+    CHECK(blacks == 1 && lines == 4 && areas >= 2, "in their layers: %d black, %d lines, %d areas", blacks, lines, areas);
+    CHECK(found[0] == 1 && found[1] == 1 && found[2] == 1 && found[3] == 1, "each line one stroke from end to end, crossings too: %d %d %d %d", found[0], found[1], found[2], found[3]);
+    CHECK(taper, "the hair line's widths taper as it does");
+    CHECK(straight, "the straight line's middle and width are where they were drawn");
+    b1u_svg_shapes_free(sh, n), b1u_svg_free(s);
+    char *again = b1u_ntrace(img, w, h, &o, &len2, NULL);
+    CHECK(again && len2 == len && !memcmp(svg, again, len), "the same picture gives the same bytes");
+    free(again), free(svg);
+    /* through the network */
+    o.enlarge = 1, o.threads = 1;
+    svg = b1u_ntrace(img, w, h, &o, &len, &st);
+    CHECK(svg && st.enlarged && strstr(svg, "Real-ESRGAN"), "enlarged by the network first, and the SVG says so");
+    CHECK(st.strokes >= 4 && st.strokes <= 6 && st.blacks == 1, "the same drawing in it: %d strokes, %d blacks", st.strokes, st.blacks);
+    psnr = svg ? nt_back(svg, len, img, w, h, px) : -1;
+    CHECK(psnr > 26, "drawn back within 26 dB: %.2f dB", psnr);
+    o.threads = 3;
+    again = b1u_ntrace(img, w, h, &o, &len2, NULL);
+    CHECK(again && len2 == len && !memcmp(svg, again, len), "the same bytes on three threads");
+    free(again), free(svg);
+    /* the same drawing whatever size the picture is: enlarged, less enlarged, made smaller */
+    static const double size[3] = {1, 2.01, 6.01};
+    for (int k = 0; k < 3; k++) {
+        int bw, bh, ok = 0;
+        uint8_t *big = nt_sized(size[k], &bw, &bh);
+        o.enlarge = 0;
+        svg = b1u_ntrace(big, bw, bh, &o, &len, &st);
+        CHECK(svg && st.strokes == 2 && st.blacks == 1, "%d pixels wide: two strokes and a solid: %d, %d", bw, st.strokes, st.blacks);
+        s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+        sh = b1u_svg_shapes(s, &n);
+        for (int i = 0; i < n; i++) {
+            static const double want[4] = {60, 40, 300, 90};
+            float x0, y0, x1, y1, z = 1 / (float)size[k];
+            if (!sh[i].mid) continue;
+            nt_mid_ends(&sh[i], &x0, &y0, &x1, &y1);
+            if (nt_apart(x0 * z, y0 * z, x1 * z, y1 * z, want) > 5) continue;
+            float a = sh[i].width[sh[i].nwidth / 6] * z, b = sh[i].width[sh[i].nwidth - 1 - sh[i].nwidth / 6] * z;
+            ok = fabsf(a + b - 5.2f) < 0.5f && fabsf(fabsf(a - b) - 1.87f) < 0.4f;
+        }
+        CHECK(ok, "%d pixels wide: the tapering line is where it was drawn and as wide", bw);
+        b1u_svg_shapes_free(sh, n), b1u_svg_free(s), free(svg), free(big);
+    }
+    /* grey ink, some of it broad: a line is a line however wide, and nothing of it is left to the areas */
+    for (int k = 0; k < 2; k++) {
+        double broad[6] = {30, 100, 170, 30, 4.6, 4.6}, ring[4] = {140, 95, 22, 3};
+        int v = k ? 92 : 52;
+        for (int i = 0; i < w * h; i++) img[4 * i] = 251, img[4 * i + 1] = 250, img[4 * i + 2] = 246, img[4 * i + 3] = 255;
+        nt_paint(img, w, h, nt_taper, broad, v, v, v);
+        nt_paint(img, w, h, nt_ring, ring, v, v, v);
+        o.enlarge = 1, o.threads = 0;
+        svg = b1u_ntrace(img, w, h, &o, &len, &st);
+        CHECK(svg && st.strokes == 2 && st.blacks == 0 && st.regions <= 12, "ink at %d: two strokes and little else: %d, %d, %d areas", v, st.strokes, st.blacks, st.regions);
+        psnr = svg ? nt_back(svg, len, img, w, h, px) : -1;
+        CHECK(psnr > 27, "drawn back within 27 dB: %.2f dB", psnr);
+        free(svg);
+    }
+    /* pictures with nothing to ink, and nothing but ink */
+    for (int k = 0; k < 4; k++) {
+        int ow = k < 2 ? 1 + k : 24, oh = k < 2 ? 1 : 17;
+        for (int i = 0; i < ow * oh; i++) img[4 * i] = img[4 * i + 1] = img[4 * i + 2] = k == 3 ? 0 : 250, img[4 * i + 3] = k == 1 ? 0 : 255;
+        o.enlarge = k & 1;
+        svg = b1u_ntrace(img, ow, oh, &o, &len, &st);
+        s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+        CHECK(s != NULL, "picture %d of %dx%d traces to a valid SVG", k, ow, oh);
+        if (k > 1) CHECK(nt_back(svg, len, img, ow, oh, px) > 40, "and is drawn back as it was");
+        b1u_svg_free(s), free(svg);
+    }
+    free(img), free(px);
+    /* what a reader makes of a middle line: moved and scaled with its shape */
+    const char *t = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 90'><g id='lines'><g id='in' transform='translate(5 7) scale(2)'>"
+                    "<path fill='#112233' d='M0 0L10 0 10 1 0 1Z' data-mid='M0 .5C3 .5 6 .5 10 .5' data-width='1 1.5 .5'/></g></g><circle r='3'/></svg>";
+    s = b1u_svg_parse(t, strlen(t), err, sizeof err);
+    sh = b1u_svg_shapes(s, &n);
+    CHECK(n == 2 && sh[0].mid && sh[0].nmid == 2 && sh[0].nwidth == 3 && !sh[1].mid, "a stroke's middle line is read: %d shapes", n);
+    if (n == 2 && sh[0].mid)
+        CHECK(fabsf(sh[0].mid[0].p[1] - 8) < 1e-4f && fabsf(sh[0].mid[1].p[4] - 25) < 1e-4f && fabsf(sh[0].width[1] - 3) < 1e-4f, "in the drawing's units: %g %g, %g wide",
+              (double)sh[0].mid[0].p[1], (double)sh[0].mid[1].p[4], (double)sh[0].width[1]);
+    CHECK(n == 2 && !strcmp(sh[0].layer, "lines") && !sh[1].layer[0], "and the outermost group it is in: '%s'", n ? sh[0].layer : "");
+    b1u_svg_shapes_free(sh, n), b1u_svg_free(s);
+}
+
 /* ---- the in-betweener */
 
 /* a stroked shape's curve, sampled: its centre (by length), mean radius about it, the spread of
@@ -6413,6 +6740,8 @@ int main(void) {
     test_svg_text();
     test_vscene();
     test_ntrace();
+    test_enlarge();
+    test_ntrace_ink();
     test_inbetween();
     test_inbetween_moves();
     test_game();

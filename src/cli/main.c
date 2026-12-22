@@ -67,6 +67,8 @@ static void usage(void) {
             "                                                     draw an SVG with the native rasterizer\n"
             "  vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device auto|cpu|cuda] [--png] [--check]\n"
             "                                                     trace pictures into SVG with Unlimited-SVG (docs/VECTOR.md)\n"
+            "          --mode ink|line|color [--detail 0..1]     or with the native tracer: ink for anime frames, line for pencil\n"
+            "  enlarge image... -o out.png|dir                    four times the size, redrawn sharp by a network trained on anime\n"
             "  animate scene.b1v | a.svg [b.svg ...] | dir  [-o out.avi|.gif|.y4m|dir/prefix] [-d s] [--fps N] [--hold s] [--fade s]\n"
             "          [--push zoom] [--audio \"prompt\"]       vector scenes and traced clips to video (render/video take them too)\n"
             "  inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24] [--on 2] [--ease both|in|out|even] [--breakdown i]\n"
@@ -953,6 +955,87 @@ static int svg_preview(const char *svg, const char *png) {
     return rc;
 }
 
+static int ends_with_ci(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && !strcasecmp(s + a - b, suf);
+}
+
+/* the native tracer's mode by its name; 0 when there is no such mode */
+static int ntrace_mode(const char *m, int *mode) {
+    if (!strcmp(m, "auto")) *mode = B1U_NTRACE_AUTO;
+    else if (!strcmp(m, "color") || !strcmp(m, "colour")) *mode = B1U_NTRACE_COLOR;
+    else if (!strcmp(m, "line")) *mode = B1U_NTRACE_LINE;
+    else if (!strcmp(m, "ink")) *mode = B1U_NTRACE_INK;
+    else return 0;
+    return 1;
+}
+
+/* b1u enlarge <image>... -o out.png|dir [--threads n] [--net f.b1w]: four times the size, redrawn
+ * sharp by the trained network of b1u/enlarge.h */
+static int cmd_enlarge(int argc, char **argv) {
+    const char *out = NULL, *ins[4096], *path = NULL;
+    int nin = 0, threads = 0, bad = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "--threads") && i + 1 < argc) threads = (int)num("--threads", argv[++i], 1, 256);
+        else if (!strcmp(a, "--net") && i + 1 < argc) path = argv[++i];
+        else if (a[0] == '-' && a[1]) {
+            fprintf(stderr, "b1u enlarge: unknown option %s\n", a);
+            return 2;
+        } else if (nin < 4096) ins[nin++] = a;
+    }
+    if (!nin || !out) {
+        fprintf(stderr, "b1u enlarge <image>... -o out.png|dir [--threads n] [--net f.b1w]\n"
+                        "  four times the size, redrawn sharp by a small network trained on anime video\n"
+                        "  (realesr-animevideov3 of Real-ESRGAN, BSD-3-Clause; built in)\n");
+        return 2;
+    }
+    char err[1024], about[256];
+    int dir = nin > 1 || !ends_with_ci(out, ".png");
+    if (dir && b1u_mkdirs(out)) {
+        fprintf(stderr, "b1u: cannot create %s\n", out);
+        return 1;
+    }
+    b1u_enlarger *m = b1u_enlarger_open(path, err, sizeof err);
+    if (!m) {
+        fprintf(stderr, "b1u: %s\n", err);
+        return 1;
+    }
+    fprintf(stderr, "  enlarging with %s", b1u_enlarger_about(m, "name", about, sizeof about));
+    fprintf(stderr, " (%s)\n", b1u_enlarger_about(m, "source", about, sizeof about));
+    for (int i = 0; i < nin; i++) {
+        uint8_t *px = NULL, *big = NULL;
+        int w, h;
+        char op[4096];
+        const char *b = strrchr(ins[i], '/'), *dot;
+        b = b ? b + 1 : ins[i], dot = strrchr(b, '.');
+        if (dir) snprintf(op, sizeof op, "%s/%.*s.png", out, (int)(dot ? dot - b : (long)strlen(b)), b);
+        else snprintf(op, sizeof op, "%s", out);
+        double t0 = b1u_now_ms();
+        if (b1u_image_load(ins[i], &px, &w, &h, err, sizeof err)) {
+            fprintf(stderr, "  %s: FAILED: %s\n", ins[i], err);
+            bad = 1;
+            continue;
+        }
+        if (b1u_enlarge(m, px, w, h, threads, &big)) {
+            fprintf(stderr, "  %s: FAILED: out of memory, or too large\n", ins[i]);
+            bad = 1;
+        } else {
+            b1u_buf pb;
+            b1u_buf_init(&pb);
+            int S = B1U_ENLARGE_SCALE, rc = b1u_png_encode(big, w * S, h * S, 4, 6, NULL, 0, &pb);
+            if (!rc) rc = b1u_write_file(op, pb.data, pb.len);
+            b1u_buf_free(&pb);
+            if (rc) fprintf(stderr, "  %s: FAILED: cannot write %s\n", ins[i], op), bad = 1;
+            else fprintf(stderr, "  %s -> %s: %dx%d from %dx%d in %.0f ms\n", ins[i], op, w * S, h * S, w, h, b1u_now_ms() - t0);
+        }
+        free(px), free(big);
+    }
+    b1u_enlarger_close(m);
+    return bad;
+}
+
 /* b1u vectorize <image|video|dir>... -o out.svg|dir [--every s] [--max n] [--max-tokens n] [--device d]
  *   [--threads n] [--model dir] [--png] [--keep-pad] [--no-cache] [--check] */
 static int cmd_vectorize(int argc, char **argv) {
@@ -961,7 +1044,7 @@ static int cmd_vectorize(int argc, char **argv) {
     b1u_ntrace_opts no;
     b1u_ntrace_defaults(&no);
     const char *out = NULL, *ins[256], *engine = "auto";
-    int nin = 0, check = 0, png = 0, maxf = 0;
+    int nin = 0, check = 0, png = 0, maxf = 0, moded = 0;
     float every = 1;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -973,21 +1056,19 @@ static int cmd_vectorize(int argc, char **argv) {
                 return 2;
             }
         } else if (!strcmp(a, "--mode") && i + 1 < argc) {
-            const char *m = argv[++i];
-            if (!strcmp(m, "auto")) no.mode = B1U_NTRACE_AUTO;
-            else if (!strcmp(m, "color") || !strcmp(m, "colour")) no.mode = B1U_NTRACE_COLOR;
-            else if (!strcmp(m, "line")) no.mode = B1U_NTRACE_LINE;
-            else {
-                fprintf(stderr, "b1u vectorize: --mode is auto, color or line\n");
+            if (!ntrace_mode(argv[++i], &no.mode)) {
+                fprintf(stderr, "b1u vectorize: --mode is auto, color, line or ink\n");
                 return 2;
             }
-        } else if (!strcmp(a, "--detail") && i + 1 < argc) no.detail = num("--detail", argv[++i], 0, 1);
+            moded = 1;
+        } else if (!strcmp(a, "--no-enlarge")) no.enlarge = 0;
+        else if (!strcmp(a, "--detail") && i + 1 < argc) no.detail = num("--detail", argv[++i], 0, 1);
         else if (!strcmp(a, "--tolerance") && i + 1 < argc) no.tolerance = num("--tolerance", argv[++i], 0.05f, 10);
         else if (!strcmp(a, "--every") && i + 1 < argc) every = num("--every", argv[++i], 0.01f, 3600);
         else if (!strcmp(a, "--max") && i + 1 < argc) maxf = (int)num("--max", argv[++i], 1, 100000);
         else if (!strcmp(a, "--max-tokens") && i + 1 < argc) to.max_tokens = (int)num("--max-tokens", argv[++i], 16, 200000);
         else if (!strcmp(a, "--device") && i + 1 < argc) to.device = argv[++i];
-        else if (!strcmp(a, "--threads") && i + 1 < argc) to.threads = (int)num("--threads", argv[++i], 1, 256);
+        else if (!strcmp(a, "--threads") && i + 1 < argc) no.threads = to.threads = (int)num("--threads", argv[++i], 1, 256);
         else if (!strcmp(a, "--model") && i + 1 < argc) to.model = argv[++i];
         else if (!strcmp(a, "--python") && i + 1 < argc) to.python = argv[++i];
         else if (!strcmp(a, "--png")) png = 1;
@@ -1010,9 +1091,11 @@ static int cmd_vectorize(int argc, char **argv) {
     }
     if (!nin) {
         fprintf(stderr, "b1u vectorize <image|video|dir>... -o out.svg|dir [--engine auto|native|model] [--every s] [--max n] [--png]\n"
-                        "  native: [--mode auto|color|line] [--detail 0..1] [--tolerance px]\n"
+                        "  native: [--mode auto|color|line|ink] [--detail 0..1] [--tolerance px] [--no-enlarge] [--threads n]\n"
+                        "          ink: inked and cel-painted anime; enlarged by a trained network first (b1u enlarge)\n"
                         "  model:  [--max-tokens n] [--device auto|cpu|cuda] [--threads n] [--model dir] [--keep-pad] [--no-cache] [--check]\n"
-                        "  auto (the default) uses the model when --check passes, else the native tracer, and says so\n");
+                        "  auto (the default) uses the model when --check passes and no --mode is given, else the native\n"
+                        "  tracer, and says so\n");
         return 2;
     }
     /* the jobs */
@@ -1084,8 +1167,8 @@ static int cmd_vectorize(int argc, char **argv) {
     if (!n) { fprintf(stderr, "b1u vectorize: no images found\n"); return 1; }
     b1u_trace_result *res = calloc((size_t)n, sizeof *res);
     double t0 = b1u_now_ms();
-    int native = !strcmp(engine, "native");
-    if (!strcmp(engine, "auto")) {
+    int native = !strcmp(engine, "native") || (moded && !strcmp(engine, "auto"));
+    if (!native && !strcmp(engine, "auto")) {
         char rep[4096];
         native = b1u_trace_check(&to, rep, sizeof rep) != 0;
         if (native)
@@ -1094,7 +1177,7 @@ static int cmd_vectorize(int argc, char **argv) {
     }
     int nok = 0;
     if (native) {
-        static const char *mname[3] = {"auto", "colour", "line art"};
+        static const char *mname[4] = {"auto", "colour", "line art", "ink"};
         fprintf(stderr, "  tracing %d image%s with the native tracer (mode %s, detail %g)\n", n, n > 1 ? "s" : "", mname[no.mode],
                 (double)no.detail);
         for (int i = 0; i < n; i++) {
@@ -1108,6 +1191,9 @@ static int cmd_vectorize(int argc, char **argv) {
             nok++;
             if (ns.mode == 2) fprintf(stderr, "  %s -> %s: line art, %d strokes over %d tone region%s", in[i], op[i], ns.paths - ns.regions, ns.regions,
                                     ns.regions == 1 ? "" : "s");
+            else if (ns.mode == B1U_NTRACE_INK)
+                fprintf(stderr, "  %s -> %s: %d strokes, %d solid blacks, %d colour areas (%d shaded)%s", in[i], op[i], ns.strokes, ns.blacks, ns.regions, ns.gradients,
+                        ns.enlarged ? ", enlarged first" : "");
             else fprintf(stderr, "  %s -> %s: %d colour regions (%d shaded)", in[i], op[i], ns.regions, ns.gradients);
             fprintf(stderr, ", %d segments in %.0f ms\n", ns.segments, b1u_now_ms() - t1);
             if (png) {
@@ -1161,11 +1247,6 @@ static int cmd_vectorize(int argc, char **argv) {
     free(times);
     free(res);
     return nok == n ? 0 : 1;
-}
-
-static int ends_with_ci(const char *s, const char *suf) {
-    size_t a = strlen(s), b = strlen(suf);
-    return a >= b && !strcasecmp(s + a - b, suf);
 }
 
 /* a .b1v scene, an .svg, or a directory of SVGs (a traced video) */
@@ -1423,15 +1504,12 @@ static int cmd_inbetween(int argc, char **argv) {
         } else if (!strcmp(a, "--straight")) o.arcs = 0;
         else if (!strcmp(a, "--tolerance") && i + 1 < argc) o.tolerance = num("--tolerance", argv[++i], 0.01f, 10);
         else if (!strcmp(a, "--mode") && i + 1 < argc) {
-            const char *m = argv[++i];
-            if (!strcmp(m, "auto")) no.mode = B1U_NTRACE_AUTO;
-            else if (!strcmp(m, "color") || !strcmp(m, "colour")) no.mode = B1U_NTRACE_COLOR;
-            else if (!strcmp(m, "line")) no.mode = B1U_NTRACE_LINE;
-            else {
-                fprintf(stderr, "b1u inbetween: --mode is auto, color or line\n");
+            if (!ntrace_mode(argv[++i], &no.mode)) {
+                fprintf(stderr, "b1u inbetween: --mode is auto, color, line or ink\n");
                 return 2;
             }
-        } else if (!strcmp(a, "--png")) png = 1;
+        } else if (!strcmp(a, "--no-enlarge")) no.enlarge = 0;
+        else if (!strcmp(a, "--png")) png = 1;
         else if (!strcmp(a, "--video") && i + 1 < argc) video = argv[++i];
         else if (a[0] == '-' && a[1]) {
             fprintf(stderr, "b1u inbetween: unknown option %s\n", a);
@@ -1441,7 +1519,7 @@ static int cmd_inbetween(int argc, char **argv) {
     if (nin < 2 || !out) {
         fprintf(stderr, "b1u inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24 | --every 12] [--on 1|2|3] [--fps 24]\n"
                         "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--anticipate 0.15] [--overshoot 0.1]\n"
-                        "              [--match auto|order|shape] [--straight] [--tolerance 0.1] [--mode line|color|auto]\n"
+                        "              [--match auto|order|shape] [--straight] [--tolerance 0.1] [--mode line|ink|color|auto]\n"
                         "              [--png] [--video out.gif|.avi|.y4m]\n"
                         "  keys are SVGs, or pictures traced natively first (as line art: pencil and ink keys; colour is not carried);\n"
                         "  --at puts key i on frame at[i], else every --every frames;\n"
@@ -1477,7 +1555,7 @@ static int cmd_inbetween(int argc, char **argv) {
                 return 1;
             }
             fprintf(stderr, "  key %d: %s traced by the native tracer (%s mode, %d paths) -> %s\n", i + 1, ins[i],
-                    ts.mode == B1U_NTRACE_LINE ? "line" : "colour", ts.paths, traced[i]);
+                    ts.mode == B1U_NTRACE_INK ? "ink" : ts.mode == B1U_NTRACE_LINE ? "line" : "colour", ts.paths, traced[i]);
             keys[i].path = traced[i];
         }
     }
@@ -1618,6 +1696,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "dataset")) return cmd_dataset(argc, argv);
     if (!strcmp(cmd, "svg")) return cmd_svg(argc - 2, argv + 2);
     if (!strcmp(cmd, "vectorize")) return cmd_vectorize(argc - 2, argv + 2);
+    if (!strcmp(cmd, "enlarge")) return cmd_enlarge(argc - 2, argv + 2);
     if (!strcmp(cmd, "animate")) return cmd_animate(argc - 2, argv + 2, 0);
     if (!strcmp(cmd, "inbetween")) return cmd_inbetween(argc - 2, argv + 2);
     /* render and video take a vector scene, an SVG or a traced directory as well as a prompt */

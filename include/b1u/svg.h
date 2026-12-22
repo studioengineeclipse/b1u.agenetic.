@@ -88,6 +88,11 @@ typedef struct {
     int cap, join;                      /* cap: 0 butt, 1 round, 2 square; join: 0 miter, 1 round, 2 bevel */
     int evenodd;                        /* the fill rule */
     char id[64];                        /* the element's id, or "" */
+    char layer[64];                     /* the id of the outermost group it is in, or "" */
+    b1u_path_cmd *mid;                  /* a stroke drawn as its outline (the ink tracer's): its middle */
+    int nmid;                           /*   line (data-mid), or NULL */
+    float *width;                       /*   and its widths at even steps along that (data-width) */
+    int nwidth;
 } b1u_svg_shape;
 
 /* the shapes (n of them), or NULL when there are none; free with b1u_svg_shapes_free */
@@ -128,27 +133,37 @@ int b1u_video_extract(const char *video, const char *dir, float every, int max_f
 int b1u_trace_is_video(const char *path);
 int b1u_mkdirs(const char *path);
 
-/* ---- the native tracer (src/svg/ntrace.c): no model, deterministic, in C (the same picture
+/* ---- the native tracer (src/svg/ntrace.c, src/svg/ink.c): deterministic, in C (the same picture
  * gives the same SVG bytes on every machine). Colour mode: cel-shaded frames and film stills
  * become stacked colour regions with smooth Bezier outlines, flat or linearly shaded, with ink
- * lines kept as their own regions. Line mode: pencil keys and inked drawings become centre-line
- * strokes, each as wide and dark as the ink it covers, over the paper colour. */
+ * lines kept as their own regions. Line mode: pencil keys become centre-line strokes, each as wide
+ * and dark as the pencil it covers, over the paper colour. Ink mode: inked and cel-painted anime
+ * frames become colour areas under solid blacks under strokes that swell and taper as the ink does;
+ * each stroke is its ink's outline and also carries its middle line (data-mid) and widths
+ * (data-width). Colour and line mode use no model. Ink mode first enlarges the picture with the
+ * trained network of b1u/enlarge.h, unless enlarge is 0 or the library was built without it. */
 #define B1U_NTRACE_AUTO 0
 #define B1U_NTRACE_COLOR 1
 #define B1U_NTRACE_LINE 2
+#define B1U_NTRACE_INK 3
 typedef struct {
-    int mode;        /* B1U_NTRACE_AUTO (line art when the picture is mostly paper), _COLOR, _LINE */
+    int mode;        /* B1U_NTRACE_AUTO (line art when the picture is mostly paper, else colour), _COLOR, _LINE, _INK */
     float detail;    /* 0..1: more colour regions, fainter lines kept (default 0.5) */
-    float tolerance; /* curve fit error in pixels (default 0.6) */
-    float smooth;    /* smoothing passes between corners (default 4) */
+    float tolerance; /* curve fit error in pixels (default 0.6; ink mode has its own) */
+    float smooth;    /* smoothing passes between corners (default 4; ink mode has its own) */
+    int enlarge;     /* ink mode: 1 (the default) enlarges with the network first, 0 smoothly */
+    int threads;     /* for the network: 0 (the default) one per processor; the result is the same */
 } b1u_ntrace_opts;
 
 typedef struct {
-    int mode;      /* the mode used: 1 colour, 2 line */
+    int mode;      /* the mode used: 1 colour, 2 line, 3 ink */
     int regions;   /* colour regions found (line art: the tone regions under the lines) */
-    int paths;     /* paths written (regions; for line art, strokes and tone regions) */
+    int paths;     /* paths written (regions; for line art and ink, all there is) */
     int segments;  /* curve and line segments in them */
     int gradients; /* regions shaded with a linear gradient */
+    int strokes;   /* ink: lines */
+    int blacks;    /* ink: solid blacks */
+    int enlarged;  /* ink: 1 when the network enlarged the picture first */
 } b1u_ntrace_stats;
 
 void b1u_ntrace_defaults(b1u_ntrace_opts *o);

@@ -1,5 +1,5 @@
 /*
- * Shared by the native tracer and the in-betweener (src/svg/ntrace.c, src/svg/inbetween.c):
+ * Shared by the native tracer and the in-betweener (src/svg/ntrace.c, src/svg/ink.c, src/svg/inbetween.c):
  * SVG text out and cubic Bezier fitting. Internal to the library; the exported names carry the
  * b1u_vg_ prefix through the macros below, so the code reads with short names.
  *
