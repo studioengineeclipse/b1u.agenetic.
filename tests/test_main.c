@@ -4333,6 +4333,32 @@ static char *ib_long_key(int second, double gap, double dx, double extra) {
     return o;
 }
 
+/* a contour drawn twice: a frame, a line at y 150 from x 100 to 300 that holds still, and below
+ * its right half a line from x 200 to 300 that comes up from y 190 to 8 below it (a lock of hair
+ * that swings in under the line of a head). The second key draws the still line again, half a
+ * unit below it, from x 70 to 330, past both its ends (the stroke an animator draws twice over a
+ * line, or the tracer finds twice) */
+static char *ib_double_key(int second) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    double xy[2 * 64];
+    const char *ink = "fill=\"none\" stroke=\"#303030\" stroke-width=\"2\"";
+    L += (size_t)snprintf(o + L, cap - L, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\" viewBox=\"0 0 400 300\">\n"
+                                          "<rect width=\"400\" height=\"300\" fill=\"#ffffff\"/>\n");
+    static const double frame[] = {40, 40, 360, 40, 360, 260, 40, 260, 40, 40};
+    ib_poly(o, cap, &L, frame, 5, 0, ink);
+    for (int i = 0; i <= 20; i++) xy[2 * i] = 100 + 10 * i, xy[2 * i + 1] = 150;
+    ib_poly(o, cap, &L, xy, 21, 0, ink);
+    for (int i = 0; i <= 10; i++) xy[2 * i] = 200 + 10 * i, xy[2 * i + 1] = second ? 158 : 190;
+    ib_poly(o, cap, &L, xy, 11, 0, ink);
+    if (second) {
+        for (int i = 0; i <= 52; i++) xy[2 * i] = 70 + 5 * i, xy[2 * i + 1] = 150.5;
+        ib_poly(o, cap, &L, xy, 53, 0, "fill=\"none\" stroke=\"#404040\" stroke-width=\"1.5\"");
+    }
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
 /* the first stroked line of an SVG text that comes within r of (x, y): its sampled curve into xy
  * (at most max points), how many points returned (0: no such line) */
 static int ib_line_near(const char *svg, size_t n, double x, double y, double r, double *xy, int max) {
@@ -5024,6 +5050,29 @@ static void test_inbetween(void) {
             }
         }
         CHECK(!rcs && nf == 15 && same, "eyes that open and shut draw alike on ones and on twos (%d drawings both runs have): %s", nf, rcs ? err : "");
+    }
+    /* a contour drawn twice (ib_double_key): the stroke only the second key has lies on the still
+     * line. Carried by the lines round it, it went with the lock that swings in under it as much
+     * as with the line it is drawn on, and parted from that line by more than its width (5.2 at
+     * the middle drawing). It now stays where the key has it on the line, all the way along it */
+    {
+        static double dp[2 * 8192];
+        static const float du[3] = {0.5f, 0.6667f, 0.8333f};
+        b1u_ib_opts so = o;
+        so.ease = B1U_IB_EVEN;
+        char *ka = ib_double_key(0), *kb = ib_double_key(1);
+        for (int c = 0; c < 3; c++) {
+            char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, du[c], &len, &st, err, sizeof err);
+            int np = mid ? ib_line_near(mid, len, 75, 150.5, 4, dp, 8192) : 0, on = 0;
+            double off = 0;
+            for (int i = 0; i < np; i++)
+                if (dp[2 * i] >= 110 && dp[2 * i] <= 290) off = fmax(off, fabs(dp[2 * i + 1] - 150.5)), on++;
+            CHECK(mid && on > 0 && off < 0.25, "a contour drawn twice, at u = %.2f: the stroke on the line stays %.2f from where the key has it at worst", du[c], off);
+            free(mid);
+        }
+        CHECK(st.paired == 3 && st.appearing == 1 && st.vanishing == 0, "and the stroke is the second key's alone: %d lines paired, %d only in the second key, %d only in the first", st.paired,
+              st.appearing, st.vanishing);
+        free(ka), free(kb);
     }
     /* an eye squeezed shut, its line low (where the lower lid is), that opens to one whose heavy lid
      * ends short of the corners, well above the squeezed line: the whole lid moves, its ends nearly

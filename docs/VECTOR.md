@@ -312,6 +312,24 @@ rides the lines round it and is in that key's half, whole. Only the parts both k
 carry the mesh below, so a guess at where the other key would have a part never pulls on
 the lines that are paired.
 
+**Contours drawn twice.** A pencil key often goes over a line twice, and the tracer then
+finds two strokes lying on each other. Where only one key has the second stroke, it is a
+line only one key has, and the lines round it carry it. Where another line moves its own
+way close by (a lock of hair swinging in under the line of a head), the carry is a blend of
+the two, and the stroke parted from the line it is drawn on by more than its width (5.2 at
+the middle drawing in the unit test). So each point of such a stroke that lies within half
+the two lines' widths of a paired line, beside it (not past its end), and running the same
+way within 30 degrees, is held where the key has it from the nearest point of that line:
+along the line and across it, as the line runs in each drawing. The stroke's points off the
+line move with the nearest points held, less and less over six times that move (four
+sample spacings at least), so where the stroke leaves the line it bends smoothly away. A
+line a lid times is left to the lid. On the reference clip this keeps the back of the head
+(drawn twice in key 5) and the shoulder (twice in key 3) one line in the in-betweens, not
+two lines opening apart. The scores barely move: F at 2 px .518, .579, .682, .614 and
+.867 (against .516, .580, .679, .612 and .867); 55 line ends poke through a line, as
+before, and those of lines only one key has cross it by 3.1 at the median (3.5); 609
+touch (610).
+
 **Eyes that open and shut.** A lid is drawn heavier than the lines round it. A line is
 heavy if it is at least a fifth wider than the drawing's median line width and darker by
 at least 0.15 than its median lightness (black 0, white 1), both medians weighted by length. Heavy pieces that touch are taken as one. Where
@@ -1026,7 +1044,7 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   motion's own place for the end counts as much), so the stems' feet above still miss the
   bar by up to 1.4. Of the 55 ends still poking through a line on the reference clip, 34
   are of lines only one key has: carried by the lines round them, they cross the line they
-  stand on a few pixels from the end that is held (3.5 at the median).
+  stand on a few pixels from the end that is held (3.1 at the median).
 - Some ink still goes at the keys: of the ink drawn one frame before the second key (on
   ones), 175 px over the reference clip's five triplets lies more than 2 px from any of the
   key's, and 31 px of the frame after the first key (1 to 3) from any of that key's. The
@@ -1601,6 +1619,9 @@ job's JSON.
     pupil shows over it (nor, for the squeezed eye, past its ends). With the head turning
     as the eye opens or shuts, the drawings come out byte for byte alike on ones and on
     twos;
+  - a contour drawn twice: a stroke only the second key has, drawn over a line that holds
+    still while another line swings in under it, stays within 0.25 of where the key has it
+    on the line in each drawing of that half, and is the second key's alone;
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's

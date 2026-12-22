@@ -5275,6 +5275,14 @@ typedef struct {
     pt *jd;               /* its move, */
     double *jf, *jw, *jl; /* what holds it where it is, the weight of its junctions, how far its move spreads */
     unsigned char *jm;    /* and how: 0 not at all, 1 smoothly out from the end, 2 down a line one key has */
+    /* a line one key has drawn along a line both keys have (the same contour drawn twice): per
+     * sample, the line it lies on or -1, the segment of it (from sample alj, alu of the way) where
+     * the sample is nearest it, and where the sample is from there, along and across the line
+     * (along_build); per track, whether any sample does; scratch */
+    int *als, *alj;
+    double *alu, *ala, *aln;
+    unsigned char *alt, *alon;
+    pt *ald;
 } gap;
 
 static void gap_free(gap *g) {
@@ -5287,6 +5295,7 @@ static void gap_free(gap *g) {
     free(g->tr), free(g->areaA), free(g->areaB), free(g->tcol);
     free(g->jn), free(g->pos), free(g->arc), free(g->pos0), free(g->lo), free(g->hi), free(g->drawn);
     free(g->jc), free(g->jc0), free(g->jcl), free(g->jcp), free(g->jd), free(g->jf), free(g->jw), free(g->jl), free(g->jm);
+    free(g->als), free(g->alj), free(g->alu), free(g->ala), free(g->aln), free(g->alt), free(g->alon), free(g->ald);
     memset(g, 0, sizeof *g);
 }
 
@@ -6358,6 +6367,158 @@ static double junc_fade(const gap *g, const junc *J, pt b, pt nrm) {
     return z <= 0 ? 1 : z >= 1 ? 0 : 1 - z * z * (3 - 2 * z);
 }
 
+/* the way a line runs at the point tau along its segment from sample i0 (line_dir at each end, blended) */
+static pt along_dir(const pt *q, int n, int closed, int lo, int hi, int i0, double tau, int sp) {
+    int i1 = closed ? (i0 + 1) % n : i0 + 1;
+    pt a = line_dir(q, n, closed, lo, hi, i0, sp), b = line_dir(q, n, closed, lo, hi, i1, sp), d = P(a.x + (b.x - a.x) * tau, a.y + (b.y - a.y) * tau);
+    double l = plen(d);
+    return l > 1e-12 ? P(d.x / l, d.y / l) : a;
+}
+
+/* lines one key has drawn along a line both keys have (the same contour drawn twice, as two
+ * overlapping strokes): each sample of such a line within half their widths of a line both keys
+ * have, beside it (not past its end), running the same way there (or back) within 30 degrees; the
+ * nearest such line, the point of it nearest the sample (on a segment, a share of the way along),
+ * and where the sample is from that point, along the line and across it, in the key. A line a lid
+ * times is left to the lid. */
+static int along_build(gap *g, int tot) {
+    int nt = g->tv.n;
+    g->als = malloc(sizeof(int) * (size_t)(tot + 1)), g->alj = malloc(sizeof(int) * (size_t)(tot + 1));
+    g->alu = malloc(sizeof(double) * (size_t)(tot + 1));
+    g->ala = malloc(sizeof(double) * (size_t)(tot + 1)), g->aln = malloc(sizeof(double) * (size_t)(tot + 1));
+    g->alt = calloc((size_t)nt + 1, 1), g->alon = malloc((size_t)tot + 1), g->ald = malloc(sizeof(pt) * (size_t)(tot + 1));
+    double *bb = malloc(sizeof(double) * 4 * (size_t)(nt + 1));
+    if (!g->als || !g->alj || !g->alu || !g->ala || !g->aln || !g->alt || !g->alon || !g->ald || !bb) {
+        free(bb);
+        return -1;
+    }
+    for (int x = 0; x < tot; x++) g->als[x] = -1;
+    const double cmin = 0.5 * sqrt(3.0); /* cos 30 degrees */
+    int sp = jspan(g);
+    for (int key = 0; key < 2; key++) {
+        for (int m = 0; m < nt; m++) { /* the bounds of the lines both keys have, in the key */
+            const track *s = &g->tv.t[m];
+            double *b = bb + 4 * m, w;
+            int lo, hi;
+            b[0] = 1, b[2] = 0;
+            if (s->kind != TK_PAIR || !line_in_key(g, s, key, &lo, &hi, &w)) continue;
+            const pt *q = key ? s->pb : s->pa;
+            b[0] = b[2] = q[lo].x, b[1] = b[3] = q[lo].y;
+            for (int i = lo + 1; i <= hi; i++)
+                b[0] = fmin(b[0], q[i].x), b[1] = fmin(b[1], q[i].y), b[2] = fmax(b[2], q[i].x), b[3] = fmax(b[3], q[i].y);
+        }
+        for (int k = 0; k < nt; k++) {
+            track *t = &g->tv.t[k];
+            int lo, hi;
+            double wt;
+            if (t->kind != (key ? TK_APPEAR : TK_VANISH) || t->closed || !line_in_key(g, t, key, &lo, &hi, &wt)) continue;
+            if (!t->rv && reveal_times(g, t)) {
+                free(bb);
+                return -1;
+            }
+            if (t->nrv) continue; /* a lid times it */
+            const pt *q = key ? t->pb : t->pa;
+            for (int i = lo; i <= hi; i++) {
+                pt ct = line_dir(q, t->n, 0, lo, hi, i, sp);
+                double bd = 1e300, bu = 0;
+                int bs = -1, bj = 0;
+                for (int m = 0; m < nt; m++) {
+                    const double *b = bb + 4 * m;
+                    if (m == k || b[0] > b[2]) continue;
+                    const track *s = &g->tv.t[m];
+                    double ws;
+                    int slo, shi;
+                    line_in_key(g, s, key, &slo, &shi, &ws);
+                    double r = 0.5 * (wt + ws);
+                    if (q[i].x < b[0] - r || q[i].x > b[2] + r || q[i].y < b[1] - r || q[i].y > b[3] + r) continue;
+                    const pt *sq = key ? s->pb : s->pa;
+                    int nseg = s->closed ? s->n : shi - slo, ni0 = -1;
+                    double nd = 1e300, nu = 0;
+                    for (int a = 0; a < nseg; a++) { /* the point of the line nearest the sample */
+                        int i0 = s->closed ? a : slo + a, i1 = s->closed ? (a + 1) % s->n : i0 + 1;
+                        pt p0 = sq[i0], d = psub(sq[i1], p0);
+                        double l2 = d.x * d.x + d.y * d.y;
+                        double tau = clampd(l2 > 0 ? ((q[i].x - p0.x) * d.x + (q[i].y - p0.y) * d.y) / l2 : 0, 0, 1);
+                        double dd = pd2(q[i], P(p0.x + d.x * tau, p0.y + d.y * tau));
+                        if (dd < nd) nd = dd, ni0 = i0, nu = tau;
+                    }
+                    if (ni0 < 0 || nd >= r * r || nd >= bd) continue;
+                    if (!s->closed && ((ni0 == slo && nu <= 0) || (ni0 + 1 == shi && nu >= 1))) continue; /* past its end */
+                    if (fabs(pdot(along_dir(sq, s->n, s->closed, slo, shi, ni0, nu, sp), ct)) < cmin) continue;
+                    bd = nd, bs = m, bj = ni0, bu = nu;
+                }
+                if (bs < 0) continue;
+                const track *s = &g->tv.t[bs];
+                double ws;
+                int slo, shi;
+                line_in_key(g, s, key, &slo, &shi, &ws);
+                const pt *sq = key ? s->pb : s->pa;
+                int j1 = s->closed ? (bj + 1) % s->n : bj + 1;
+                pt c = along_dir(sq, s->n, s->closed, slo, shi, bj, bu, sp), v = psub(q[i], plerp(sq[bj], sq[j1], bu));
+                int x = g->pos0[k] + i;
+                g->als[x] = bs, g->alj[x] = bj, g->alu[x] = bu, g->ala[x] = v.x * c.x + v.y * c.y, g->aln[x] = v.y * c.x - v.x * c.y;
+                g->alt[k] = 1;
+            }
+        }
+    }
+    free(bb);
+    return 0;
+}
+
+/* a line one key has drawn along a line both keys have stays on it: each of its samples beside
+ * that line is put where the key has it from the line's nearest point (along the line and across
+ * it, as the line runs now); the samples off it move with the nearest on it, less and less over
+ * six times that move (four sample spacings at least) */
+static void along_hold(gap *g) {
+    int nt = g->tv.n, sp = jspan(g);
+    for (int k = 0; k < nt; k++) {
+        if (!g->alt[k] || g->drawn[k] != 1) continue;
+        const track *t = &g->tv.t[k];
+        int key = t->kind == TK_APPEAR, n = t->n, any = 0, p0 = g->pos0[k];
+        const pt *kq = key ? t->pb : t->pa;
+        pt *q = g->pos + p0, *dl = g->ald + p0;
+        unsigned char *on = g->alon + p0;
+        for (int i = 0; i < n; i++) {
+            int x = p0 + i, m = g->als[x], slo, shi;
+            double ws;
+            on[i] = 0;
+            if (m < 0 || g->drawn[m] != 1) continue;
+            const track *s = &g->tv.t[m];
+            if (!line_in_key(g, s, key, &slo, &shi, &ws)) continue;
+            const pt *sq = g->pos + g->pos0[m];
+            int j0 = g->alj[x], j1 = s->closed ? (j0 + 1) % s->n : j0 + 1;
+            pt c = along_dir(sq, s->n, s->closed, slo, shi, j0, g->alu[x], sp), o = plerp(sq[j0], sq[j1], g->alu[x]);
+            dl[i] = P(o.x + g->ala[x] * c.x - g->aln[x] * c.y - q[i].x, o.y + g->ala[x] * c.y + g->aln[x] * c.x - q[i].y);
+            on[i] = 1, any = 1;
+        }
+        if (!any) continue;
+        double *ak = g->arc; /* the lengths along the line in its key */
+        ak[0] = 0;
+        for (int i = 1; i < n; i++) ak[i] = ak[i - 1] + sqrt(pd2(kq[i], kq[i - 1]));
+        pt *fd = (pt *)(g->arc + n);
+        for (int i = 0; i < n; i++) {
+            if (on[i]) {
+                fd[i] = dl[i];
+                continue;
+            }
+            double sw = 0;
+            pt acc = P(0, 0);
+            for (int dir = -1; dir <= 1; dir += 2) {
+                int j = i + dir;
+                while (j >= 0 && j < n && !on[j]) j += dir;
+                if (j < 0 || j >= n) continue;
+                double lf = fmax(6 * plen(dl[j]), 4 * g->step), z = fabs(ak[i] - ak[j]) / lf;
+                if (z >= 1) continue;
+                double w = 1 - z * z * (3 - 2 * z);
+                sw += w, acc.x += w * dl[j].x, acc.y += w * dl[j].y;
+            }
+            double nw = fmax(1, sw);
+            fd[i] = P(acc.x / nw, acc.y / nw);
+        }
+        for (int i = 0; i < n; i++) q[i] = padd(q[i], fd[i]);
+    }
+}
+
 /* the junctions of each key: each end of a line within half its width and half the other's, and a
  * sample spacing, of another line (the nearest); by an end of that line (two samples or less from
  * it), the two ends meet */
@@ -6380,7 +6541,7 @@ static int junctions_build(gap *g, int arcs) {
     for (int k = 0; k < nt; k++) g->pos0[k] = tot, tot += g->tv.t[k].n;
     g->pos = malloc(sizeof(pt) * (size_t)(tot + 1));
     g->arc = malloc(sizeof(double) * 3 * (size_t)(tot + 1));
-    if (!g->pos || !g->arc) goto done;
+    if (!g->pos || !g->arc || along_build(g, tot)) goto done;
     for (int key = 0; key < 2; key++) {
         for (int k = 0; k < nt; k++) { /* each line's bounds in the key */
             const track *s = &g->tv.t[k];
@@ -6451,7 +6612,12 @@ static int junctions_build(gap *g, int arcs) {
         for (int k = 0; k < nt; k++) g->drawn[k] = 0;
         for (int a = 0; a < g->njn; a++) g->drawn[g->jn[a].t] = g->drawn[g->jn[a].s] = 1;
         for (int k = 0; k < nt; k++)
+            if (g->drawn[k] && g->alt[k])
+                for (int i = 0; i < g->tv.t[k].n; i++)
+                    if (g->als[g->pos0[k] + i] >= 0) g->drawn[g->als[g->pos0[k] + i]] = 1;
+        for (int k = 0; k < nt; k++)
             if (g->drawn[k]) line_place(g, k, 0.5);
+        along_hold(g);
         for (int a = 0; a < g->njn; a++) {
             junc *J = &g->jn[a];
             double ws;
@@ -6648,6 +6814,7 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         if (t->kind == TK_PAIR && !t->closed && uc >= 0.5) g->lo[k] = t->h0, g->hi[k] = t->t0;
         line_place(g, k, u);
     }
+    along_hold(g);
     keep_junctions(g, uc);
     for (int oi = 0; oi < g->tv.n; oi++) {
         const track *t = &g->tv.t[g->order[oi]];
