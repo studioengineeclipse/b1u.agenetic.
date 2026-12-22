@@ -171,7 +171,11 @@ typedef struct {
     double diag;
     int bg;      /* a fill under everything that covers the canvas (the paper): kept still, or -1 */
     pt ink;      /* the centre of the lines (the paper left out) */
+    unsigned char *kind; /* a key in ink, as the ink tracer draws it: what each shape is; NULL: another drawing */
 } drawing;
+
+/* the shapes of a key in ink: a colour area, a solid (or a dot), a line that knows its middle and its widths */
+enum { K_AREA = 1, K_SOLID, K_LINE };
 
 static void sub_point(subp *s, pt q) {
     pt *np = xgrow(s->p, &s->cap, s->n + 1, sizeof(pt));
@@ -277,7 +281,89 @@ static void drawing_free(drawing *d) {
     for (int i = 0; i < d->nsp; i++) free(d->sp[i].p), free(d->sp[i].seg), free(d->sp[i].op);
     free(d->sp);
     free(d->sp0);
+    free(d->kind);
     memset(d, 0, sizeof *d);
+}
+
+/* the drawing's shapes as polylines */
+static int drawing_flatten(drawing *d) {
+    for (int i = 0; i < d->nsp; i++) free(d->sp[i].p), free(d->sp[i].seg), free(d->sp[i].op);
+    d->nsp = 0;
+    if (!d->sp0 && !(d->sp0 = calloc((size_t)d->nsh + 1, sizeof(int)))) return -1;
+    for (int i = 0; i < d->nsh; i++) {
+        d->sp0[i] = d->nsp;
+        flatten_shape(d, i);
+    }
+    d->sp0[d->nsh] = d->nsp;
+    return 0;
+}
+
+/* the centre of its lines (of a key in ink: its lines and solids) */
+static void drawing_centre(drawing *d) {
+    double sx = 0, sy = 0, sw = 0;
+    for (int i = 0; i < d->nsp; i++) {
+        const subp *q = &d->sp[i];
+        if (q->shape == d->bg || (d->kind && d->kind[q->shape] == K_AREA)) continue;
+        for (int j = 1; j < q->n; j++) {
+            double l = plen(psub(q->p[j], q->p[j - 1]));
+            sx += (q->p[j].x + q->p[j - 1].x) * 0.5 * l;
+            sy += (q->p[j].y + q->p[j - 1].y) * 0.5 * l;
+            sw += l;
+        }
+    }
+    const float *vb = d->info.viewbox;
+    d->ink = sw > 0 ? P(sx / sw, sy / sw) : P(vb[0] + vb[2] / 2.0, vb[1] + vb[3] / 2.0);
+}
+
+/* what each shape of a drawing is, when it is one in ink: every shape but the paper a fill in one of the
+ * ink tracer's layers. NULL when it is not */
+static unsigned char *ink_kinds(const drawing *d) {
+    unsigned char *k = calloc((size_t)d->nsh + 1, 1);
+    int ink = 0;
+    for (int i = 0; k && i < d->nsh; i++) {
+        const b1u_svg_shape *s = &d->sh[i];
+        if (i == d->bg) continue;
+        if (!strcmp(s->layer, "areas") || !strcmp(s->layer, "on-black")) k[i] = K_AREA;
+        else if (!strcmp(s->layer, "blacks")) k[i] = K_SOLID;
+        else if (!strcmp(s->layer, "lines")) k[i] = s->nmid && s->nwidth ? K_LINE : K_SOLID;
+        if (!k[i] || s->stroke || !s->fill) {
+            free(k);
+            return NULL;
+        }
+        ink |= k[i] != K_AREA;
+    }
+    if (!ink) free(k), k = NULL;
+    return k;
+}
+
+/* a key in ink made ready: each of its lines is its middle, as wide as it is on average, in place of its
+ * outline (its widths stay with it) */
+static int ink_lines(drawing *d) {
+    for (int i = 0; i < d->nsh; i++) {
+        b1u_svg_shape *s = &d->sh[i];
+        if (d->kind[i] != K_LINE) continue;
+        free(s->cmd);
+        s->cmd = s->mid, s->ncmd = s->nmid, s->mid = NULL, s->nmid = 0;
+        s->fill = 0, s->stroke = 1, s->cap = s->join = 1;
+        memcpy(s->stroke_rgba, s->fill_rgba, sizeof s->stroke_rgba);
+        double w = 0;
+        for (int j = 0; j < s->nwidth; j++) w += s->width[j];
+        s->stroke_width = (float)(w / s->nwidth);
+    }
+    if (drawing_flatten(d)) return -1;
+    drawing_centre(d);
+    return 0;
+}
+
+/* the keys of a move: in ink, all of them, or none taken as such */
+static int keys_ready(drawing *d, int n) {
+    int ink = 1;
+    for (int i = 0; i < n; i++) ink &= d[i].kind != NULL;
+    for (int i = 0; i < n; i++) {
+        if (ink && ink_lines(&d[i])) return -1;
+        if (!ink) free(d[i].kind), d[i].kind = NULL, drawing_centre(&d[i]);
+    }
+    return 0;
 }
 
 /* a key from SVG text (kept, so the key can be written back as it is) */
@@ -294,13 +380,7 @@ static int drawing_load(drawing *d, const char *text, size_t n, const char *name
     memcpy(d->text, text, n);
     d->text[n] = 0;
     d->textn = n;
-    d->sp0 = calloc((size_t)d->nsh + 1, sizeof(int));
-    if (!d->sp0) return -1;
-    for (int i = 0; i < d->nsh; i++) {
-        d->sp0[i] = d->nsp;
-        flatten_shape(d, i);
-    }
-    d->sp0[d->nsh] = d->nsp;
+    if (drawing_flatten(d)) return -1;
     double vw = d->info.viewbox[2], vh = d->info.viewbox[3];
     d->diag = sqrt(vw * vw + vh * vh);
     if (!(d->diag > 0)) {
@@ -317,18 +397,8 @@ static int drawing_load(drawing *d, const char *text, size_t n, const char *name
         double vx = d->info.viewbox[0], vy = d->info.viewbox[1];
         if (x0 <= vx + vw * 0.01 && y0 <= vy + vh * 0.01 && x1 >= vx + vw * 0.99 && y1 >= vy + vh * 0.99) d->bg = 0;
     }
-    double sx = 0, sy = 0, sw = 0;
-    for (int i = 0; i < d->nsp; i++) {
-        const subp *q = &d->sp[i];
-        if (q->shape == d->bg) continue;
-        for (int j = 1; j < q->n; j++) {
-            double l = plen(psub(q->p[j], q->p[j - 1]));
-            sx += (q->p[j].x + q->p[j - 1].x) * 0.5 * l;
-            sy += (q->p[j].y + q->p[j - 1].y) * 0.5 * l;
-            sw += l;
-        }
-    }
-    d->ink = sw > 0 ? P(sx / sw, sy / sw) : P(d->info.viewbox[0] + vw / 2, d->info.viewbox[1] + vh / 2);
+    d->kind = ink_kinds(d);
+    drawing_centre(d);
     return 0;
 }
 
@@ -402,6 +472,8 @@ typedef struct {
     int ord;           /* drawn where this shape of A is (a whole line drawn for the cut one of A), or -1 */
     unsigned char tone; /* a tone's outline, under the lines: they carry it, and it carries nothing */
     unsigned char hide; /* a pair that is not drawn: it only says how things move (gone once the motion is built) */
+    double *wd;        /* a line in ink: how wide it is at each sample in the two keys (two a sample) */
+    unsigned char rim; /* not a line: an outline of a solid of one key (rims_build), which lines and colours keep to */
     double *rv;        /* a line one key has: per sample, when a lid sweeping over it uncovers it
                         * (appearing) or covers it (going), or -2 where none does */
     int nrv;
@@ -427,7 +499,7 @@ static const double IB_NOLID = 1e300;
 
 static void track_free(track *t) {
     free(t->pa), free(t->pb), free(t->v0), free(t->v1), free(t->mode), free(t->ala), free(t->bea), free(t->alb), free(t->beb);
-    free(t->anc), free(t->aw), free(t->rv), free(t->sk), free(t->who), free(t->lim), free(t->edge);
+    free(t->anc), free(t->aw), free(t->rv), free(t->sk), free(t->who), free(t->lim), free(t->edge), free(t->wd);
     memset(t, 0, sizeof *t);
 }
 
@@ -454,8 +526,9 @@ static int track_alloc(track *t, int n) {
     return t->pa && t->pb ? 0 : -1;
 }
 
-/* two shapes whose lines have one weight and shade */
+/* two shapes whose lines have one weight and shade (a line in ink has its widths sample by sample) */
 static int same_look(const b1u_svg_shape *a, const b1u_svg_shape *b) {
+    if (a->nwidth && b->nwidth) return 1;
     return a->stroke == b->stroke && a->stroke_width == b->stroke_width && !memcmp(a->stroke_rgba, b->stroke_rgba, sizeof a->stroke_rgba);
 }
 
@@ -5642,8 +5715,505 @@ static void part_runs(const drawing *A, const sset *SA, const sset *SB, const un
 
 static int tones_under_lines(const drawing *d);
 
+/* ---------------------------------------------------------------- the solids of keys in ink */
+
+/* a solid or a colour area of a key in ink */
+typedef struct {
+    int shape, n, nr;   /* its key's shape; its outline's points, in so many rings */
+    int *r0;            /* where each ring starts, and the end */
+    pt *p;              /* the points in the key */
+    unsigned char *pin; /* its corners */
+    int *anc;           /* the vertices of the motion round each point, and their weights */
+    double *aw;
+    double dc[3];       /* what its colour changes by to be the other key's there */
+    simil sim;          /* how it lies in the drawing at hand, from how it lies in its key */
+    /* a colour area: the line a point lies on (-1: none) and the segment of it (from its sample tj), how
+     * far along that, and where the point is from there, along and across the line */
+    int *tk, *tj;
+    double *tu, *ta, *tn;
+    /* a solid: where each point is in the other key, and what it is: 0 this key's alone, 1 both keys',
+     * 2 this key's, drawn in to its foot in the other, 3 the other's, drawn out from its foot in this */
+    pt *o;
+    unsigned char *f;
+    int *oan;
+    double *oaw;
+    int rim;            /* its first outline among the lines (rims_build) */
+} skin;
+
+/* the solids of the two keys */
+typedef struct {
+    skin *s[2];
+    int n[2];
+} solids;
+
+static void skin_free(skin *z) {
+    free(z->r0), free(z->p), free(z->pin), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->anc), free(z->aw);
+    free(z->o), free(z->f), free(z->oan), free(z->oaw);
+    memset(z, 0, sizeof *z);
+}
+
+static void solids_free(solids *S) {
+    for (int key = 0; key < 2; key++) {
+        for (int i = 0; i < S->n[key]; i++) skin_free(&S->s[key][i]);
+        free(S->s[key]);
+    }
+    memset(S, 0, sizeof *S);
+}
+
+/* a skin's outline: its shape's subpaths, their points a sample spacing apart or less, corners kept */
+static int skin_outline(const drawing *d, double step, skin *z) {
+    int tot = 0, nr = 0;
+    for (int r = d->sp0[z->shape]; r < d->sp0[z->shape + 1]; r++) {
+        const subp *q = &d->sp[r];
+        tot += (int)(q->len / step) + q->nseg + 4, nr++;
+    }
+    z->r0 = malloc(sizeof(int) * (size_t)(nr + 1)), z->p = malloc(sizeof(pt) * (size_t)(tot + 1)), z->pin = calloc((size_t)tot + 1, 1);
+    if (!z->r0 || !z->p || !z->pin) return -1;
+    z->r0[0] = 0;
+    for (int r = d->sp0[z->shape]; r < d->sp0[z->shape + 1]; r++) {
+        const subp *q = &d->sp[r];
+        int n0 = z->n;
+        for (int s = 0; s < q->nseg; s++) {
+            int a = q->seg[s], b = q->seg[s + 1], prev = a > 0 ? a - 1 : q->n - 2;
+            double l = 0;
+            if (b <= a) continue;
+            for (int i = a + 1; i <= b; i++) l += plen(psub(q->p[i], q->p[i - 1]));
+            int k = (int)ceil(l / step);
+            if (k < 1) k = 1;
+            if (prev >= 0 && prev < q->n) { /* a corner: it turns by more than 30 degrees where two pieces meet */
+                pt in = pnorm(psub(q->p[a], q->p[prev])), out = pnorm(psub(q->p[a + 1], q->p[a]));
+                z->pin[z->n] = pdot(in, out) < 0.866;
+            }
+            /* k even steps along the piece, its end left to the next */
+            double at = 0;
+            int j = a;
+            for (int i = 0; i < k; i++) {
+                double want = l * i / k, sl = plen(psub(q->p[j + 1], q->p[j]));
+                while (j < b - 1 && at + sl < want) at += sl, j++, sl = plen(psub(q->p[j + 1], q->p[j]));
+                z->p[z->n++] = plerp(q->p[j], q->p[j + 1], sl > 0 ? clampd((want - at) / sl, 0, 1) : 0);
+            }
+        }
+        if (z->n - n0 < 3) z->n = n0; /* (nothing to fill) */
+        else z->r0[++z->nr] = z->n;
+    }
+    return 0;
+}
+
+/* a solid's outlines all walked with the ink on one side: an outer one round one way, a hole's the other */
+static void skin_orient(skin *z) {
+    for (int r = 0; r < z->nr; r++) {
+        int a = z->r0[r], n = z->r0[r + 1] - a, in = 0;
+        double ar = 0;
+        for (int i = 0; i < n; i++) ar += pcross(z->p[a + i], z->p[a + (i + 1) % n]);
+        pt q = z->p[a];
+        for (int e = 0; e < z->nr; e++) {
+            if (e == r) continue;
+            int b = z->r0[e], m = z->r0[e + 1] - b;
+            for (int i = 0; i < m; i++) {
+                pt u = z->p[b + i], v = z->p[b + (i + 1) % m];
+                if ((u.y > q.y) != (v.y > q.y) && q.x < u.x + (q.y - u.y) / (v.y - u.y) * (v.x - u.x)) in ^= 1;
+            }
+        }
+        if ((ar > 0) == !in) continue;
+        for (int i = 1; 2 * i < n; i++) { /* the other way round, from the same point */
+            pt t = z->p[a + i];
+            unsigned char c = z->pin[a + i];
+            z->p[a + i] = z->p[a + n - i], z->pin[a + i] = z->pin[a + n - i];
+            z->p[a + n - i] = t, z->pin[a + n - i] = c;
+        }
+    }
+}
+
+/* how a solid's outline runs at a point of it: close by, over a wider stretch, and how much it turns
+ * there (-1 .. 1, a share of half a turn: a tip one way, a notch the other) */
+typedef struct {
+    pt y, t1, t2; /* y: where it is in the second key's drawing, as far as the registration knows */
+    double turn;
+    int ring;     /* its outline, among all of its key */
+} rimpt;
+
+/* the outline's point s along it from its first (at: the lengths to its points, L its own) */
+static pt rim_at(const pt *p, const double *at, int n, double L, double s) {
+    while (s < 0) s += L;
+    while (s >= L) s -= L;
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        int m = (lo + hi + 1) / 2;
+        if (at[m] <= s) lo = m;
+        else hi = m - 1;
+    }
+    double e = (lo + 1 < n ? at[lo + 1] : L) - at[lo];
+    return plerp(p[lo], p[(lo + 1) % n], e > 0 ? (s - at[lo]) / e : 0);
+}
+
+/* what tells two places on two outlines apart, in the measure of a match: how far they are, which way
+ * the outlines run there, how they turn */
+static double rim_cost(const rimpt *a, const rimpt *b, double i2) {
+    double dt = a->turn - b->turn;
+    return pd2(a->y, b->y) * i2 + 0.25 * (2 - pdot(a->t1, b->t1) - pdot(a->t2, b->t2)) + 0.5 * dt * dt;
+}
+
+/* the outlines of a key's solids, end to end: where each starts, and each point's run of the outline */
+typedef struct {
+    int nr, n;
+    int *r0, *of; /* where each outline starts, and which solid it is of */
+    pt *p;
+    rimpt *f;
+    int *to;      /* each point's partner in the other key's, or -1 */
+    int *al;      /* and which pairing of two outlines it is by */
+    unsigned char *pin;
+} rims;
+
+static void rims_free(rims *R) {
+    free(R->r0), free(R->of), free(R->p), free(R->f), free(R->to), free(R->al), free(R->pin);
+}
+
+static int rims_take(rims *R, const skin *s, int ns, double step) {
+    memset(R, 0, sizeof *R);
+    for (int i = 0; i < ns; i++) R->nr += s[i].nr, R->n += s[i].n;
+    size_t n = (size_t)R->n + 1;
+    R->r0 = malloc(sizeof(int) * (size_t)(R->nr + 1)), R->of = malloc(sizeof(int) * (size_t)(R->nr + 1));
+    R->p = malloc(sizeof(pt) * n), R->f = malloc(sizeof(rimpt) * n), R->to = malloc(sizeof(int) * n), R->al = malloc(sizeof(int) * n), R->pin = malloc(n);
+    double *at = malloc(sizeof(double) * n);
+    if (!R->r0 || !R->of || !R->p || !R->f || !R->to || !R->al || !R->pin || !at) {
+        free(at);
+        return -1;
+    }
+    int o = 0, k = 0;
+    for (int i = 0; i < ns; i++)
+        for (int r = 0; r < s[i].nr; r++, k++) {
+            int a = s[i].r0[r], m = s[i].r0[r + 1] - a;
+            const pt *p = s[i].p + a;
+            double L = 0;
+            for (int j = 0; j < m; j++) at[j] = L, L += plen(psub(p[(j + 1) % m], p[j]));
+            R->r0[k] = o, R->of[k] = i;
+            for (int j = 0; j < m; j++) {
+                rimpt *f = &R->f[o + j];
+                double d1 = fmin(1.5 * step, 0.2 * L), d2 = fmin(5 * step, 0.2 * L), d3 = fmin(6 * step, 0.2 * L);
+                R->p[o + j] = f->y = p[j], R->to[o + j] = R->al[o + j] = -1, R->pin[o + j] = s[i].pin[a + j], f->ring = k;
+                f->t1 = pnorm(psub(rim_at(p, at, m, L, at[j] + d1), rim_at(p, at, m, L, at[j] - d1)));
+                f->t2 = pnorm(psub(rim_at(p, at, m, L, at[j] + d2), rim_at(p, at, m, L, at[j] - d2)));
+                pt u = pnorm(psub(p[j], rim_at(p, at, m, L, at[j] - d3))), v = pnorm(psub(rim_at(p, at, m, L, at[j] + d3), p[j]));
+                /* the turn from u to v: its sine's half-angle form, no arc functions needed */
+                double c = pdot(u, v), h = sqrt(fmax(0, 0.5 * (1 - c)));
+                f->turn = pcross(u, v) < 0 ? -h : h;
+            }
+            o += m;
+        }
+    R->r0[k] = o;
+    free(at);
+    return 0;
+}
+
+typedef struct {
+    double s;
+    int i, j;
+} rimseed;
+
+static int cmp_rimseed(const void *x, const void *y) {
+    const rimseed *a = x, *b = y;
+    return a->s > b->s ? -1 : a->s < b->s ? 1 : a->i != b->i ? a->i - b->i : a->j - b->j;
+}
+
+/* what a match is worth, and what leaving a point out costs */
+static const double RIM_GOOD = 0.6, RIM_SKIP = 0.3;
+
+/* the best way round two outlines at once, from the pair of points (i0, j0) back to it: every point of
+ * each is paired with one of the other, in order, or left out. Pairs not yet taken are taken; returns
+ * how many (0 when they do not amount to a match), or -1 when out of memory. */
+static int rims_align(rims *A, rims *B, int i0, int j0, double i2, int id) {
+    int ra = A->f[i0].ring, rb = B->f[j0].ring, a0 = A->r0[ra], n = A->r0[ra + 1] - a0, b0 = B->r0[rb], m = B->r0[rb + 1] - b0;
+    double *S = malloc(sizeof(double) * 2 * (size_t)(m + 1));
+    unsigned char *D = malloc((size_t)(n + 1) * (size_t)(m + 1));
+    int *pi = malloc(sizeof(int) * (size_t)(n + 1)), *pj = malloc(sizeof(int) * (size_t)(n + 1)), np = -1, got = 0;
+    if (!S || !D || !pi || !pj) goto done;
+    double *S0 = S, *S1 = S + m + 1;
+    S0[0] = 0, D[0] = 0;
+    for (int j = 1; j <= m; j++) S0[j] = S0[j - 1] - RIM_SKIP, D[j] = 2;
+    for (int i = 1; i <= n; i++) {
+        const int ai = a0 + (i0 - a0 + i) % n;
+        unsigned char *Di = D + (size_t)i * (size_t)(m + 1);
+        S1[0] = S0[0] - RIM_SKIP, Di[0] = 1;
+        for (int j = 1; j <= m; j++) {
+            const int bj = b0 + (j0 - b0 + j) % m;
+            double up = S0[j] - RIM_SKIP, lf = S1[j - 1] - RIM_SKIP, best = up;
+            unsigned char d = 1;
+            if (lf > best) best = lf, d = 2;
+            if (A->to[ai] < 0 && B->to[bj] < 0) {
+                double v = S0[j - 1] + RIM_GOOD - rim_cost(&A->f[ai], &B->f[bj], i2);
+                if (v >= best) best = v, d = 0;
+            }
+            S1[j] = best, Di[j] = d;
+        }
+        double *t = S0;
+        S0 = S1, S1 = t;
+    }
+    np = 0;
+    for (int i = n, j = m; i > 0 || j > 0;) {
+        unsigned char d = D[(size_t)i * (size_t)(m + 1) + (size_t)j];
+        if (d == 0) pi[np] = a0 + (i0 - a0 + i) % n, pj[np] = b0 + (j0 - b0 + j) % m, np++, i--, j--;
+        else if (d == 1) i--;
+        else j--;
+    }
+    /* the pairs that are one place, not merely the next best */
+    for (int k = 0; k < np; k++) got += rim_cost(&A->f[pi[k]], &B->f[pj[k]], i2) < 2 * RIM_GOOD;
+    if (got < 8 && 2 * got < (n < m ? n : m)) got = 0;
+    for (int k = 0; k < np && got; k++)
+        if (rim_cost(&A->f[pi[k]], &B->f[pj[k]], i2) < 2 * RIM_GOOD) A->to[pi[k]] = pj[k], B->to[pj[k]] = pi[k], A->al[pi[k]] = B->al[pj[k]] = id;
+done:
+    free(S), free(D), free(pi), free(pj);
+    return np < 0 ? -1 : got;
+}
+
+/* the outlines of the two keys' solids paired: from the places that go together best, outline by outline */
+static int rims_pair(rims *A, rims *B, double reach) {
+    grid g;
+    memset(&g, 0, sizeof g);
+    pt *bp = malloc(sizeof(pt) * (size_t)(B->n + 1));
+    rimseed *sd = malloc(sizeof(rimseed) * (size_t)(A->n + 1));
+    int *done_ = calloc((size_t)A->nr * (size_t)B->nr + 1, sizeof(int)), ns = 0, rc = -1, id = 0;
+    double i2 = 1 / (reach * reach);
+    if (!bp || !sd || !done_) goto done;
+    for (int j = 0; j < B->n; j++) bp[j] = B->f[j].y;
+    if (B->n && grid_build(&g, bp, B->n, reach)) goto done;
+    for (int i = 0; i < A->n && B->n; i++) {
+        const rimpt *a = &A->f[i];
+        int a0 = A->r0[a->ring], n = A->r0[a->ring + 1] - a0;
+        int cx = grid_cell(&g, a->y.x, g.x0, g.gw), cy = grid_cell(&g, a->y.y, g.y0, g.gh);
+        rimseed b = {-1e300, i, -1};
+        for (int yy = cy - 1; yy <= cy + 1; yy++)
+            for (int xx = cx - 1; xx <= cx + 1; xx++) {
+                if (xx < 0 || yy < 0 || xx >= g.gw || yy >= g.gh) continue;
+                for (int k = g.start[yy * g.gw + xx]; k < g.start[yy * g.gw + xx + 1]; k++) {
+                    int j = g.idx[k], b0 = B->r0[B->f[j].ring], m = B->r0[B->f[j].ring + 1] - b0;
+                    if (pd2(a->y, bp[j]) > reach * reach || pdot(a->t1, B->f[j].t1) < 0.5) continue;
+                    int w = (n < m ? n : m) / 2 - 1, c = 0;
+                    if (w > 8) w = 8;
+                    double sum = 0;
+                    for (int d = -w; d <= w; d++, c++)
+                        sum += rim_cost(&A->f[a0 + (i - a0 + d + n) % n], &B->f[b0 + (j - b0 + d + m) % m], i2);
+                    double v = c > 0 ? -sum / c : -1e300;
+                    if (v > b.s || (v == b.s && j < b.j)) b.s = v, b.j = j;
+                }
+            }
+        if (b.j >= 0 && -b.s < 0.5 * RIM_GOOD) sd[ns++] = b;
+    }
+    qsort(sd, (size_t)ns, sizeof(rimseed), cmp_rimseed);
+    for (int k = 0; k < ns; k++) {
+        int i = sd[k].i, j = sd[k].j, *d = &done_[A->f[i].ring * B->nr + B->f[j].ring];
+        if (*d || A->to[i] >= 0 || B->to[j] >= 0) continue;
+        *d = 1;
+        if (rims_align(A, B, i, j, i2, ++id) < 0) goto done;
+    }
+    rc = 0;
+done:
+    grid_free(&g);
+    free(bp), free(sd), free(done_);
+    return rc;
+}
+
+/* how far the points of an outline from i to j (n of them, r0 on) stand off the line between those two */
+static double rim_reach(const pt *p, int r0, int n, int i, int j) {
+    pt a = p[r0 + i], e = psub(p[r0 + j], a);
+    double l2 = pdot(e, e), best = 0;
+    for (int k = (i + 1) % n; k != j; k = (k + 1) % n) {
+        pt v = psub(p[r0 + k], a);
+        double t = l2 > 0 ? clampd(pdot(v, e) / l2, 0, 1) : 0, d = pd2(v, pmul(e, t));
+        if (d > best) best = d;
+    }
+    return sqrt(best);
+}
+
+/* the points of an outline from i to j (m of them between), how far along that each is: 0 at i, 1 at j */
+static void rim_shares(const pt *p, int r0, int n, int i, int m, double *s) {
+    double l = 0;
+    for (int e = 1; e <= m + 1; e++) l += plen(psub(p[r0 + (i + e) % n], p[r0 + (i + e - 1) % n])), s[e] = l;
+    for (int e = 1; e <= m; e++) s[e] = l > 0 ? s[e] / l : (double)e / (m + 1);
+    s[0] = 0, s[m + 1] = 1;
+}
+
+/* the place at a share t of the way from i to j, k the point it was past last */
+static pt rim_share_at(const pt *p, int r0, int n, int i, int m, const double *s, double t, int *k) {
+    while (*k < m && s[*k + 1] <= t) ++*k;
+    double d = s[*k + 1] - s[*k];
+    return plerp(p[r0 + (i + *k) % n], p[r0 + (i + *k + 1) % n], d > 0 ? clampd((t - s[*k]) / d, 0, 1) : 0);
+}
+
+/* a point of a solid's outline put down for its key: in it, in the other */
+static void rim_put(skin *z, pt p, pt o, int f, int pin) {
+    z->p[z->n] = p, z->o[z->n] = o, z->f[z->n] = (unsigned char)f, z->pin[z->n++] = (unsigned char)pin;
+}
+
+/* a key's solids' outlines with what the other key has for each point (A: this key, B: the other). Between
+ * two points paired one after the other in one pairing, a run only this key has is drawn in to its foot, one
+ * only the other has out from its own, and one into the other where both have one, when they stand off their
+ * feet by no more than far; a longer one is its key's alone. swap: B is the first key (where two points are
+ * as far along, the first key's comes first in both). */
+static int rims_lay(skin *s, int ns, const rims *A, const rims *B, double far, int swap) {
+    int k = 0;
+    for (int i = 0; i < ns; i++) {
+        skin *z = &s[i], w;
+        memset(&w, 0, sizeof w);
+        size_t cap = (size_t)z->n + (size_t)B->n + 1;
+        w.r0 = malloc(sizeof(int) * (size_t)(z->nr + 1)), w.p = malloc(sizeof(pt) * cap), w.o = malloc(sizeof(pt) * cap), w.f = malloc(cap), w.pin = malloc(cap);
+        double *sa = malloc(sizeof(double) * (size_t)(A->n + B->n + 4)), *sb = sa ? sa + A->n + 2 : NULL;
+        if (!w.r0 || !w.p || !w.o || !w.f || !w.pin || !sa) {
+            skin_free(&w), free(sa);
+            return -1;
+        }
+        w.r0[0] = 0;
+        for (int r = 0; r < z->nr; r++, k++) {
+            int a0 = A->r0[k], n = A->r0[k + 1] - a0, st = 0;
+            while (st < n && A->to[a0 + st] < 0) st++;
+            for (int c = 0; c < n;) {
+                int x = (st + c) % n, j = st < n ? A->to[a0 + x] : -1;
+                if (j < 0) { /* (an outline with no partner at all) */
+                    rim_put(&w, A->p[a0 + x], A->p[a0 + x], 0, A->pin[a0 + x]);
+                    c++;
+                    continue;
+                }
+                rim_put(&w, A->p[a0 + x], B->p[j], 1, A->pin[a0 + x] | B->pin[j]);
+                int d = 1;
+                while (d < n && A->to[a0 + (x + d) % n] < 0) d++;
+                int y = (x + d) % n, j2 = A->to[a0 + y], rb = B->f[j].ring, b0 = B->r0[rb], m = B->r0[rb + 1] - b0;
+                int whole = A->al[a0 + y] == A->al[a0 + x] && d <= n, nb = 0; /* one pairing goes on past it */
+                if (whole) {
+                    nb = ((j2 - j) % m + m) % m;
+                    if (!nb && d == n) nb = m;
+                    for (int e = 1; e < nb && whole; e++) whole = B->to[b0 + (j - b0 + e) % m] < 0;
+                    nb--;
+                }
+                int na = d - 1, ina = whole && na && rim_reach(A->p, a0, n, x, y) <= far, inb = whole && nb > 0 && rim_reach(B->p, b0, m, j - b0, j2 - b0) <= far;
+                pt pa = A->p[a0 + x], pa2 = A->p[a0 + y], pb = B->p[j], pb2 = B->p[j2];
+                if (ina && inb) { /* one run into the other */
+                    int e = 1, g = 1, ka = 0, kb = 0;
+                    rim_shares(A->p, a0, n, x, na, sa), rim_shares(B->p, b0, m, j - b0, nb, sb);
+                    while (e <= na || g <= nb) {
+                        int own = g > nb || (e <= na && (sa[e] < sb[g] || (sa[e] == sb[g] && !swap)));
+                        if (own) {
+                            int q = a0 + (x + e) % n;
+                            rim_put(&w, A->p[q], rim_share_at(B->p, b0, m, j - b0, nb, sb, sa[e], &kb), 2, A->pin[q]), e++;
+                        } else {
+                            int q = b0 + (j - b0 + g) % m;
+                            rim_put(&w, rim_share_at(A->p, a0, n, x, na, sa, sb[g], &ka), B->p[q], 3, B->pin[q]), g++;
+                        }
+                    }
+                } else {
+                    for (int e = 1; e <= na; e++) {
+                        int q = a0 + (x + e) % n;
+                        rim_put(&w, A->p[q], ina ? plerp(pb, pb2, (double)e / (na + 1)) : A->p[q], ina ? 2 : 0, A->pin[q]);
+                    }
+                    for (int e = 1; e <= nb && inb; e++) { /* (after a longer run of this key's: from its far end) */
+                        int q = b0 + (j - b0 + e) % m;
+                        rim_put(&w, na ? pa2 : plerp(pa, pa2, (double)e / (nb + 1)), B->p[q], 3, B->pin[q]);
+                    }
+                }
+                c += d;
+            }
+            w.r0[++w.nr] = w.n;
+        }
+        w.shape = z->shape;
+        skin_free(z), free(sa);
+        *z = w;
+    }
+    return 0;
+}
+
+/* the pairs of solids' outlines say how things move, as lines do: each stretch both keys have (nothing
+ * left out for longer than three points) as a line, not drawn */
+static int rims_tracks(const rims *A, const rims *B, const solids *S, double step, double h, trackv *tv) {
+    pt *pa = malloc(sizeof(pt) * (size_t)(A->n + 2)), *pb = malloc(sizeof(pt) * (size_t)(A->n + 2));
+    double *at = malloc(sizeof(double) * (size_t)(A->n + 2));
+    int rc = -1;
+    if (!pa || !pb || !at) goto done;
+    for (int k = 0; k < A->nr; k++) {
+        int a0 = A->r0[k], n = A->r0[k + 1] - a0, st = -1;
+        /* from after a longer gap, or a change of pairing; none: it is closed */
+        for (int i = 0; i < n && st < 0; i++) {
+            int d = 1;
+            if (A->to[a0 + i] < 0) continue;
+            while (d < n && A->to[a0 + (i + d) % n] < 0) d++;
+            int y = a0 + (i + d) % n, j = A->to[a0 + i], b0 = B->r0[B->f[j].ring], m = B->r0[B->f[j].ring + 1] - b0;
+            if (d > 4 || A->al[y] != A->al[a0 + i] || ((A->to[y] - j) % m + m) % m > 4) st = (i + d) % n;
+        }
+        int any = 0, closed = st < 0;
+        for (int i = 0; i < n && !any; i++) any = A->to[a0 + i] >= 0;
+        if (!any) continue;
+        if (closed) st = 0;
+        while (A->to[a0 + st] < 0) st = (st + 1) % n;
+        for (int c = 0; c < n;) {
+            int m = 0, with = B->of[B->f[A->to[a0 + (st + c) % n]].ring];
+            double L = 0;
+            for (;;) { /* a stretch: its paired points */
+                int x = a0 + (st + c) % n, d = 1;
+                pa[m] = A->p[x], pb[m] = B->p[A->to[x]];
+                if (m) L += 0.5 * (plen(psub(pa[m], pa[m - 1])) + plen(psub(pb[m], pb[m - 1])));
+                at[m++] = L;
+                while (d < n && A->to[a0 + (st + c + d) % n] < 0) d++;
+                int y = a0 + (st + c + d) % n, j = A->to[x], b0 = B->r0[B->f[j].ring], mb = B->r0[B->f[j].ring + 1] - b0;
+                int on = c + d < n && d <= 4 && A->al[y] == A->al[x] && ((A->to[y] - j) % mb + mb) % mb <= 4;
+                c += d;
+                if (!on) break;
+            }
+            if (closed) L += 0.5 * (plen(psub(pa[0], pa[m - 1])) + plen(psub(pb[0], pb[m - 1]))), pa[m] = pa[0], pb[m] = pb[0], at[m++] = L;
+            if (m < 3 || L < (closed ? 4 * step : h)) continue;
+            int ns = (int)ceil(L / step) + (closed ? 0 : 1);
+            track *t = tv_add(tv);
+            if (!t || track_alloc(t, ns)) goto done;
+            t->kind = TK_PAIR, t->hide = 1, t->closed = closed, t->sa = S->s[0][A->of[k]].shape, t->sb = S->s[1][with].shape;
+            t->h0 = 0, t->t0 = ns - 1;
+            for (int i = 0, q = 0; i < ns; i++) {
+                double s = L * i / (closed ? ns : ns - 1);
+                while (q + 2 < m && at[q + 1] <= s) q++;
+                double f = at[q + 1] > at[q] ? clampd((s - at[q]) / (at[q + 1] - at[q]), 0, 1) : 0;
+                t->pa[i] = plerp(pa[q], pa[q + 1], f), t->pb[i] = plerp(pb[q], pb[q + 1], f);
+            }
+        }
+    }
+    rc = 0;
+done:
+    free(pa), free(pb), free(at);
+    return rc;
+}
+
+/* the solids of two keys in ink, and what each has of the other's (rims_lay); their pairs go to tv.
+ * fp: points of the first key's solids (fs: of which shape), and where the registration has them (fy)
+ * and turns them (fr) */
+static int solids_match(const drawing *A, const drawing *B, const pt *fp, const pt *fy, const pt *fr, const int *fs, int nf, double step, double h, double reach,
+                        solids *S, trackv *tv) {
+    rims R[2];
+    grid g;
+    int rc = -1;
+    memset(R, 0, sizeof R), memset(&g, 0, sizeof g);
+    for (int key = 0; key < 2; key++) {
+        const drawing *d = key ? B : A;
+        if (!(S->s[key] = calloc((size_t)d->nsh + 1, sizeof(skin)))) goto done;
+        for (int i = 0; i < d->nsh; i++) {
+            if (d->kind[i] != K_SOLID) continue;
+            skin *z = &S->s[key][S->n[key]++];
+            z->shape = i;
+            if (skin_outline(d, step, z)) goto done;
+            skin_orient(z);
+        }
+        if (rims_take(&R[key], S->s[key], S->n[key], step)) goto done;
+    }
+    if (nf && grid_build(&g, fp, nf, 4 * step)) goto done;
+    for (int i = 0; i < R[0].n && nf; i++) {
+        rimpt *f = &R[0].f[i];
+        int k = grid_nn(&g, fp, NULL, fs, S->s[0][R[0].of[f->ring]].shape, f->y, P(0, 0), A->diag, 0);
+        if (k < 0) continue;
+        f->y = padd(fy[k], prot(psub(f->y, fp[k]), fr[k].x, fr[k].y)), f->t1 = prot(f->t1, fr[k].x, fr[k].y), f->t2 = prot(f->t2, fr[k].x, fr[k].y);
+    }
+    if (rims_pair(&R[0], &R[1], reach) || rims_tracks(&R[0], &R[1], S, step, h, tv)) goto done;
+    if (rims_lay(S->s[0], S->n[0], &R[0], &R[1], 2 * h, 0) || rims_lay(S->s[1], S->n[1], &R[1], &R[0], 2 * h, 1)) goto done;
+    rc = 0;
+done:
+    rims_free(&R[0]), rims_free(&R[1]), grid_free(&g);
+    return rc;
+}
+
 static int match_geometry(const drawing *A, const drawing *B, const unsigned char *useA, const unsigned char *useB, double step, double h,
-                          trackv *tv) {
+                          solids *so, trackv *tv) {
     sset SA, SB;
     memset(&SA, 0, sizeof SA);
     memset(&SB, 0, sizeof SB);
@@ -5701,6 +6271,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         for (int i = 0; i < S->n; i++) {
             const b1u_svg_shape *sh = &d->sh[d->sp[S->sub[i]].shape];
             if (sh->stroke || !sh->fill) cls[i] = 0;
+            else if (d->kind) cls[i] = 1; /* a solid's outline: with a solid's */
             else {
                 int r = (int)(sh->fill_rgba[0] * 3.999f), g = (int)(sh->fill_rgba[1] * 3.999f), b = (int)(sh->fill_rgba[2] * 3.999f);
                 cls[i] = 1 + r * 16 + g * 4 + b;
@@ -5724,8 +6295,20 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     /* the tones under the lines pair with nothing: they are in-betweened whole, as areas
      * (tone_build). An iris's tone paired along part of its outline was opened there, and went as
      * the lid came off it. */
-    int tones = tones_under_lines(A) && tones_under_lines(B);
-    for (int i = 0; tones && i < SA.n; i++)
+    int tones = !A->kind && tones_under_lines(A) && tones_under_lines(B);
+    /* the solids of keys in ink are paired outline by outline, and not here */
+    if (A->kind) {
+        pt *f = malloc(sizeof(pt) * 3 * (size_t)(SA.n + 1));
+        int *fs = malloc(sizeof(int) * (size_t)(SA.n + 1)), m = 0;
+        for (int i = 0; f && fs && i < SA.n; i++)
+            m += clsA[i] > 0;
+        for (int i = 0, k = 0; f && fs && i < SA.n; i++)
+            if (clsA[i] > 0) f[k] = SA.p[i], f[m + k] = y[i], f[2 * m + k] = rot[i], fs[k++] = A->sp[SA.sub[i]].shape;
+        int bad = !f || !fs || solids_match(A, B, f, f + m, f + 2 * m, fs, m, step, h, 2 * rsnap, so, tv);
+        free(f), free(fs);
+        if (bad) goto done;
+    }
+    for (int i = 0; (tones || A->kind) && i < SA.n; i++)
         if (clsA[i] > 0) clsA[i] = IB_ALONE;
     for (int i = 0; i < SA.n; i++) {
         snap[i] = SB.n ? grid_nnb(&gb, SB.p, SB.t, clsB, clsA[i], SB.bar, SA.bar[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5)
@@ -6192,7 +6775,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     for (int s = 0; s < SA.nsub; s++) {
         int cnt = SA.sn[s], o = SA.s0[s];
         trA[s] = 0;
-        if (!cnt || dropA[s] == 1) continue;
+        if (!cnt || dropA[s] == 1 || (A->kind && A->kind[A->sp[s].shape] == K_SOLID)) continue;
         int nm = 0;
         for (int k = 0; k < cnt; k++) nm += mt[o + k];
         const subp *q = &A->sp[s];
@@ -6378,7 +6961,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         if (mt[i]) rev[snap[i]] = i;
     for (int s = 0; s < SB.nsub; s++) {
         int cnt = SB.sn[s], o = SB.s0[s];
-        if (!cnt) continue;
+        if (!cnt || (B->kind && B->kind[B->sp[s].shape] == K_SOLID)) continue;
         const subp *q = &B->sp[s];
         if (dropB[s]) { /* half an iris, drawn by A's whole one */
             track *t = tv_add(tv);
@@ -7731,6 +8314,16 @@ typedef struct {
     int neye, *lix;
     lidcurve *lc;
     uint8_t *cvis; /* what they leave of a line (scratch) */
+    /* keys in ink: their solids; each key's solids and colour areas (skins_build), in its order; how
+     * many of the tracks are lines (the rest are the solids' outlines, rims_build) */
+    solids so;
+    skin *sk[2], **fills[2]; /* (its colour areas, and all of them in its order) */
+    int nsk[2], nfills[2], nline;
+    pt *rmiss;     /* scratch for the solids' places */
+    unsigned char *ron;
+    pt *skq;       /* scratch: where a skin's points are, and what a point that rides misses its line by */
+    double *skw;   /* scratch: a line's widths, and lengths */
+    int npaint;    /* gradients put down in a drawing */
 } gap;
 
 static void gap_free(gap *g) {
@@ -7746,6 +8339,12 @@ static void gap_free(gap *g) {
     free(g->als), free(g->alj), free(g->alu), free(g->ala), free(g->aln), free(g->alt), free(g->alon), free(g->ald);
     for (int e = 0; g->lc && e <= g->neye; e++) free(g->lc[e].low);
     free(g->lc), free(g->lix), free(g->cvis);
+    for (int key = 0; key < 2; key++) {
+        for (int i = 0; g->sk[key] && i < g->nsk[key]; i++) skin_free(&g->sk[key][i]);
+        free(g->sk[key]), free(g->fills[key]);
+    }
+    solids_free(&g->so), free(g->rmiss), free(g->ron);
+    free(g->skq), free(g->skw);
     memset(g, 0, sizeof *g);
 }
 
@@ -7756,6 +8355,35 @@ static int cmp_pair_int(const void *x, const void *y) {
 
 static int tone_build(gap *g);
 static int junctions_build(gap *g, int arcs);
+static int rims_build(gap *g);
+static void rims_place(gap *g, double u);
+static int line_widths(gap *g);
+static int skins_build(gap *g, int arcs);
+
+/* the solids of keys in ink paired shape by shape (built the same way, or by order): from those pairs */
+static int solids_as_paired(gap *g) {
+    int m = 0, k = 0;
+    for (int i = 0; i < g->tv.n; i++)
+        if (g->A->kind[g->tv.t[i].sa] == K_SOLID) m += g->tv.t[i].n, g->tv.t[i].hide = 1;
+    pt *f = malloc(sizeof(pt) * 3 * (size_t)(m + 1));
+    int *fs = malloc(sizeof(int) * (size_t)(m + 1)), rc = -1;
+    for (int i = 0; f && fs && i < g->tv.n; i++) {
+        const track *t = &g->tv.t[i];
+        for (int j = 0; t->hide && j < t->n; j++, k++) {
+            int a = j ? j - 1 : j, b = j + 1 < t->n ? j + 1 : j;
+            pt u = pnorm(psub(t->pa[b], t->pa[a])), v = pnorm(psub(t->pb[b], t->pb[a]));
+            f[k] = t->pa[j], f[m + k] = t->pb[j], f[2 * m + k] = pdot(u, u) > 0.5 && pdot(v, v) > 0.5 ? P(pdot(u, v), pcross(u, v)) : P(1, 0), fs[k] = t->sa;
+        }
+    }
+    if (f && fs) rc = solids_match(g->A, g->B, f, f + m, f + 2 * m, fs, m, g->step, g->h, 0.05 * g->A->diag, &g->so, &g->tv);
+    free(f), free(fs);
+    return rc;
+}
+
+/* the lines to be paired: all but the paper, and a key in ink's colour areas (skins, below) */
+static void lines_used(const drawing *d, unsigned char *use) {
+    for (int i = 0; i < d->nsp; i++) use[i] = d->sp[i].shape != d->bg && !(d->kind && d->kind[d->sp[i].shape] == K_AREA);
+}
 
 static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char *err, size_t errn) {
     memset(g, 0, sizeof *g);
@@ -7767,8 +8395,7 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
     unsigned char *useA = calloc((size_t)A->nsp + 1, 1), *useB = calloc((size_t)B->nsp + 1, 1);
     unsigned char *shB = calloc((size_t)B->nsh + 1, 1);
     if (!useA || !useB || !shB) goto done;
-    for (int i = 0; i < A->nsp; i++) useA[i] = A->sp[i].shape != A->bg;
-    for (int i = 0; i < B->nsp; i++) useB[i] = B->sp[i].shape != B->bg;
+    lines_used(A, useA), lines_used(B, useB);
     int same = same_structure(A, B);
     if (o->match == B1U_IB_MATCH_ORDER && !same) {
         snprintf(err, errn, "the keys are not built the same way (shapes and subpaths differ), so they cannot be paired by order");
@@ -7776,22 +8403,21 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
     }
     if (same && o->match != B1U_IB_MATCH_SHAPE) {
         for (int i = 0; i < A->nsh; i++)
-            if (i != A->bg && pair_shapes(A, i, B, i, g->step, &g->tv, useA, useB)) goto done;
+            if (i != A->bg && !(A->kind && A->kind[i] == K_AREA) && pair_shapes(A, i, B, i, g->step, &g->tv, useA, useB)) goto done;
         g->by_order = 1;
         /* the same counts by chance (two traced drawings): if the pairs lie far apart, pair by
          * geometry instead */
         if (o->match == B1U_IB_MATCH_AUTO && pairing_error(&g->tv) > 0.06 * diag) {
             for (int i = 0; i < g->tv.n; i++) track_free(&g->tv.t[i]);
             g->tv.n = 0;
-            for (int i = 0; i < A->nsp; i++) useA[i] = A->sp[i].shape != A->bg;
-            for (int i = 0; i < B->nsp; i++) useB[i] = B->sp[i].shape != B->bg;
+            lines_used(A, useA), lines_used(B, useB);
             g->by_order = 0;
         }
     }
     if (!g->by_order) {
         if (o->match != B1U_IB_MATCH_SHAPE) /* shapes with the same id */
             for (int i = 0; i < A->nsh; i++) {
-                if (i == A->bg || !A->sh[i].id[0]) continue;
+                if (i == A->bg || !A->sh[i].id[0] || (A->kind && A->kind[i] == K_AREA)) continue;
                 for (int j = 0; j < B->nsh; j++)
                     if (j != B->bg && !shB[j] && !strcmp(A->sh[i].id, B->sh[j].id)) {
                         shB[j] = 1;
@@ -7799,14 +8425,14 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
                         break;
                     }
             }
-        if (match_geometry(A, B, useA, useB, g->step, g->h, &g->tv)) goto done;
-    }
+        if (match_geometry(A, B, useA, useB, g->step, g->h, &g->so, &g->tv)) goto done;
+    } else if (A->kind && solids_as_paired(g)) goto done;
     for (int i = 0; i < g->tv.n; i++) {
         int k = g->tv.t[i].kind;
         g->npair += k == TK_PAIR && !g->tv.t[i].hide, g->nappear += k == TK_APPEAR, g->nvanish += k == TK_VANISH;
     }
     if (reshift_closed(&g->tv, g->h)) goto done;
-    int tones = tones_under_lines(A) && tones_under_lines(B);
+    int tones = !A->kind && tones_under_lines(A) && tones_under_lines(B);
     for (int i = 0; tones && i < g->tv.n; i++) {
         track *t = &g->tv.t[i];
         t->tone = (t->sa >= 0 && A->sh[t->sa].fill && !A->sh[t->sa].stroke) || (t->sb >= 0 && B->sh[t->sb].fill && !B->sh[t->sb].stroke);
@@ -7840,13 +8466,16 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
         qsort(key, (size_t)n, 2 * sizeof(int), cmp_pair_int);
         for (int i = 0; i < n; i++) g->order[i] = key[2 * i + 1];
         free(key);
-        g->sub = malloc(sizeof(pt) * (size_t)(maxn + 3));
-        g->pin = malloc((size_t)maxn + 3);
+        g->sub = malloc(sizeof(pt) * (size_t)(maxn + 5));
+        g->pin = malloc((size_t)maxn + 5);
         g->vis = malloc((size_t)maxn + 3), g->cvis = malloc((size_t)maxn + 3);
         if (!g->sub || !g->pin || !g->vis || !g->cvis) goto done;
     }
+    g->nline = g->tv.n;
+    if (A->kind && rims_build(g)) goto done;
     if (tone_build(g)) goto done;
     if (junctions_build(g, o->arcs)) goto done;
+    if (A->kind && (line_widths(g) || skins_build(g, o->arcs))) goto done;
     rc = 0;
 done:
     free(useA), free(useB), free(shB);
@@ -7995,6 +8624,27 @@ static int one_key_visible(const track *t, double uc, unsigned char *vis) {
     return nv;
 }
 
+static void put_bezier(sbuf *sb, const bez *z) {
+    if (z->line) {
+        sb_str(sb, "L");
+        put_pt(sb, z->p[3]);
+        return;
+    }
+    sb_str(sb, "C");
+    for (int k = 1; k < 4; k++) {
+        if (k > 1) sb_str(sb, " ");
+        put_pt(sb, z->p[k]);
+    }
+}
+
+static void put_beziers(sbuf *sb, const bezv *v, int closed) {
+    if (!v->n) return;
+    sb_str(sb, "M");
+    put_pt(sb, v->b[0].p[0]);
+    for (int i = 0; i < v->n; i++) put_bezier(sb, &v->b[i]);
+    if (closed) sb_str(sb, "Z");
+}
+
 /* a run of points as path data, fitted with cubics; ends: a closed run's first and last points
  * kept as corners, so the edge from the last back to the first is straight */
 static void put_run_ends(gap *g, sbuf *sb, const pt *q, int n, int closed, int ends, double tol) {
@@ -8002,24 +8652,7 @@ static void put_run_ends(gap *g, sbuf *sb, const pt *q, int n, int closed, int e
     memset(g->pin, 0, (size_t)n);
     if (ends) g->pin[0] = g->pin[n - 1] = 1;
     fit_points(q, g->pin, n, closed, 0, tol, &g->bz);
-    if (!g->bz.n) return;
-    sb_str(sb, "M");
-    put_pt(sb, g->bz.b[0].p[0]);
-    for (int i = 0; i < g->bz.n; i++) {
-        const bez *z = &g->bz.b[i];
-        if (z->line) {
-            sb_str(sb, "L");
-            put_pt(sb, z->p[3]);
-        } else {
-            sb_str(sb, "C");
-            put_pt(sb, z->p[1]);
-            sb_str(sb, " ");
-            put_pt(sb, z->p[2]);
-            sb_str(sb, " ");
-            put_pt(sb, z->p[3]);
-        }
-    }
-    if (closed) sb_str(sb, "Z");
+    put_beziers(sb, &g->bz, closed);
 }
 
 static void put_run(gap *g, sbuf *sb, const pt *q, int n, int closed, double tol) { put_run_ends(g, sb, q, n, closed, 0, tol); }
@@ -8386,7 +9019,7 @@ static int tone_build(gap *g) {
     g->areaA = calloc((size_t)na + 1, 1), g->areaB = calloc((size_t)nb + 1, 1);
     g->warmA = calloc((size_t)na + 1, 1), g->warmB = calloc((size_t)nb + 1, 1);
     if (!par || !idx || !lv || !lvw || !tone || !keep || !lum || !area || !g->areaA || !g->areaB || !g->warmA || !g->warmB) goto done;
-    if (M->nv <= 0 || !tones_under_lines(A) || !tones_under_lines(B)) {
+    if (M->nv <= 0 || A->kind || !tones_under_lines(A) || !tones_under_lines(B)) {
         rc = 0;
         goto done;
     }
@@ -8811,10 +9444,10 @@ static int line_in_key(const gap *g, const track *t, int key, int *lo, int *hi, 
     if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) return 0;
     const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : NULL, *sb = t->sb >= 0 ? &B->sh[t->sb] : NULL;
     const b1u_svg_shape *base = sa ? sa : sb;
-    if (!base || !base->stroke || (key == 0 ? t->kind == TK_APPEAR : t->kind == TK_VANISH)) return 0;
+    if (!base || (!base->stroke && !A->kind) || (key == 0 ? t->kind == TK_APPEAR : t->kind == TK_VANISH)) return 0;
     *lo = 0, *hi = t->n - 1;
     if (key == 1 && t->kind == TK_PAIR && !t->closed) *lo = t->h0, *hi = t->t0;
-    *w = key == 1 && sb && sb->stroke ? sb->stroke_width : base->stroke_width;
+    *w = key == 1 && sb && sb->stroke ? sb->stroke_width : base->stroke ? base->stroke_width : 0; /* (a solid's edge: none) */
     return *hi > *lo;
 }
 
@@ -8887,7 +9520,7 @@ static void line_place(gap *g, int k, double u) {
 static pt junc_miss(const gap *g, const junc *J, int lo, int hi, pt *nrm) {
     const track *s = &g->tv.t[J->s];
     const pt *sq = g->pos + g->pos0[J->s];
-    pt c = line_dir(sq, s->n, s->closed, lo, hi, J->j, jspan(g)), o = sq[J->j], E = g->pos[g->pos0[J->t] + J->i];
+    pt c = s->rim ? P(1, 0) : line_dir(sq, s->n, s->closed, lo, hi, J->j, jspan(g)), o = sq[J->j], E = g->pos[g->pos0[J->t] + J->i];
     *nrm = J->end ? P(0, 0) : P(-c.y, c.x);
     return P(o.x + J->la * c.x - J->ln * c.y - E.x, o.y + J->la * c.y + J->ln * c.x - E.y);
 }
@@ -9063,6 +9696,16 @@ static void along_hold(gap *g) {
     }
 }
 
+/* whether a point is inside a closed outline */
+static int inside_rim(const pt *p, int n, pt q) {
+    int in = 0;
+    for (int i = 0; i < n; i++) {
+        pt u = p[i], v = p[i + 1 < n ? i + 1 : 0];
+        if ((u.y > q.y) != (v.y > q.y) && q.x < u.x + (q.y - u.y) / (v.y - u.y) * (v.x - u.x)) in ^= 1;
+    }
+    return in;
+}
+
 /* the junctions of each key: each end of a line within half its width and half the other's, and a
  * sample spacing, of another line (the nearest); by an end of that line (two samples or less from
  * it), the two ends meet */
@@ -9118,7 +9761,8 @@ static int junctions_build(gap *g, int arcs) {
                     double ws;
                     int slo, shi;
                     line_in_key(g, s, key, &slo, &shi, &ws);
-                    double r = 0.5 * (wt + ws) + g->step;
+                    double r = 0.5 * (wt + ws) + g->step, r2 = r * r;
+                    if (s->rim && inside_rim(key ? s->pb : s->pa, s->n, E)) r2 = fmax(r2, 16 * g->step * g->step); /* it runs into a solid */
                     if (E.x < b[0] - r || E.x > b[2] + r || E.y < b[1] - r || E.y > b[3] + r) continue;
                     const pt *sq = key ? s->pb : s->pa;
                     int nseg = s->closed ? s->n : shi - slo;
@@ -9128,7 +9772,7 @@ static int junctions_build(gap *g, int arcs) {
                         double l2 = d.x * d.x + d.y * d.y;
                         double tau = clampd(l2 > 0 ? ((E.x - p0.x) * d.x + (E.y - p0.y) * d.y) / l2 : 0, 0, 1);
                         double dd = pd2(E, P(p0.x + d.x * tau, p0.y + d.y * tau));
-                        if (dd < r * r && dd < bd) bd = dd, bs = m, bj = tau < 0.5 ? i0 : i1;
+                        if (dd < r2 && dd < bd) bd = dd, bs = m, bj = tau < 0.5 ? i0 : i1;
                     }
                 }
                 if (bs < 0) continue;
@@ -9137,13 +9781,13 @@ static int junctions_build(gap *g, int arcs) {
                 int slo, shi;
                 line_in_key(g, s, key, &slo, &shi, &ws);
                 const pt *sq = key ? s->pb : s->pa;
-                pt c = line_dir(sq, s->n, s->closed, slo, shi, bj, jspan(g)), v = psub(E, sq[bj]);
+                pt c = s->rim ? P(1, 0) : line_dir(sq, s->n, s->closed, slo, shi, bj, jspan(g)), v = psub(E, sq[bj]);
                 junc *nj = xgrow(g->jn, &g->capjn, g->njn + 1, sizeof(junc));
                 if (!nj) goto done;
                 g->jn = nj;
                 junc *J = &g->jn[g->njn++];
                 J->t = k, J->i = e ? hi : lo, J->dir = e ? -1 : 1, J->key = key, J->s = bs, J->j = bj;
-                J->end = !s->closed && (bj - slo <= 2 || shi - bj <= 2);
+                J->end = s->rim || (!s->closed && (bj - slo <= 2 || shi - bj <= 2)); /* (a solid holds it whole) */
                 J->la = v.x * c.x + v.y * c.y, J->ln = v.y * c.x - v.x * c.y;
             }
         }
@@ -9163,7 +9807,8 @@ static int junctions_build(gap *g, int arcs) {
                 for (int i = 0; i < g->tv.t[k].n; i++)
                     if (g->als[g->pos0[k] + i] >= 0) g->drawn[g->als[g->pos0[k] + i]] = 1;
         for (int k = 0; k < nt; k++)
-            if (g->drawn[k]) line_place(g, k, 0.5);
+            if (g->drawn[k] && !g->tv.t[k].rim) line_place(g, k, 0.5);
+        rims_place(g, 0.5);
         along_hold(g);
         for (int a = 0; a < g->njn; a++) {
             junc *J = &g->jn[a];
@@ -9200,7 +9845,8 @@ static double jshare(const gap *g, int k, int e, double x) {
  * along it between the keys), or, where two ends meet, to the other end. The key counts as much as
  * it is near: for an end both keys' halves draw, the first key less the further the drawing is
  * from it; for an end only one key's half draws, that key wholly. A line both keys have holds its
- * end where the motion puts it too, as much as both keys together, and as much again as a key that
+ * end where the motion puts it too, as much as both keys together (but not against a solid, which
+ * the line gives way to), and as much again as a key that
  * holds it to no line; a line one key has, only as much as a key holding it to no line. A junction
  * the end misses by much in the middle drawing counts less, or not at all (junc_fade). The ends then
  * go where they best meet all of that (least squares, the lines they meet moving with them; each end
@@ -9224,6 +9870,7 @@ static void keep_junctions(gap *g, double uc) {
         C->a = 2 * J->t + (J->dir > 0 ? 0 : 1), C->s = J->s, C->j = J->j, C->b = b, C->nrm = nrm, C->w = w;
         pt pb = jproj(nrm, b);
         g->jd[C->a].x += w * pb.x, g->jd[C->a].y += w * pb.y, g->jw[C->a] += w;
+        if (s->rim) g->jl[C->a] = -1; /* held by a solid */
     }
     if (!nc) return;
     /* the lengths along the lines drawn */
@@ -9245,7 +9892,7 @@ static void keep_junctions(gap *g, double uc) {
             int x = 2 * k + e;
             if (g->jw[x] <= 0) continue;
             int both = t->kind == TK_PAIR && (e ? t->t0 == t->n - 1 : t->h0 == 0);
-            g->jf[x] = (both ? JN_STAY : 0) + fmax(0, 1 - g->jw[x]);
+            g->jf[x] = (both && g->jl[x] >= 0 ? JN_STAY : 0) + fmax(0, 1 - g->jw[x]);
             if (t->kind != TK_PAIR) {
                 g->jm[x] = 2;
                 continue;
@@ -9329,9 +9976,669 @@ static int lid_curves(gap *g) {
     return 0;
 }
 
+/* where each line is in the drawing at u; then the ends that meet lines kept on them. half: whether
+ * the drawing is one of the second key's half of the move (0: the first key's) */
+static int lines_place(gap *g, double u, int half, int arcs, pt shift) {
+    motion_eval(&g->M, u, arcs, shift);
+    double uc = clampd(u, 0, 1), uh = half ? fmax(uc, 0.5) : fmin(uc, 0.5 - 1e-9);
+    for (int k = 0; k < g->tv.n; k++) {
+        track *t = &g->tv.t[k];
+        int n = t->n;
+        g->drawn[k] = 0;
+        if (t->rim) continue; /* (rims_place) */
+        if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) continue; /* in the tones */
+        if (t->sa < 0 && t->sb < 0) continue;
+        /* a line or a tone only one key has is in the drawings of its half of the move, whole,
+         * as the in-betweener draws it (never drawn on, never faded); where a lid sweeps over it,
+         * it shows as the lid uncovers it (or until the lid covers it). A tone shows whole, while
+         * most of its outline is uncovered. (What a lid that stays leaves of an eye's line is known
+         * once all are placed: under_visible.) */
+        if (t->kind != TK_PAIR && !t->who && !t->rv && reveal_times(g, t)) continue;
+        int nv = t->kind == TK_PAIR || t->who ? n : one_key_visible(t, uh, g->vis);
+        if (!nv) continue;
+        g->drawn[k] = (unsigned char)(nv < n ? 2 : 1);
+        g->lo[k] = 0, g->hi[k] = n - 1;
+        if (t->kind == TK_PAIR && !t->closed && half) g->lo[k] = t->h0, g->hi[k] = t->t0;
+        line_place(g, k, u);
+    }
+    rims_place(g, u);
+    along_hold(g);
+    keep_junctions(g, uc);
+    return lid_curves(g);
+}
+
+/* ---------------------------------------------------------------- keys in ink */
+
+/* Keys in ink (what the ink tracer draws, docs/VECTOR.md) have lines that swell and taper, solids, and
+ * colour areas under them. A line goes as its middle does, as wide at each place as it is there in the
+ * two keys, blended. The solids' outlines are paired with the lines. The solids and the colour areas
+ * themselves are drawn as they are in a key, the first key's in its half of the move and the second's
+ * in its own, as the lines that key alone has are: each point of an outline that lies on a line (or on
+ * a solid's edge) stays on it as it goes, so a colour ends where its line is, and the others are
+ * carried by the motion round them. A fill's colour turns to what the other key has there. */
+
+/* the width of line sh of a key in ink where it is nearest q */
+static double width_near(const drawing *d, int sh, pt q) {
+    const subp *l = &d->sp[d->sp0[sh]];
+    const b1u_svg_shape *s = &d->sh[sh];
+    double at = 0, best = 1e300, f = 0;
+    if (d->sp0[sh + 1] <= d->sp0[sh]) return s->stroke_width;
+    for (int i = 0; i + 1 < l->n; i++) {
+        pt e = psub(l->p[i + 1], l->p[i]), v = psub(q, l->p[i]);
+        double l2 = pdot(e, e), t = l2 > 0 ? clampd(pdot(v, e) / l2, 0, 1) : 0, sl = sqrt(l2);
+        double dd = pd2(v, pmul(e, t));
+        if (dd < best) best = dd, f = at + t * sl;
+        at += sl;
+    }
+    f = at > 0 ? f / at * (s->nwidth - 1) : 0;
+    int j = (int)f;
+    if (j > s->nwidth - 2) j = s->nwidth - 2;
+    if (j < 0) return s->width[0];
+    return s->width[j] + (s->width[j + 1] - s->width[j]) * (f - j);
+}
+
+/* how wide each line is at its samples in the two keys; where one key alone has it, as it is there */
+static int line_widths(gap *g) {
+    const drawing *A = g->A, *B = g->B;
+    for (int k = 0; k < g->tv.n; k++) {
+        track *t = &g->tv.t[k];
+        int la = t->sa >= 0 && A->kind[t->sa] == K_LINE, lb = t->sb >= 0 && B->kind[t->sb] == K_LINE;
+        if (!la && !lb) continue;
+        if (!(t->wd = malloc(sizeof(double) * 2 * (size_t)t->n))) return -1;
+        for (int i = 0; i < t->n; i++) {
+            int bs = t->sk ? (t->sk[i] < 0 ? ~t->sk[i] : t->sk[i]) : t->sb;
+            int own = t->kind == TK_PAIR && ((!t->closed && (i < t->h0 || i > t->t0)) || (t->sk && t->sk[i] < 0));
+            double wa = la && t->kind != TK_APPEAR ? width_near(A, t->sa, t->pa[i]) : -1;
+            double wb = lb && t->kind != TK_VANISH && !own ? width_near(B, bs, t->pb[i]) : -1;
+            t->wd[2 * i] = wa < 0 ? wb : wa, t->wd[2 * i + 1] = wb < 0 ? wa : wb;
+        }
+    }
+    return 0;
+}
+
+/* the lines a key has, as points a skin can lie on: every sample of each, its track and number */
+typedef struct {
+    pt *p;
+    int *k, *i, n;
+    grid g;
+} linepts;
+
+static void linepts_free(linepts *L) {
+    free(L->p), free(L->k), free(L->i), grid_free(&L->g);
+}
+
+static int linepts_build(const gap *g, int key, linepts *L) {
+    int tot = 0;
+    memset(L, 0, sizeof *L);
+    for (int k = 0; k < g->tv.n; k++) tot += g->tv.t[k].n;
+    L->p = malloc(sizeof(pt) * (size_t)(tot + 1)), L->k = malloc(sizeof(int) * (size_t)(tot + 1)), L->i = malloc(sizeof(int) * (size_t)(tot + 1));
+    if (!L->p || !L->k || !L->i) return -1;
+    for (int k = 0; k < g->tv.n; k++) {
+        const track *t = &g->tv.t[k];
+        int lo, hi;
+        double w;
+        if (!line_in_key(g, t, key, &lo, &hi, &w)) continue;
+        for (int i = lo; i <= hi; i++) {
+            if (key && t->sk && t->sk[i] < 0) continue;
+            L->p[L->n] = key ? t->pb[i] : t->pa[i], L->k[L->n] = k, L->i[L->n++] = i;
+        }
+    }
+    return grid_build(&L->g, L->p, L->n, 4 * g->step);
+}
+
+/* where a point of a skin that lies on a line is, that line being where it is in the drawing at hand */
+static pt skin_on(const gap *g, const skin *z, int i, int key) {
+    const track *t = &g->tv.t[z->tk[i]];
+    const pt *q = g->pos + g->pos0[z->tk[i]];
+    int lo = 0, hi = t->n - 1, j = z->tj[i], j1 = t->closed ? (j + 1) % t->n : j + 1;
+    if (key && t->kind == TK_PAIR && !t->closed) lo = t->h0, hi = t->t0;
+    pt c = along_dir(q, t->n, t->closed, lo, hi, j, z->tu[i], jspan(g)), o = plerp(q[j], q[j1], z->tu[i]);
+    return P(o.x + z->ta[i] * c.x - z->tn[i] * c.y, o.y + z->ta[i] * c.y + z->tn[i] * c.x);
+}
+
+/* the points of a skin that lie on a line of its key: within two sample spacings of its middle */
+static void skin_bind(const gap *g, skin *z, int key, const linepts *L) {
+    for (int i = 0; i < z->n; i++) {
+        z->tk[i] = -1;
+        int b = L->n ? grid_nn(&L->g, L->p, NULL, NULL, 0, z->p[i], P(0, 0), 2 * g->step, 0) : -1;
+        if (b < 0) continue;
+        const track *t = &g->tv.t[L->k[b]];
+        const pt *q = key ? t->pb : t->pa;
+        int lo = 0, hi = t->n - 1, j = L->i[b], bj = -1;
+        double bd = 1e300, bu = 0;
+        if (key && t->kind == TK_PAIR && !t->closed) lo = t->h0, hi = t->t0;
+        for (int s = j - 1; s <= j; s++) { /* the segments on either side of that sample */
+            int a = t->closed ? (s + t->n) % t->n : s, a1 = t->closed ? (a + 1) % t->n : a + 1;
+            if (!t->closed && (a < lo || a1 > hi)) continue;
+            pt e = psub(q[a1], q[a]);
+            double l2 = pdot(e, e), u = l2 > 0 ? clampd(pdot(psub(z->p[i], q[a]), e) / l2, 0, 1) : 0, d = pd2(z->p[i], plerp(q[a], q[a1], u));
+            if (d < bd) bd = d, bj = a, bu = u;
+        }
+        if (bj < 0) continue;
+        pt c = along_dir(q, t->n, t->closed, lo, hi, bj, bu, jspan(g)), v = psub(z->p[i], plerp(q[bj], q[t->closed ? (bj + 1) % t->n : bj + 1], bu));
+        z->tk[i] = L->k[b], z->tj[i] = bj, z->tu[i] = bu, z->ta[i] = pdot(v, c), z->tn[i] = pcross(c, v);
+    }
+}
+
+/* the points of an outline that hold to nothing (on 0) ride, and where it leaves what holds it, what the
+ * ride misses that by there (miss) is taken up along the outline, less and less over six times that
+ * (six sample spacings at least). q: the points now, those that ride where that takes them */
+static void skin_even(const gap *g, const skin *z, pt *q, const pt *miss, const unsigned char *on) {
+    for (int r = 0; r < z->nr; r++) {
+        int a = z->r0[r], n = z->r0[r + 1] - a, i0 = 0;
+        while (i0 < n && !on[a + i0]) i0++;
+        for (int i = 0; i < n && i0 < n;) { /* each stretch off, from what holds before it to what holds after */
+            if (on[a + (i0 + i) % n]) {
+                i++;
+                continue;
+            }
+            int m = 0, xa = a + (i0 + i - 1 + n) % n, xb;
+            while (!on[a + (i0 + i + m) % n]) m++;
+            xb = a + (i0 + i + m) % n;
+            double L = 0, s = 0, ra = fmax(6 * plen(miss[xa]), 6 * g->step), rb = fmax(6 * plen(miss[xb]), 6 * g->step);
+            for (int j = 0; j <= m; j++) L += sqrt(pd2(z->p[a + (i0 + i + j) % n], z->p[a + (i0 + i + j - 1 + n) % n]));
+            for (int j = 0; j < m; j++) {
+                int x = a + (i0 + i + j) % n;
+                s += sqrt(pd2(z->p[x], z->p[a + (i0 + i + j - 1 + n) % n]));
+                double ta = fmin(1, s / ra), tb = fmin(1, (L - s) / rb), wa = 1 - ta * ta * (3 - 2 * ta), wb = 1 - tb * tb * (3 - 2 * tb);
+                if (wa + wb > 1) wa /= wa + wb, wb = 1 - wa;
+                q[x] = padd(q[x], padd(pmul(miss[xa], wa), pmul(miss[xb], wb)));
+            }
+            i += m;
+        }
+    }
+}
+
+/* where a colour area is in the drawing at hand (lines_place): its points into q, and how it lies as a
+ * whole. A point on a line is where the line has it; the others ride (skin_even) */
+static void skin_place(gap *g, skin *z, int key, pt *q, pt *miss, unsigned char *on) {
+    const motion *M = &g->M;
+    const pt *ref = key ? M->vb : M->va;
+    for (int i = 0; i < z->n; i++) {
+        q[i] = ride(M, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K, ref, z->p[i], M->x);
+        on[i] = z->tk[i] >= 0 && g->drawn[z->tk[i]];
+        if (!on[i]) continue;
+        pt o = skin_on(g, z, i, key);
+        miss[i] = psub(o, q[i]), q[i] = o;
+    }
+    skin_even(g, z, q, miss, on);
+    z->sim = procrustes(z->p, q, NULL, z->n, 0.5, 2);
+}
+
+/* where a solid's outline is in the drawing at u: each point both keys have where each key's motion
+ * round it carries it, the nearer the key the more; one that one key alone has rides (skin_even) */
+static void solid_place(gap *g, skin *z, int key, double u, pt *q) {
+    const motion *M = &g->M;
+    const pt *ref = key ? M->vb : M->va, *oref = key ? M->va : M->vb;
+    double w = key ? 1 - u : u;
+    for (int i = 0; i < z->n; i++) {
+        q[i] = ride(M, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K, ref, z->p[i], M->x);
+        g->ron[i] = z->f[i] > 0;
+        if (!z->f[i]) continue;
+        pt o = plerp(q[i], ride(M, z->oan + (size_t)i * IB_K, z->oaw + (size_t)i * IB_K, oref, z->o[i], M->x), w);
+        g->rmiss[i] = psub(o, q[i]), q[i] = o;
+    }
+    skin_even(g, z, q, g->rmiss, g->ron);
+    z->sim = procrustes(z->p, q, NULL, z->n, 0.5, 2);
+}
+
+/* the solids of both keys tied to the motion, and their outlines put among the lines, for lines and
+ * colours to keep to: each key's as it has them (where they are in a drawing: rims_place) */
+static int rims_build(gap *g) {
+    const motion *M = &g->M;
+    int most = 0;
+    for (int key = 0; key < 2; key++) {
+        const pt *ref = key ? M->vb : M->va, *oref = key ? M->va : M->vb;
+        grid gv, go;
+        memset(&gv, 0, sizeof gv), memset(&go, 0, sizeof go);
+        int bad = M->nv > 0 && (grid_build(&gv, ref, M->nv, g->h) || grid_build(&go, oref, M->nv, g->h));
+        for (int i = 0; i < g->so.n[key] && !bad; i++) {
+            skin *z = &g->so.s[key][i];
+            size_t n = (size_t)(z->n + 1) * IB_K;
+            z->anc = calloc(n, sizeof(int)), z->oan = calloc(n, sizeof(int)), z->aw = calloc(n, sizeof(double)), z->oaw = calloc(n, sizeof(double));
+            bad = !z->anc || !z->oan || !z->aw || !z->oaw;
+            for (int j = 0; j < z->n && M->nv > 0 && !bad; j++) {
+                near_anchors(&gv, ref, z->p[j], g->h * g->h, z->anc + (size_t)j * IB_K, z->aw + (size_t)j * IB_K);
+                if (z->f[j]) near_anchors(&go, oref, z->o[j], g->h * g->h, z->oan + (size_t)j * IB_K, z->oaw + (size_t)j * IB_K);
+            }
+            if (z->n > most) most = z->n;
+            z->rim = g->tv.n;
+            for (int r = 0; r < z->nr && !bad; r++) {
+                int a = z->r0[r], m = z->r0[r + 1] - a;
+                track *t = tv_add(&g->tv);
+                if ((bad = !t || track_alloc(t, m))) break;
+                t->rim = t->closed = 1, t->kind = key ? TK_APPEAR : TK_VANISH;
+                if (key) t->sb = z->shape;
+                else t->sa = z->shape;
+                memcpy(t->pa, z->p + a, sizeof(pt) * (size_t)m), memcpy(t->pb, z->p + a, sizeof(pt) * (size_t)m);
+            }
+        }
+        grid_free(&gv), grid_free(&go);
+        if (bad) return -1;
+    }
+    g->rmiss = malloc(sizeof(pt) * (size_t)(most + 1)), g->ron = malloc((size_t)most + 1);
+    return g->rmiss && g->ron ? 0 : -1;
+}
+
+/* where the solids' outlines are in the drawing at u */
+static void rims_place(gap *g, double u) {
+    for (int key = 0; key < 2; key++)
+        for (int i = 0; i < g->so.n[key]; i++) {
+            skin *z = &g->so.s[key][i];
+            if (!z->nr) continue;
+            solid_place(g, z, key, u, g->pos + g->pos0[z->rim]);
+            for (int r = 0; r < z->nr; r++) g->drawn[z->rim + r] = 1, g->lo[z->rim + r] = 0, g->hi[z->rim + r] = z->r0[r + 1] - z->r0[r] - 1;
+        }
+}
+
+/* a fill's colour at q (where the fill is as in its key) */
+static void fill_at(const b1u_svg_shape *s, pt q, double *c) {
+    for (int k = 0; k < 4; k++) c[k] = s->fill_rgba[k];
+    if (!s->nstop) return;
+    double dx = s->grad[2] - s->grad[0], dy = s->grad[3] - s->grad[1], l2 = dx * dx + dy * dy;
+    double t = l2 > 0 ? ((q.x - s->grad[0]) * dx + (q.y - s->grad[1]) * dy) / l2 : 0;
+    int j = 0;
+    while (j < s->nstop && s->stop[j][0] < t) j++;
+    const float *a = s->stop[j > 0 ? j - 1 : 0], *b = s->stop[j < s->nstop ? j : s->nstop - 1];
+    double f = b[0] > a[0] ? clampd((t - a[0]) / (b[0] - a[0]), 0, 1) : 0;
+    for (int k = 0; k < 4; k++) c[k] = a[1 + k] + (b[1 + k] - a[1 + k]) * f;
+}
+
+/* a key's skins over a grid of cells: per cell the last over it, 1 on, or 0. at: their points (NULL: as in the key) */
+static int skins_grid(const gap *g, int key, pt *const *at, int *cell, int w, int h, double cs) {
+    const drawing *d = key ? g->B : g->A;
+    pt **ring = NULL;
+    int *rn = NULL, cap = 0, rc = -1;
+    for (int i = 0; i < g->nfills[key]; i++) {
+        const skin *z = g->fills[key][i];
+        if (z->nr > cap) {
+            cap = z->nr;
+            pt **r2 = realloc(ring, sizeof(pt *) * (size_t)cap);
+            if (r2) ring = r2;
+            int *n2 = realloc(rn, sizeof(int) * (size_t)cap);
+            if (n2) rn = n2;
+            if (!r2 || !n2) goto done;
+        }
+        for (int r = 0; r < z->nr; r++) ring[r] = (at ? at[i] : z->p) + z->r0[r], rn[r] = z->r0[r + 1] - z->r0[r];
+        if (z->nr && fill_shape(cell, w, h, d->info.viewbox[0], d->info.viewbox[1], cs, ring, rn, z->nr, !z->f && d->sh[z->shape].evenodd, i + 1)) goto done;
+    }
+    rc = 0;
+done:
+    free(ring), free(rn);
+    return rc;
+}
+
+/* what each skin's colour changes by between the keys: carried to the other key, the mean difference
+ * from what is there, over the cells where the two are near enough alike to be one thing; none where
+ * they are not over most of it */
+static int skins_colour(gap *g, int arcs) {
+    const float *vb = g->A->info.viewbox;
+    double cs = g->step;
+    while ((double)vb[2] * vb[3] > 1e6 * cs * cs) cs *= 2;
+    int w = (int)ceil(vb[2] / cs), h = (int)ceil(vb[3] / cs), rc = -1;
+    size_t nc = (size_t)w * h;
+    int *own = malloc(sizeof(int) * nc), *oth = malloc(sizeof(int) * nc);
+    for (int key = 0; own && oth && key < 2; key++) {
+        int ns = g->nfills[key], tot = 0;
+        const drawing *d = key ? g->B : g->A, *e = key ? g->A : g->B;
+        for (int i = 0; i < ns; i++) tot += g->fills[key][i]->n;
+        pt *q = malloc(sizeof(pt) * (size_t)(tot + 1)), **at = malloc(sizeof(pt *) * (size_t)(ns + 1));
+        double *acc = calloc(5 * (size_t)(ns + 1), sizeof(double)); /* the sum of its differences, their cells, and all its cells */
+        int bad = !q || !at || !acc || lines_place(g, key ? 0 : 1, key, arcs, P(0, 0));
+        for (int i = 0, o = 0; i < ns && !bad; i++) {
+            skin *z = g->fills[key][i];
+            at[i] = z->f ? g->pos + g->pos0[z->rim] : q + o;
+            if (!z->f) skin_place(g, z, key, at[i], g->skq, g->vis), o += z->n;
+        }
+        memset(own, 0, sizeof(int) * nc), memset(oth, 0, sizeof(int) * nc);
+        bad = bad || skins_grid(g, key, at, own, w, h, cs) || skins_grid(g, !key, NULL, oth, w, h, cs);
+        for (size_t c = 0; c < nc && !bad; c++) {
+            if (!own[c]) continue;
+            skin *z = g->fills[key][own[c] - 1];
+            double *a = acc + 5 * (own[c] - 1), x[4], y[4], n2 = z->sim.lr * z->sim.lr + z->sim.li * z->sim.li, most = 0;
+            pt p = P(vb[0] + (c % (size_t)w + 0.5) * cs, vb[1] + (c / (size_t)w + 0.5) * cs), v = P(p.x - z->sim.tx, p.y - z->sim.ty);
+            fill_at(&d->sh[z->shape], P((z->sim.lr * v.x + z->sim.li * v.y) / n2, (z->sim.lr * v.y - z->sim.li * v.x) / n2), x);
+            a[4]++;
+            if (oth[c]) fill_at(&e->sh[g->fills[!key][oth[c] - 1]->shape], p, y);
+            else if (e->bg >= 0) fill_at(&e->sh[e->bg], p, y);
+            else continue;
+            for (int k = 0; k < 3; k++) most = fmax(most, fabs(y[k] - x[k]));
+            if (most > 0.12) continue;
+            for (int k = 0; k < 3; k++) a[k] += y[k] - x[k];
+            a[3]++;
+        }
+        for (int i = 0; i < ns && !bad; i++)
+            for (int k = 0; k < 3; k++) g->fills[key][i]->dc[k] = acc[5 * i + 3] > 0.5 * acc[5 * i + 4] ? acc[5 * i + k] / acc[5 * i + 3] : 0;
+        free(q), free(at), free(acc);
+        if (bad) goto done;
+    }
+    rc = own && oth ? 0 : -1;
+done:
+    free(own), free(oth);
+    return rc;
+}
+
+/* the two keys' skins, tied to what carries them */
+static int skins_build(gap *g, int arcs) {
+    const motion *M = &g->M;
+    int most = 0;
+    for (int key = 0; key < 2; key++) {
+        const drawing *d = key ? g->B : g->A;
+        linepts L;
+        grid gv;
+        memset(&L, 0, sizeof L), memset(&gv, 0, sizeof gv);
+        g->sk[key] = calloc((size_t)d->nsh + 1, sizeof(skin)), g->fills[key] = malloc(sizeof(skin *) * (size_t)(d->nsh + 1));
+        int so = 0, bad = !g->sk[key] || !g->fills[key] || linepts_build(g, key, &L) || (M->nv > 0 && grid_build(&gv, key ? M->vb : M->va, M->nv, g->h));
+        for (int s = 0; s < d->nsh && !bad; s++) {
+            if (d->kind[s] == K_SOLID) g->fills[key][g->nfills[key]++] = &g->so.s[key][so++];
+            if (d->kind[s] != K_AREA) continue;
+            skin *z = g->fills[key][g->nfills[key]++] = &g->sk[key][g->nsk[key]++];
+            z->shape = s;
+            bad = skin_outline(d, g->step, z);
+            size_t n = (size_t)z->n + 1;
+            z->tk = malloc(sizeof(int) * n), z->tj = malloc(sizeof(int) * n);
+            z->tu = malloc(sizeof(double) * n), z->ta = malloc(sizeof(double) * n), z->tn = malloc(sizeof(double) * n);
+            z->anc = calloc(n * IB_K, sizeof(int)), z->aw = calloc(n * IB_K, sizeof(double));
+            bad = bad || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->anc || !z->aw;
+            if (bad) break;
+            skin_bind(g, z, key, &L);
+            for (int i = 0; i < z->n && M->nv > 0; i++)
+                near_anchors(&gv, key ? M->vb : M->va, z->p[i], g->h * g->h, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K);
+            if (z->n > most) most = z->n;
+        }
+        linepts_free(&L), grid_free(&gv);
+        if (bad) return -1;
+    }
+    /* scratch as long as the longest outline and the longest line */
+    for (int k = 0; k < g->tv.n; k++) most = g->tv.t[k].n > most ? g->tv.t[k].n : most;
+    most = 8 * most + 64;
+    free(g->pin), free(g->vis), free(g->cvis);
+    g->pin = malloc((size_t)most), g->vis = malloc((size_t)most), g->cvis = malloc((size_t)most);
+    g->skq = malloc(sizeof(pt) * (size_t)most), g->skw = malloc(sizeof(double) * (size_t)most);
+    if (!g->pin || !g->vis || !g->cvis || !g->skq || !g->skw) return -1;
+    return skins_colour(g, arcs);
+}
+
+/* the sides of the frame a place in a key lies on, or past, within tol: 1 left, 2 right, 4 top, 8 bottom */
+static int at_edge(const drawing *d, pt p, double tol) {
+    const float *v = d->info.viewbox;
+    return (p.x <= v[0] + tol) | (p.x >= v[0] + v[2] - tol) << 1 | (p.y <= v[1] + tol) << 2 | (p.y >= v[1] + v[3] - tol) << 3;
+}
+
+/* how far on from p, the way d, it is until m past the frame's sides (of side), where d leaves it by one of
+ * them at all; 0 where p is past it, -1 where d does not leave */
+static double to_edge(const drawing *D, pt p, pt d, int side, double m) {
+    const float *v = D->info.viewbox;
+    double best = -1;
+    for (int k = 0; k < 4; k++) {
+        if (!(side >> k & 1)) continue;
+        double need = k == 0 ? p.x - v[0] : k == 1 ? v[0] + v[2] - p.x : k == 2 ? p.y - v[1] : v[1] + v[3] - p.y;
+        double go = k == 0 ? -d.x : k == 1 ? d.x : k == 2 ? -d.y : d.y;
+        if (need + m <= 0) return 0;
+        if (go >= 0.2 && (best < 0 || (need + m) / go < best)) best = (need + m) / go;
+    }
+    return best;
+}
+
+/* what lies along the frame's edge in the key runs on past it in the drawing: where an outline comes to
+ * the edge it goes straight on till well past it, and between two such places it goes round outside */
+static void skin_spill(const gap *g, const skin *z, int key, pt *q) {
+    const drawing *D = key ? g->B : g->A;
+    const float *v = D->info.viewbox;
+    double m = 4 * g->step;
+    for (int r = 0; r < z->nr; r++) {
+        int a = z->r0[r], n = z->r0[r + 1] - a, i0 = 0;
+        while (i0 < n && at_edge(D, z->p[a + i0], 0.3)) i0++;
+        if (i0 == n) i0 = 0;
+        for (int c = 0; c < n; c++) {
+            int i = (i0 + c) % n, side = at_edge(D, z->p[a + i], 0.3), pv = (i + n - 1) % n, nx = (i + 1) % n;
+            if (!side) continue;
+            for (int e = 0; e < 2; e++) { /* an outline coming to the edge here, or leaving it */
+                int w = e ? nx : pv, k = i;
+                if (at_edge(D, z->p[a + w], 0.3)) continue;
+                for (int j = 0; j < 5 && !at_edge(D, z->p[a + (e ? k + 1 : k + n - 1) % n], 0.3); j++) k = (e ? k + 1 : k + n - 1) % n;
+                double t = to_edge(D, q[a + i], pnorm(psub(q[a + i], q[a + k])), side, m);
+                if (t > 0) q[a + i] = padd(q[a + i], pmul(pnorm(psub(q[a + i], q[a + k])), t));
+                side = 0;
+                break;
+            }
+            if (side & 1) q[a + i].x = fmin(q[a + i].x, v[0] - m);
+            if (side & 2) q[a + i].x = fmax(q[a + i].x, v[0] + v[2] + m);
+            if (side & 4) q[a + i].y = fmin(q[a + i].y, v[1] - m);
+            if (side & 8) q[a + i].y = fmax(q[a + i].y, v[1] + v[3] + m);
+        }
+    }
+}
+
+/* the solids and the colour areas of one key, where they are in the drawing at hand, in its order and
+ * its groups; w: how far their colour has turned to the other key's */
+static int put_skins(gap *g, sbuf *sb, int key, double w, double tol) {
+    const drawing *d = key ? g->B : g->A;
+    const char *layer = "";
+    for (int i = 0; i < g->nfills[key]; i++) {
+        skin *z = g->fills[key][i];
+        const b1u_svg_shape *s = &d->sh[z->shape];
+        if (!z->n) continue;
+        pt *q = g->skq;
+        if (z->f) memcpy(q, g->pos + g->pos0[z->rim], sizeof(pt) * (size_t)z->n);
+        else skin_place(g, z, key, q, q + z->n, g->vis);
+        skin_spill(g, z, key, q);
+        if (strcmp(layer, s->layer)) {
+            if (layer[0]) sb_str(sb, "</g>\n");
+            layer = s->layer, sb_printf(sb, "<g id=\"%s\">\n", layer);
+        }
+        double c[4];
+        if (s->nstop) {
+            pt a = sim_apply(&z->sim, P(s->grad[0], s->grad[1])), b = sim_apply(&z->sim, P(s->grad[2], s->grad[3]));
+            sb_printf(sb, "<linearGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" x1=\"", g->npaint);
+            sb_num(sb, a.x), sb_str(sb, "\" y1=\""), sb_num(sb, a.y), sb_str(sb, "\" x2=\""), sb_num(sb, b.x), sb_str(sb, "\" y2=\""), sb_num(sb, b.y);
+            sb_str(sb, "\">");
+            for (int j = 0; j < s->nstop; j++) {
+                for (int k = 0; k < 3; k++) c[k] = 255 * (s->stop[j][1 + k] + w * z->dc[k]);
+                sb_str(sb, "<stop offset=\""), sb_num(sb, s->stop[j][0]), sb_str(sb, "\" stop-color=\""), put_hex(sb, c), sb_str(sb, "\"/>");
+            }
+            sb_str(sb, "</linearGradient>\n");
+        }
+        sb_str(sb, "<path d=\"");
+        for (int r = 0; r < z->nr; r++) {
+            int a = z->r0[r], n = z->r0[r + 1] - a;
+            memcpy(g->pin, z->pin + a, (size_t)n);
+            fit_points(q + a, g->pin, n, 1, 0, tol, &g->bz);
+            put_beziers(sb, &g->bz, 1);
+        }
+        sb_str(sb, "\"");
+        for (int k = 0; k < 4; k++) c[k] = s->fill_rgba[k] + (k < 3 ? w * z->dc[k] : 0);
+        if (s->nstop) sb_printf(sb, " fill=\"url(#g%d)\"", g->npaint++);
+        else put_paint(sb, "fill", c);
+        if (s->evenodd && !z->f) sb_str(sb, " fill-rule=\"evenodd\""); /* (a solid's outlines run round it all one way) */
+        sb_str(sb, "/>\n");
+    }
+    if (layer[0]) sb_str(sb, "</g>\n");
+    return 0;
+}
+
+/* a line in ink through the points q, as wide as w has it at each: its outline, both sides set off by
+ * half the width there and round ends, with its middle and its widths beside it, as the tracer draws it */
+static int put_wide(gap *g, sbuf *sb, const pt *q, const double *w, int n, int closed, const double *rgba, double tol) {
+    if (n < 2) return 0;
+    /* its middle, evenly walked: points, the way it runs there, lengths */
+    double *at = g->skw + n + 4, L = 0, walk = 0.45 * g->step;
+    at[0] = 0;
+    for (int i = 1; i < n + (closed ? 1 : 0); i++) at[i] = L += plen(psub(q[i % n], q[i - 1]));
+    if (L <= 1e-9) return 0;
+    memset(g->pin, 0, (size_t)n);
+    fit_points(q, g->pin, n, closed, 0, tol, &g->bz);
+    int cap = 0, m = 0, rc = -1, k = 0;
+    for (int b = 0; b < g->bz.n; b++) {
+        const pt *z = g->bz.b[b].p;
+        cap += (int)((plen(psub(z[1], z[0])) + plen(psub(z[2], z[1])) + plen(psub(z[3], z[2]))) / walk) + 8;
+    }
+    if (!cap) return 0;
+    pt *p = malloc(sizeof(pt) * (size_t)cap * 10), *t = p + cap, *side[2] = {p + 2 * cap, p + 6 * cap};
+    double *s = malloc(sizeof(double) * (size_t)cap);
+    uint8_t *pin = malloc(4 * (size_t)cap);
+    bezv sv = {0};
+    if (!p || !s || !pin) goto done;
+    for (int b = 0; b < g->bz.n; b++) {
+        const pt *z = g->bz.b[b].p;
+        int line = g->bz.b[b].line;
+        double l = line ? plen(psub(z[3], z[0])) : plen(psub(z[1], z[0])) + plen(psub(z[2], z[1])) + plen(psub(z[3], z[2]));
+        int c = (int)ceil(l / walk);
+        if (c < 2) c = 2;
+        for (int i = 0; i <= c; i++, m++) {
+            double x = (double)i / c, y = 1 - x;
+            p[m] = line ? plerp(z[0], z[3], x) : bez_at(z, x);
+            pt d = line ? psub(z[3], z[0]) : padd(padd(pmul(psub(z[1], z[0]), y * y), pmul(psub(z[2], z[1]), 2 * y * x)), pmul(psub(z[3], z[2]), x * x));
+            if (plen(d) < 1e-6) d = i < c ? psub(line ? z[3] : bez_at(z, (double)(i + 1) / c), p[m]) : psub(p[m], p[m - 1]);
+            t[m] = pnorm(d);
+            s[m] = m ? s[m - 1] + plen(psub(p[m], p[m - 1])) : 0;
+        }
+    }
+    sb_str(sb, "<path");
+    put_paint(sb, "fill", rgba);
+    sb_str(sb, " data-mid=\""), put_beziers(sb, &g->bz, closed), sb_str(sb, "\" data-width=\"");
+    int nw = 2 + (int)(L / (3.3 * g->step));
+    if (nw > 400) nw = 400;
+    for (int i = 0, j = 0; i < nw; i++) {
+        double x = L * i / (nw - 1);
+        while (j + 2 < n + (closed ? 1 : 0) && at[j + 1] < x) j++;
+        double f = at[j + 1] > at[j] ? clampd((x - at[j]) / (at[j + 1] - at[j]), 0, 1) : 0;
+        if (i) sb_str(sb, " ");
+        sb_num(sb, w[j] + (w[(j + 1) % n] - w[j]) * f);
+    }
+    /* its two sides; at a corner, round the outer one */
+    int ns = 0;
+    double h0 = 0, h1 = 0;
+    for (int i = 0; i < m; i++) {
+        double x = s[m - 1] > 0 ? s[i] / s[m - 1] * L : 0;
+        while (k + 2 < n + (closed ? 1 : 0) && at[k + 1] < x) k++;
+        double f = at[k + 1] > at[k] ? clampd((x - at[k]) / (at[k + 1] - at[k]), 0, 1) : 0, h = 0.5 * (w[k] + (w[(k + 1) % n] - w[k]) * f);
+        pt nn = P(-t[i].y, t[i].x);
+        if (!i) h0 = h;
+        h1 = h;
+        if (i && s[i] - s[i - 1] < 1e-9) {
+            pt o = P(-t[i - 1].y, t[i - 1].x);
+            double c = pdot(o, nn);
+            int ks = c > 0.94 ? 0 : c > 0.5 ? 1 : c > -0.3 ? 2 : 3;
+            for (int z = 1; z <= ks && ns < 4 * cap; z++, ns++) {
+                pt mix = pnorm(padd(pmul(o, (double)(ks + 1 - z)), pmul(nn, (double)z)));
+                side[0][ns] = padd(p[i], pmul(mix, h)), side[1][ns] = psub(p[i], pmul(mix, h));
+            }
+        }
+        if (ns < 4 * cap) side[0][ns] = padd(p[i], pmul(nn, h)), side[1][ns] = psub(p[i], pmul(nn, h)), ns++;
+    }
+    sb_str(sb, "\" d=\"");
+    pt a0 = side[0][0], b1 = side[1][ns - 1];
+    for (int z = 0; z < 2; z++) {
+        pt *e = side[z];
+        int u = 0;
+        for (int i = 0; z && 2 * i < ns - 1; i++) { /* back along the other side */
+            pt x = e[i];
+            e[i] = e[ns - 1 - i], e[ns - 1 - i] = x;
+        }
+        for (int i = 0; i < ns; i++) /* places that fell on one another are one */
+            if (!u || pd2(e[i], e[u - 1]) > 1e-6) e[u++] = e[i];
+        if (closed && u > 2 && pd2(e[0], e[u - 1]) < 1e-6) u--;
+        if (u < 2) e[1] = e[0], u = 2;
+        memset(pin, 0, (size_t)u);
+        fit_points(e, pin, u, closed, 0, 0.6 * tol, &sv);
+        if (closed) {
+            put_beziers(sb, &sv, 1);
+            continue;
+        }
+        if (!z) sb_str(sb, "M"), put_pt(sb, e[0]);
+        for (int i = 0; i < sv.n; i++) put_bezier(sb, &sv.b[i]);
+        /* round the end, to where the other side starts */
+        pt d = z ? pmul(t[0], -1) : t[m - 1], a = e[u - 1], b = z ? a0 : b1;
+        double r = 4.0 / 3 * (z ? h0 : h1);
+        bez cp = {{a, padd(a, pmul(d, r)), padd(b, pmul(d, r)), b}, 0};
+        put_bezier(sb, &cp);
+    }
+    sb_str(sb, closed ? "\"/>\n" : "Z\"/>\n");
+    rc = 0;
+done:
+    free(p), free(s), free(pin), free(sv.b);
+    return rc;
+}
+
+/* whether a line's end, sample i of track t, is at the frame's edge in the key of this half of the move, and
+ * the line goes on past it: in the other key it ends there too, or goes on, or is not */
+static int runs_out(const gap *g, const track *t, int i, int half) {
+    const drawing *D = half ? g->B : g->A, *E = half ? g->A : g->B;
+    int side = at_edge(D, half ? t->pb[i] : t->pa[i], 0.9), sh = half ? t->sa : t->sb;
+    if (!side || t->kind != TK_PAIR || sh < 0) return side;
+    pt q = half ? t->pa[i] : t->pb[i];
+    if (at_edge(E, q, 0.9)) return side;
+    for (int r = E->sp0[sh]; r < E->sp0[sh + 1]; r++) {
+        const subp *l = &E->sp[r];
+        if (!l->closed && (pd2(l->p[0], q) < 9 * g->step * g->step || pd2(l->p[l->n - 1], q) < 9 * g->step * g->step)) return 0;
+    }
+    return side;
+}
+
+/* a drawing of a move between keys in ink, its lines placed (lines_place) */
+static int put_ink(gap *g, sbuf *sb, double u, double tol) {
+    const drawing *A = g->A, *B = g->B;
+    double uc = clampd(u, 0, 1);
+    int half = uc >= 0.5;
+    g->npaint = 0;
+    if (put_skins(g, sb, half, half ? 1 - uc : uc, tol)) return -1;
+    sb_str(sb, "<g id=\"lines\">\n");
+    for (int oi = 0; oi < g->nline; oi++) {
+        int k = g->order[oi], n = g->tv.t[k].n;
+        const track *t = &g->tv.t[k];
+        if (!g->drawn[k] || !t->wd) continue;
+        const pt *q = g->pos + g->pos0[k];
+        const b1u_svg_shape *sa = t->sa >= 0 ? &A->sh[t->sa] : &B->sh[t->sb], *sbs = t->sb >= 0 ? &B->sh[t->sb] : sa;
+        double c[4];
+        lerp4(sa->stroke_rgba, sbs->stroke_rgba, uc, c);
+        /* the samples drawn */
+        if (t->who) under_visible(t, q, &g->lc[t->eye], uc, g->vis);
+        else if (t->kind != TK_PAIR) one_key_visible(t, uc, g->vis);
+        else memset(g->vis, 1, (size_t)n);
+        int wh = t->closed || (t->ring && !half), nv = 0;
+        for (int i = 0; i < n; i++) {
+            if ((!wh && half && (i < t->h0 || i > t->t0) && t->kind == TK_PAIR) || (t->sk && t->sk[i] < 0 && half)) g->vis[i] = 0;
+            nv += g->vis[i];
+        }
+        int s = 0;
+        while (wh && nv < n && s < n && g->vis[s]) s++;
+        for (int z = 0; z < n;) { /* each run of them, to half way to the hidden sample beside it (run_end) */
+            int i = (s + z) % n, e = z, m = 1;
+            if (!g->vis[i]) {
+                z++;
+                continue;
+            }
+            while (e + 1 < n && g->vis[(s + e + 1) % n]) e++;
+            int last = (s + e) % n, ring = wh && nv == n;
+            if (e > z) { /* (g->sub[0] is left for what goes before the first) */
+                if (!ring && (wh || z > 0)) g->skw[m] = t->wd[2 * i] + (t->wd[2 * i + 1] - t->wd[2 * i]) * uc, g->sub[m++] = run_end(q[(i + 1) % n], q[i], q[(i - 1 + n) % n]);
+                for (int y = z; y <= e; y++) {
+                    int x = (s + y) % n;
+                    g->skw[m] = t->wd[2 * x] + (t->wd[2 * x + 1] - t->wd[2 * x]) * uc, g->sub[m++] = q[x];
+                }
+                if (!ring && (wh || e < n - 1)) g->skw[m] = t->wd[2 * last] + (t->wd[2 * last + 1] - t->wd[2 * last]) * uc, g->sub[m++] = run_end(q[(last - 1 + n) % n], q[last], q[(last + 1) % n]);
+                int m0 = 1;
+                for (int d = 0; d < 2 && !wh; d++) { /* an end at the frame's edge goes on past it */
+                    int x = d ? last : i, side = runs_out(g, t, x, half), k = d ? m - 1 : m0, o = d ? k - 4 : k + 4;
+                    if (!side) continue;
+                    pt v = pnorm(psub(g->sub[k], g->sub[o < m0 ? m0 : o > m - 1 ? m - 1 : o]));
+                    double l = to_edge(half ? B : A, g->sub[k], v, side, 1 + g->skw[k]);
+                    if (l <= g->step) continue;
+                    if (d) g->skw[m] = g->skw[k], g->sub[m++] = padd(g->sub[k], pmul(v, l));
+                    else m0 = 0, g->skw[0] = g->skw[k], g->sub[0] = padd(g->sub[k], pmul(v, l));
+                }
+                if (put_wide(g, sb, g->sub + m0, g->skw + m0, m - m0, ring, c, tol)) return -1;
+            }
+            z = e + 1;
+        }
+    }
+    sb_str(sb, "</g>\n");
+    return 0;
+}
+
 /* the in-between at u as SVG text */
 static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const char *note, size_t *len) {
-    motion_eval(&g->M, u, arcs, shift);
     const drawing *A = g->A, *B = g->B;
     double uc = clampd(u, 0, 1);
     sbuf sb = {0};
@@ -9351,37 +10658,11 @@ static char *gap_frame(gap *g, double u, int arcs, pt shift, double tol, const c
         put_paint(&sb, "fill", c);
         sb_str(&sb, "/>\n");
     }
-    if (put_tone_layer(g, &sb, u, tol)) {
+    if (lines_place(g, u, uc >= 0.5, arcs, shift) || (A->kind ? put_ink(g, &sb, u, tol) : put_tone_layer(g, &sb, u, tol))) {
         free(sb.p);
         return NULL;
     }
-    /* where each line is in this drawing; then the ends that meet lines kept on them */
-    for (int k = 0; k < g->tv.n; k++) {
-        track *t = &g->tv.t[k];
-        int n = t->n;
-        g->drawn[k] = 0;
-        if ((t->sa >= 0 && g->areaA && g->areaA[t->sa]) || (t->sb >= 0 && g->areaB && g->areaB[t->sb])) continue; /* in the tones above */
-        if (t->sa < 0 && t->sb < 0) continue;
-        /* a line or a tone only one key has is in the drawings of its half of the move, whole,
-         * as the in-betweener draws it (never drawn on, never faded); where a lid sweeps over it,
-         * it shows as the lid uncovers it (or until the lid covers it). A tone shows whole, while
-         * most of its outline is uncovered. (What a lid that stays leaves of an eye's line is known
-         * once all are placed: under_visible.) */
-        if (t->kind != TK_PAIR && !t->who && !t->rv && reveal_times(g, t)) continue;
-        int nv = t->kind == TK_PAIR || t->who ? n : one_key_visible(t, uc, g->vis);
-        if (!nv) continue;
-        g->drawn[k] = (unsigned char)(nv < n ? 2 : 1);
-        g->lo[k] = 0, g->hi[k] = n - 1;
-        if (t->kind == TK_PAIR && !t->closed && uc >= 0.5) g->lo[k] = t->h0, g->hi[k] = t->t0;
-        line_place(g, k, u);
-    }
-    along_hold(g);
-    keep_junctions(g, uc);
-    if (lid_curves(g)) {
-        free(sb.p);
-        return NULL;
-    }
-    for (int oi = 0; oi < g->tv.n; oi++) {
+    for (int oi = 0; oi < g->nline && !A->kind; oi++) {
         const track *t = &g->tv.t[g->order[oi]];
         int n = t->n;
         if (!g->drawn[g->order[oi]]) continue;
@@ -9504,6 +10785,14 @@ char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, co
         drawing_free(&A), drawing_free(&B);
         return NULL;
     }
+    drawing K[2] = {A, B};
+    int bad = keys_ready(K, 2);
+    A = K[0], B = K[1];
+    if (bad) {
+        drawing_free(&A), drawing_free(&B);
+        if (err && errn) snprintf(err, errn, "out of memory");
+        return NULL;
+    }
     gap g;
     char *out = NULL;
     if (!gap_build(&g, &A, &B, o, err, errn)) {
@@ -9570,8 +10859,9 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
             }
             goto done;
         }
-        K[i] = D[i].ink;
     }
+    if (keys_ready(D, n)) goto done;
+    for (int i = 0; i < n; i++) K[i] = D[i].ink;
     double tiny = 0.002 * D[0].diag;
     for (int k = 0; k + 1 < n; k++) {
         gap g;

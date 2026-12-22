@@ -4603,6 +4603,30 @@ static int paint_mean(const b1u_svg *s, const paint *p, float a, float out[4]) {
     return kind;
 }
 
+/* a fill that is a linear gradient, padded past its ends, as data: its line in root space (moved so
+ * that the bands across it lie where they are drawn, where a transform skews it) and its stops */
+static int linear_fill(const b1u_svg *s, const paint *p, float a, b1u_svg_shape *o) {
+    const grad *g = p->kind == PAINT_GRAD && p->grad >= 0 && p->grad < s->ng ? &s->g[p->grad] : NULL;
+    if (!g || g->radial || g->spread || g->nstop < 2) return 0;
+    const float *v = g->v, *m = p->gm;
+    float dx = v[GA_X2] - v[GA_X1], dy = v[GA_Y2] - v[GA_Y1];
+    float x1 = m[0] * v[GA_X1] + m[2] * v[GA_Y1] + m[4], y1 = m[1] * v[GA_X1] + m[3] * v[GA_Y1] + m[5];
+    float ax = m[0] * dx + m[2] * dy, ay = m[1] * dx + m[3] * dy, bx = m[2] * dx - m[0] * dy, by = m[3] * dx - m[1] * dy; /* along it, and along a band */
+    float b2 = bx * bx + by * by, k = b2 > 0 ? (ax * bx + ay * by) / b2 : 0;
+    ax -= k * bx, ay -= k * by;
+    if (!(ax * ax + ay * ay > 1e-12f)) return 0;
+    o->stop = malloc(sizeof *o->stop * (size_t)g->nstop);
+    if (!o->stop) return -1;
+    o->grad[0] = x1, o->grad[1] = y1, o->grad[2] = x1 + ax, o->grad[3] = y1 + ay;
+    for (int i = 0; i < g->nstop; i++) {
+        o->stop[i][0] = g->stops[i].off;
+        for (int c = 0; c < 4; c++) o->stop[i][1 + c] = g->stops[i].c[c];
+        o->stop[i][4] *= a;
+    }
+    o->nstop = g->nstop;
+    return 0;
+}
+
 b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
     *n = 0;
     if (!s || !s->nsh) return NULL;
@@ -4652,6 +4676,10 @@ b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
         if (sh->id1) snprintf(o->id, sizeof o->id, "%s", s->idpool + sh->id1 - 1);
         if (sh->layer1) snprintf(o->layer, sizeof o->layer, "%s", s->idpool + sh->layer1 - 1);
         k++;
+        if (o->fill == 2 && linear_fill(s, &sh->fill, sh->fill_a * opst[dep], o)) {
+            b1u_svg_shapes_free(out, k);
+            return NULL;
+        }
         if (!sh->mid1) continue;
         const middle *m = &s->mid[sh->mid1 - 1];
         o->mid = malloc(sizeof(b1u_path_cmd) * (size_t)m->nc), o->width = malloc(sizeof(float) * (size_t)m->nw);
@@ -4673,7 +4701,7 @@ b1u_svg_shape *b1u_svg_shapes(const b1u_svg *s, int *n) {
 
 void b1u_svg_shapes_free(b1u_svg_shape *sh, int n) {
     if (!sh) return;
-    for (int i = 0; i < n; i++) free(sh[i].cmd), free(sh[i].mid), free(sh[i].width);
+    for (int i = 0; i < n; i++) free(sh[i].cmd), free(sh[i].mid), free(sh[i].width), free(sh[i].stop);
     free(sh);
 }
 

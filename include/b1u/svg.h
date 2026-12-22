@@ -69,7 +69,8 @@ int b1u_mat_inv(const float a[6], float r[6]);
 /* ---- the drawing as data, for tools that edit or animate drawings (the in-betweener): every
  * shape the image draws, in document order, its outline in root user space with its paint.
  * Clip paths, masks, and the insides of markers and patterns are left out; group opacity is
- * folded into the colours, and a gradient or pattern paint becomes one mean colour. */
+ * folded into the colours, and a gradient or pattern paint becomes one mean colour (a linear
+ * gradient fill is given as it is too). */
 #define B1U_PATH_MOVE 0
 #define B1U_PATH_LINE 1
 #define B1U_PATH_CUBIC 2
@@ -93,6 +94,9 @@ typedef struct {
     int nmid;                           /*   line (data-mid), or NULL */
     float *width;                       /*   and its widths at even steps along that (data-width) */
     int nwidth;
+    float grad[4];                      /* a fill that is a linear gradient: from (x, y) to (x, y), */
+    float (*stop)[5];                   /*   and its stops, each its offset, then its rgba as above; */
+    int nstop;                          /*   0 for any other fill */
 } b1u_svg_shape;
 
 /* the shapes (n of them), or NULL when there are none; free with b1u_svg_shapes_free */

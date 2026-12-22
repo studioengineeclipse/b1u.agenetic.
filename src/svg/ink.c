@@ -730,7 +730,7 @@ static int arc_sample(const net *G, int e, int j) {
 }
 
 /* what belongs to the solids besides their hearts: the thick part of what leaves them, and what
- * leaves them and comes to a point (a tuft of black hair). give: skeleton samples whose ink is
+ * leaves them and comes to a point, or is thick and short (a tuft of black hair, a strand). give: skeleton samples whose ink is
  * theirs. th: how thick a solid's heart is; u: samples to the unit */
 static void net_solids(net *G, const float *r, double th, double u, uint8_t *give) {
     for (int again = 1; again;) {
@@ -748,7 +748,7 @@ static void net_solids(net *G, const float *r, double th, double u, uint8_t *giv
                     int L = a->n - n, h = L / 3;
                     double r0 = n < a->n ? r[arc_sample(G, e, n)] : f->r, m0 = 0, m1 = 0;
                     for (int j = 0; j < h; j++) m0 += r[arc_sample(G, e, n + j)], m1 += r[arc_sample(G, e, a->n - 1 - j)];
-                    if (L <= 3.5 * r0 + 1.5 * u || (L <= 12 * r0 && m1 < 0.62 * m0)) all = 1;
+                    if (L <= 3.5 * r0 + 1.5 * u || (L <= 12 * r0 && (m1 < 0.62 * m0 || r0 >= u))) all = 1;
                 }
                 if (!all && !n) continue;
                 again = 1;
