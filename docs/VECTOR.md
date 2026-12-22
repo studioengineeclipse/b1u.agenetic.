@@ -401,6 +401,13 @@ lid (a shadow's edge, a highlight, the tips of a fringe reaching down over it) i
 the open eye. The lid does not uncover it as it shuts; it comes in, or goes, at the middle
 drawing, as a line only one key has does.
 
+A lid also parts what can pair. A line in the opening of the open key's eye (three quarters of
+its points or more between the open lid's line and the shut lid's, the first key's carried by
+the face's move) is behind the lid in the shut key. What the shut key draws over its shut
+lid's line, along it, is on the lid or over it. The two never pair, however near they lie. So
+a line of the iris that runs beside the edge of a shadow on the shut lid is covered as the
+lid comes down, and the shadow comes in at the middle drawing.
+
 A fill partly uncovered is closed by a straight edge between the two points where the lid
 crosses its outline, and the corners there are kept, so the fill never rounds up over the
 lid. Its outline is drawn only along the uncovered part. The lids are drawn last, over what
@@ -442,6 +449,14 @@ each pair of keys on ones:
 | middle drawing against the animator's, F at 2 px | .516, .582, .684, .614, .868 | .510, .582, .685, .614, .869 |
 | line ends poking 1.5 or more through a line / touching one | 53 / 611 | 53 / 613 |
 | six neighbouring pairs: ink switching (px), pokes, touches, turn-backs | 7,259, 51, 606, 198 | 7,264, 51, 605, 200 |
+
+Pairs that a lid parts are three lines on this blink: the right side of the near eye's iris
+from key 1 to 3, and two short strokes at its top from 2 to 3. Each had paired with the edge
+of the shadow key 3 draws on the lid, and stood over the lid for a few drawings. Now the lid
+covers them. Nothing else in the drawings changes. Over the five triplets the switching ink
+goes from 9,403 px to 9,417, the first key's ink gone at the middle from 2,243 to 2,253, the
+ends poking through a line from 53 to 52, and those touching one from 613 to 618; over the six
+pairs, the switching ink from 7,264 to 7,273 and the touching ends from 605 to 601.
 
 The 31 px that came in one frame after key 1 were the fringe's teeth: key 3 draws them down
 over the shut lid, and the lid uncovered them as it passed. Now they come in at the middle
@@ -1255,12 +1270,6 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   are half way down over the iris, where the animator's middle drawing still has them open:
   the animator shuts them late. That middle drawing scores .510 at 2 px (.516 with the near
   eye changing at the middle drawing).
-- From key 2 to key 3, two short grey strokes, the top of the near eye's iris in key 2, pair
-  with the top of key 3's lavender shadow line on the lid, its nearest stroke, and poke up
-  over the lid for a few frames. Their true partner, key 2's own shadow, lies too far off, as
-  the face slides down the nodding head. Inside a lid's band, the open key's lines should not
-  pair with the shut key's there at all. Colour alone cannot tell them apart: the strokes'
-  colours run from grey to lavender with no gap between.
 - Where the iris also moves inside the eye between the keys (the eye looks elsewhere as it
   opens), the whole iris follows the pupil, but the field that carries the face takes part
   of that move onto the still lines beside it: the lower lid slides along itself, and its

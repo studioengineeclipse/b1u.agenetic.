@@ -4013,8 +4013,10 @@ static int ib_clip_below(const double *xy, int n, double cx, double apex, double
  * that line; the iris and pupil toward the outer corner, reaching 4 past the lid's end). 5:
  * squeezed, drawn as an animator draws it anew (a short heavy lid 18 long, the bottom of the
  * iris peeking under it). 6: open, drawn anew (a heavy lash line arching 40 long over the eye,
- * the iris looking aside under it, a heavy bar of a pupil, a light lower lid). dx: the eyes
- * moved along the face */
+ * the iris looking aside under it, a heavy bar of a pupil, a light lower lid). 7: open, the lid's
+ * heavy end running on down round the iris. 8: shut low, the lid shaded above its line. 9: 7 with
+ * a short pencil line beside the iris, just under where 8 draws the shadow on the lid. dx: the
+ * eyes moved along the face */
 static char *ib_eye_key_at(int state, double dx) {
     size_t cap = 64000, L = 0;
     char *o = malloc(cap);
@@ -4065,7 +4067,7 @@ static char *ib_eye_key_at(int state, double dx) {
             ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
             continue;
         }
-        if (state == 7) { /* open, the lid's end running on down round the iris, as heavy as the lid */
+        if (state == 7 || state == 9) { /* open, the lid's end running on down round the iris, as heavy as the lid */
             static const double curl[] = {1, 3, 1.5, 6, 1, 9, -1, 12, -4, 14, -8, 15, -12, 15, -15, 13.5};
             double lid[2 * 19];
             int nl = 0;
@@ -4086,6 +4088,10 @@ static char *ib_eye_key_at(int state, double dx) {
             ib_poly(o, cap, &L, xy, 20, 1, pupil);
             for (int i = 0; i <= 12; i++) xy[2 * i] = cx - 12 + 2.0 * i, xy[2 * i + 1] = 161 + 1.2 * sin(M_PI * i / 12);
             ib_poly(o, cap, &L, xy, 13, 0, "fill=\"none\" stroke=\"#77767c\" stroke-width=\"1.4\"");
+            if (state == 9) {
+                double in[4] = {cx - 15, 139, cx - 7, 139.2};
+                ib_poly(o, cap, &L, in, 2, 0, "fill=\"none\" stroke=\"#7c7b7b\" stroke-width=\"1.5\"");
+            }
             continue;
         }
         if (state == 8) { /* shut low, the lid shaded above the line: a shadow's edge in colour, a highlight */
@@ -5315,20 +5321,24 @@ static void test_inbetween(void) {
      * heavy end round it as it goes, nothing of either over it, and the shut key's shading is no
      * part of the open eye, which the lid would uncover as it passed: it comes with the shut
      * drawing, at the middle drawing as a line one key has does. Opening, the lid uncovers the iris.
-     * Taken as no lid, the open eye shrinks whole and the drawing changes at the middle. */
+     * Taken as no lid, the open eye shrinks whole and the drawing changes at the middle. And a
+     * pencil line in the open eye that runs near the shadow the shut key draws on the lid is no
+     * part of it: the lid covers it too (paired with the shadow, it stood over the lid). */
     {
-        char *k7 = ib_eye_key(7), *k8 = ib_eye_key(8);
+        char *k7 = ib_eye_key(7), *k8 = ib_eye_key(8), *k9 = ib_eye_key(9);
         b1u_ib_opts so = o;
         so.match = B1U_IB_MATCH_SHAPE;
         so.ease = B1U_IB_EVEN;
-        static const struct {
+        const struct {
+            const char *open;
             int shut;
             float u;
             double lid; /* the top of the lid over the eye's middle: 128 open, 157.5 shut, blended */
-        } cs[5] = {{1, 0.25f, 135.4}, {1, 0.4f, 139.8}, {1, 0.5f, 142.75}, {0, 0.25f, 150.1}, {0, 0.5f, 142.75}};
-        double iris_top[5] = {0, 0, 0, 0, 0};
-        for (int c = 0; c < 5; c++) {
-            const char *a = cs[c].shut ? k7 : k8, *b = cs[c].shut ? k8 : k7;
+        } cs[7] = {{k7, 1, 0.25f, 135.4}, {k7, 1, 0.4f, 139.8},  {k7, 1, 0.5f, 142.75}, {k7, 0, 0.25f, 150.1},
+                   {k7, 0, 0.5f, 142.75}, {k9, 1, 0.45f, 141.3}, {k9, 0, 0.6f, 139.8}};
+        double iris_top[7] = {0, 0, 0, 0, 0, 0, 0};
+        for (int c = 0; c < 7; c++) {
+            const char *a = cs[c].shut ? cs[c].open : k8, *b = cs[c].shut ? k8 : cs[c].open;
             char *mid = b1u_ib_pair(a, strlen(a), b, strlen(b), &so, cs[c].u, &len, &st, err, sizeof err);
             double lid = 1e9, lidlen = 0, top = 1e9, above = -1e9;
             int nlid = 0, lidk = -1, nshade = 0;
@@ -5347,8 +5357,9 @@ static void test_inbetween(void) {
                         if (m.len > lidlen) lidlen = m.len, lid = bx[5], lidk = i, nlid = ib_points(&sh[i], lxy, 4096);
                     }
                 }
-                /* how far the iris, its outline, the pupil, or the heavy end round the iris lies over
-                 * the lid's top edge; and whether the shut key's shadow is drawn */
+                /* how far the iris, its outline, the pupil, the heavy end round the iris or the
+                 * pencil line lies over the lid's top edge; and whether the shut key's shadow is
+                 * drawn */
                 for (int i = 0; i < ns; i++) {
                     double bx[6];
                     ib_extent(&sh[i], bx, 240, 250);
@@ -5357,8 +5368,10 @@ static void test_inbetween(void) {
                     int rim = sh[i].stroke && fabs(sh[i].stroke_rgba[0] - 0x6a / 255.0) < 0.02 && fabs(sh[i].stroke_rgba[2] - 0x70 / 255.0) < 0.02;
                     int pupil = sh[i].fill && sh[i].fill_rgba[0] < 0.15 && sh[i].fill_rgba[2] < 0.17;
                     int curl = sh[i].stroke && sh[i].stroke_width > 2.8;
-                    if (sh[i].stroke && fabs(sh[i].stroke_rgba[0] - 0x97 / 255.0) < 0.03 && fabs(sh[i].stroke_rgba[2] - 0xa1 / 255.0) < 0.03) nshade++;
-                    if (!iris && !rim && !pupil && !curl) continue;
+                    int shade = sh[i].stroke && fabs(sh[i].stroke_rgba[0] - 0x97 / 255.0) < 0.03 && fabs(sh[i].stroke_rgba[2] - 0xa1 / 255.0) < 0.03;
+                    int pencil = cs[c].open == k9 && sh[i].stroke && !shade && bx[2] < 240; /* whatever colour it blends to */
+                    nshade += shade;
+                    if (!iris && !rim && !pupil && !curl && !pencil) continue;
                     if (iris) top = fmin(top, bx[1]);
                     int nc = ib_points(&sh[i], cxy, 4096);
                     for (int k = 0; k < nc && nlid; k++) {
@@ -5375,14 +5388,15 @@ static void test_inbetween(void) {
             CHECK(mid && fabs(lid - cs[c].lid) < 1.5, "an eye whose lid's end runs round the iris %s, at u = %.2f: the top of its lid at y %.1f (%.1f: that share of the way)",
                   cs[c].shut ? "shutting" : "opening", cs[c].u, lid, cs[c].lid);
             CHECK(top < 1e8, "and the iris shows below the lid, its top at y %.1f", top);
-            CHECK(nlid > 0 && above <= 0.3, "and nothing of the iris or the heavy end round it shows over the lid: at most %.2f over it", above);
+            CHECK(nlid > 0 && above <= 0.3, "and nothing of the iris, the heavy end round it or a pencil line by it shows over the lid: at most %.2f over it",
+                  above);
             if (cs[c].shut && cs[c].u < 0.5f) CHECK(nshade == 0, "and the lid uncovers none of the shut key's shading as it comes down: %d shadow lines drawn", nshade);
             free(mid);
         }
         CHECK(iris_top[0] + 2 < iris_top[2] && iris_top[3] > iris_top[4] + 2,
               "the lid covers the iris as it shuts and uncovers it as it opens: its top at y %.1f, then %.1f shutting; %.1f, then %.1f opening", iris_top[0],
               iris_top[2], iris_top[3], iris_top[4]);
-        free(k7), free(k8);
+        free(k7), free(k8), free(k9);
     }
     /* an eye the animator drew anew: squeezed shut in one key (a short heavy lid, the bottom of the
      * iris peeking under it), open in the next (a heavy lash line arching over the eye, the iris

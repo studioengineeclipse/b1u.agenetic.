@@ -520,11 +520,12 @@ typedef struct {
     int *per; /* per subpath: the samples once round a ring (a closed line, or an open one that
                * ends within three samples of where it starts, as traced line art draws a
                * ring), else 0 */
+    unsigned char *bar; /* a sample pairs with none of the other key's that shares a bit of it (lid_split) */
     int nsub;
 } sset;
 
 static void sset_free(sset *s) {
-    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per);
+    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per), free(s->bar);
     memset(s, 0, sizeof *s);
 }
 
@@ -550,7 +551,8 @@ static int sset_build(sset *S, const drawing *d, const unsigned char *use, doubl
     S->p = malloc(sizeof(pt) * (size_t)(total + 1));
     S->t = malloc(sizeof(pt) * (size_t)(total + 1));
     S->sub = malloc(sizeof(int) * (size_t)(total + 1));
-    if (!S->p || !S->t || !S->sub) return -1;
+    S->bar = calloc((size_t)total + 1, 1);
+    if (!S->p || !S->t || !S->sub || !S->bar) return -1;
     S->n = total;
     for (int i = 0; i < d->nsp; i++) {
         if (!S->sn[i]) continue;
@@ -615,9 +617,11 @@ static int grid_build(grid *g, const pt *p, int n, double cs) {
     return 0;
 }
 
-/* the nearest point within maxr whose tangent runs within acos(mincos) of t (either way), and
- * (cls != NULL) whose class is c; -1 when there is none. Ties go to the lower index. */
-static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, int c, pt q, pt t, double maxr, double mincos) {
+/* the nearest point within maxr whose tangent runs within acos(mincos) of t (either way), (cls !=
+ * NULL) whose class is c and (bar != NULL) whose bar shares no bit with m; -1 when there is none.
+ * Ties go to the lower index. */
+static int grid_nnb(const grid *g, const pt *p, const pt *tan, const int *cls, int c, const unsigned char *bar, unsigned char m, pt q, pt t,
+                    double maxr, double mincos) {
     if (!g->gw) return -1;
     int cx = grid_cell(g, q.x, g->x0, g->gw), cy = grid_cell(g, q.y, g->y0, g->gh);
     int rmax = (int)ceil(maxr / g->cs) + 1;
@@ -633,7 +637,7 @@ static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, in
                     int cell = yy * g->gw + xx;
                     for (int k = g->start[cell]; k < g->start[cell + 1]; k++) {
                         int i = g->idx[k];
-                        if (cls && cls[i] != c) continue;
+                        if ((cls && cls[i] != c) || (bar && (bar[i] & m))) continue;
                         double d = pd2(p[i], q);
                         if (d > best || (d == best && i > bi && bi >= 0)) continue;
                         if (tan && fabs(pdot(tan[i], t)) < mincos) continue;
@@ -645,6 +649,10 @@ static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, in
         }
     }
     return bi;
+}
+
+static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, int c, pt q, pt t, double maxr, double mincos) {
+    return grid_nnb(g, p, tan, cls, c, NULL, 0, q, t, maxr, mincos);
 }
 
 /* the k nearest points to q (all of them when there are fewer), nearest first, ties to the lower
@@ -2532,15 +2540,13 @@ static void lid_edge(const sset *S, const int *idx, int n, double step, unsigned
     free(t), free(sv), free(own);
 }
 
-/* what lies between two heavy lines paired corner to corner (A's carried by cf; ax the common
- * axis, ctB B's centre): the light samples of each key (A's carried by cf too) strictly inside
- * the band the lid sweeps, more than a spacing from both lines, binned along the axis, in *nA and
- * *nB, and how many of those are graphite (inka, inkb: ink_samples) in *kA and *kB. An eye that
- * opens has its iris there in the open key and nothing in the shut one. */
-static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, const unsigned char *hvb, const unsigned char *inka,
-                     const unsigned char *inkb, const int *ia, int nf, const int *ib, int b0, int b1, pt cf, pt ctB, pt ax, double step, int *nA,
-                     int *nB, int *kA, int *kB) {
-    *nA = *nB = *kA = *kB = 0;
+/* two heavy lines paired corner to corner, bin by bin along their common axis ax, a sample spacing
+ * to a bin, over the stretch from *lo to *hi along it that both span: A's (its nf samples ia,
+ * carried by cf) and B's (its samples ib[b0 .. b1 - 1]), about B's centre ctB. Four rows of *nb
+ * values: A's mean height over the axis in each bin and how many of its samples fell there, then
+ * B's. NULL, *nb 0, when they share no stretch of three bins; NULL, *nb -1, when out of memory */
+static double *lid_lines(const sset *SA, const sset *SB, const int *ia, int nf, const int *ib, int b0, int b1, pt cf, pt ctB, pt ax,
+                         double step, double *lo, double *hi, int *nb) {
     pt nr = P(-ax.y, ax.x);
     double t0 = 1e300, t1 = -1e300, u0 = 1e300, u1 = -1e300;
     for (int k = 0; k < nf; k++) {
@@ -2551,29 +2557,43 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
         double t = pdot(psub(SB->p[ib[k]], ctB), ax);
         u0 = fmin(u0, t), u1 = fmax(u1, t);
     }
-    double lo = fmax(t0, u0), hi = fmin(t1, u1);
-    int nb = (int)((hi - lo) / step) + 1;
-    if (hi <= lo || nb < 3) return;
-    double *sa = malloc(sizeof(double) * 4 * (size_t)nb);
+    *lo = fmax(t0, u0), *hi = fmin(t1, u1), *nb = 0;
+    int n = (int)((*hi - *lo) / step) + 1;
+    if (*hi <= *lo || n < 3) return NULL;
+    double *ln = calloc((size_t)n * 4, sizeof(double));
+    *nb = ln ? n : -1;
+    if (!ln) return NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        double *v = ln + 2 * pass * n, *c = v + n;
+        for (int k = pass ? b0 : 0; k < (pass ? b1 : nf); k++) {
+            pt d = psub(pass ? SB->p[ib[k]] : padd(SA->p[ia[k]], cf), ctB);
+            double t = pdot(d, ax);
+            if (t < *lo || t > *hi) continue;
+            int q = (int)((t - *lo) / step);
+            if (q >= n) q = n - 1;
+            v[q] += pdot(d, nr), c[q] += 1;
+        }
+        for (int q = 0; q < n; q++)
+            if (c[q] > 0) v[q] /= c[q];
+    }
+    return ln;
+}
+
+/* what lies between two heavy lines paired corner to corner (as lid_lines takes them): the light
+ * samples of each key (A's carried by cf too) strictly inside the band the lid sweeps, more than a
+ * spacing from both lines, binned along the axis, in *nA and *nB, and how many of those are
+ * graphite (inka, inkb: ink_samples) in *kA and *kB. An eye that opens has its iris there in the
+ * open key and nothing in the shut one. */
+static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, const unsigned char *hvb, const unsigned char *inka,
+                     const unsigned char *inkb, const int *ia, int nf, const int *ib, int b0, int b1, pt cf, pt ctB, pt ax, double step, int *nA,
+                     int *nB, int *kA, int *kB) {
+    *nA = *nB = *kA = *kB = 0;
+    pt nr = P(-ax.y, ax.x);
+    double lo, hi;
+    int nb;
+    double *sa = lid_lines(SA, SB, ia, nf, ib, b0, b1, cf, ctB, ax, step, &lo, &hi, &nb);
     if (!sa) return;
-    double *ca = sa + nb, *sb = sa + 2 * nb, *cb = sa + 3 * nb;
-    for (int q = 0; q < nb; q++) sa[q] = ca[q] = sb[q] = cb[q] = 0;
-    for (int k = 0; k < nf; k++) {
-        pt v = psub(padd(SA->p[ia[k]], cf), ctB);
-        double t = pdot(v, ax);
-        if (t < lo || t > hi) continue;
-        int q = (int)((t - lo) / step);
-        if (q >= nb) q = nb - 1;
-        sa[q] += pdot(v, nr), ca[q] += 1;
-    }
-    for (int k = b0; k < b1; k++) {
-        pt v = psub(SB->p[ib[k]], ctB);
-        double t = pdot(v, ax);
-        if (t < lo || t > hi) continue;
-        int q = (int)((t - lo) / step);
-        if (q >= nb) q = nb - 1;
-        sb[q] += pdot(v, nr), cb[q] += 1;
-    }
+    const double *ca = sa + nb, *sb = sa + 2 * nb, *cb = sa + 3 * nb;
     for (int pass = 0; pass < 2; pass++) {
         const sset *S = pass ? SB : SA;
         const unsigned char *hv = pass ? hvb : hva, *ink = pass ? inkb : inka;
@@ -2586,7 +2606,7 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
             int q = (int)((t - lo) / step);
             if (q >= nb) q = nb - 1;
             if (!ca[q] || !cb[q]) continue;
-            double s = pdot(v, nr), a = sa[q] / ca[q], b = sb[q] / cb[q];
+            double s = pdot(v, nr), a = sa[q], b = sb[q];
             if (s > fmin(a, b) + step && s < fmax(a, b) - step) {
                 (pass ? (*nB)++ : (*nA)++);
                 if (ink[i]) (pass ? (*kB)++ : (*kA)++);
@@ -2594,6 +2614,58 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
         }
     }
     free(sa);
+}
+
+/* what a lid parts. A line in the opening of the open key's eye (three quarters of its samples or
+ * more between the open lid's line and the shut lid's, A's carried by cf) is behind the lid when the
+ * eye is shut. What the shut key draws over the shut lid's line, along it, is on the lid or over
+ * it. So no pair joins the two: an iris line that ran near the shadow the shut key draws on the
+ * lid was paired with it, and stood over the lid all the way as the lid came down past it. Marked
+ * in both keys' bars, 1 for a lid that shuts (A the open key) and 2 for one that opens. The lines
+ * are lid_lines', a bin one of them has no sample in taking its nearest bin's height. Returns -1
+ * when out of memory. */
+static int lid_split(sset *SA, sset *SB, const int *ia, int nf, const int *ib, int b0, int b1, pt cf, pt ctB, pt ax, double step,
+                     int shuts) {
+    pt nr = P(-ax.y, ax.x);
+    double lo, hi, down = 0;
+    int nb;
+    double *ln = lid_lines(SA, SB, ia, nf, ib, b0, b1, cf, ctB, ax, step, &lo, &hi, &nb);
+    if (!ln) return nb < 0 ? -1 : 0;
+    for (int pass = 0; pass < 2; pass++) {
+        double *v = ln + 2 * pass * nb, *c = v + nb;
+        for (int q = 0; q < nb; q++)
+            for (int d = 1; c[q] == 0 && d < nb; d++) {
+                int z = q - d >= 0 && c[q - d] > 0 ? q - d : q + d < nb && c[q + d] > 0 ? q + d : -1;
+                if (z < 0) continue;
+                v[q] = v[z];
+                break;
+            }
+    }
+    const double *open = shuts ? ln : ln + 2 * nb, *shut = shuts ? ln + 2 * nb : ln;
+    for (int q = 0; q < nb; q++) down += shut[q] - open[q];
+    double way = down < 0 ? -1 : 1; /* the way the lid shuts, along nr */
+    unsigned char bit = shuts ? 1 : 2;
+    for (int pass = 0; pass < 2; pass++) {
+        sset *S = pass ? SB : SA;
+        pt off = pass ? P(0, 0) : cf;
+        int isopen = pass ? !shuts : shuts;
+        for (int s = 0; s < S->nsub; s++) {
+            int in = 0, o = S->s0[s], cnt = S->sn[s];
+            for (int i = o; i < o + cnt; i++) {
+                pt v = psub(padd(S->p[i], off), ctB);
+                double t = pdot(v, ax), d = way * pdot(v, nr);
+                if (t < lo || t > hi) continue;
+                int q = (int)((t - lo) / step);
+                if (q >= nb) q = nb - 1;
+                if (isopen) in += d > way * open[q] && d < way * shut[q];
+                else if (d < way * shut[q] - step) S->bar[i] |= bit;
+            }
+            if (!in || 4 * in < 3 * cnt) continue;
+            for (int i = o; i < o + cnt; i++) S->bar[i] |= bit;
+        }
+    }
+    free(ln);
+    return 0;
 }
 
 /* the lids of an eye that opens or shuts. A key draws its lids heavy (wider and darker than most
@@ -2629,8 +2701,9 @@ static void lid_band(const sset *SA, const sset *SB, const unsigned char *hva, c
  * for A's, -3 for B's). B's line is its edge. A's is the whole feature; when the lid shuts, what
  * hangs under A's edge is marked (lsh -1), the eye the lid covers as it comes down, and when it
  * opens A's is the shut eye, which folds onto B's lid whole (a shut line drawn round, its lower
- * stroke under the upper). Returns -1 when out of memory. */
-static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const sset *SB, int *clsA, int *clsB, double step, double h,
+ * stroke under the upper). What each lid parts goes in the keys' bars (lid_split). Returns -1 when
+ * out of memory. */
+static int lid_pairs(const drawing *A, const drawing *B, sset *SA, sset *SB, int *clsA, int *clsB, double step, double h,
                      double rsnap, const pt *y, pt *lpb, int *lsh, unsigned char *lsub, unsigned char *cov) {
     int rc = -1;
     int dbg = getenv("B1U_IB_LID") != NULL;
@@ -2835,9 +2908,13 @@ static int lid_pairs(const drawing *A, const drawing *B, const sset *SA, const s
                              a0[f + 1] - a0[f], SA->p[ia[a0[f]]].x, SA->p[ia[a0[f]]].y, g, b0[g + 1] - b0[g], SB->p[ib[b0[g]]].x, SB->p[ib[b0[g]]].y, cd[bk],
                              cc[bk], cf[f].x, cf[f].y, !lid ? cd[bk] < 0.5 * rsnap ? "moves with the face" : "moves whole, no lid" : cop[bk] ? "a lid that shuts" : "a lid that opens");
             if (!lid) continue;
-            double c = pdot(axA[f], axB[g]);
-            lid_match(SA, SB, iaw + a0w[f], a0w[f + 1] - a0w[f], ib, b0[g], b0[g + 1], cf[f], ctB[g], c < 0 ? pmul(axB[g], -1) : axB[g], axA[f], step, sg,
-                      lpb, lsh, B, clsA, lsub, cov, NULL, NULL, NULL);
+            pt ax = pdot(axA[f], axB[g]) < 0 ? pmul(axB[g], -1) : axB[g];
+            lid_match(SA, SB, iaw + a0w[f], a0w[f + 1] - a0w[f], ib, b0[g], b0[g + 1], cf[f], ctB[g], ax, axA[f], step, sg, lpb, lsh, B, clsA, lsub,
+                      cov, NULL, NULL, NULL);
+            if (lid_split(SA, SB, ia + a0[f], a0[f + 1] - a0[f], ib, b0[g], b0[g + 1], cf[f], ctB[g], ax, step, cop[bk])) {
+                free(ua), free(ub);
+                goto cand_fail;
+            }
             for (int k = a0w[f]; k < a0w[f + 1]; k++) {
                 int i = iaw[k];
                 if (cop[bk] && !edA[i]) lsh[i] = -1; /* hangs under the lid that covers it */
@@ -2934,7 +3011,7 @@ static int cut_lines(const drawing *A, const drawing *B, const sset *SA, const s
         nb[i] = -1;
         pt p = SA->p[i];
         if (clsA[i] < 0 || nearA[i] || p.x < bx[0][0] || p.x > bx[0][2] || p.y < bx[0][1] || p.y > bx[0][3]) continue;
-        nb[i] = grid_nn(gb, SB->p, NULL, clsB, clsA[i], y[i], P(0, 0), rsnap, 0);
+        nb[i] = grid_nnb(gb, SB->p, NULL, clsB, clsA[i], SB->bar, SA->bar[i], y[i], P(0, 0), rsnap, 0);
     }
     double tol = fmax(2 * step, 0.25 * rsnap), tol2 = tol * tol;
     for (int s = 0; s < SA->nsub; s++) {
@@ -3217,7 +3294,7 @@ static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *
         for (int k = 0; k < cnt; k++) {
             int i = idx ? idx[k] : o + k;
             pt q = sim_apply(&c, x[k]), t = prot(prot(SA->t[i], rot[k].x, rot[k].y), cr, ci);
-            int j = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, r, 0.6);
+            int j = grid_nnb(gb, SB->p, SB->t, cw, clsA[i], SB->bar, SA->bar[i], q, t, r, 0.6);
             if (j < 0) continue;
             qa[n2] = x[k], qb[n2] = SB->p[j], dd[n2] = sqrt(pd2(q, SB->p[j])), n2++;
         }
@@ -3235,7 +3312,7 @@ static int refit_one(const sset *SA, const sset *SB, const grid *gb, const int *
     for (int k = 0; k < cnt; k++) {
         int i = idx ? idx[k] : o + k;
         pt q = sim_apply(&c, x[k]), t = prot(prot(SA->t[i], rot[k].x, rot[k].y), cr, ci);
-        jj[k] = grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, t, racc, 0.6);
+        jj[k] = grid_nnb(gb, SB->p, SB->t, cw, clsA[i], SB->bar, SA->bar[i], q, t, racc, 0.6);
         if (jj[k] >= 0) dd[on++] = sqrt(pd2(q, SB->p[jj[k]]));
     }
     qsort(dd, (size_t)on, sizeof(double), cmp_dbl);
@@ -3332,7 +3409,7 @@ static int refit_groups(const sset *SA, const sset *SB, const grid *gb, const in
                         for (int k = 0; k < n; k++) {
                             int i = gidx[k];
                             pt q = P(SA->p[i].x + ox + ex, SA->p[i].y + oy + ey);
-                            v += grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, SA->t[i], racc, 0.6) >= 0;
+                            v += grid_nnb(gb, SB->p, SB->t, cw, clsA[i], SB->bar, SA->bar[i], q, SA->t[i], racc, 0.6) >= 0;
                         }
                         if (v > bon || (v == bon && ex * ex + ey * ey < bx * bx + by * by)) bon = v, bx = ex, by = ey;
                     }
@@ -3432,7 +3509,7 @@ static int refit_lines(const sset *SA, const sset *SB, const grid *gb, const int
                             for (int k = 0; k < cnt; k++) {
                                 int i = o + k;
                                 pt q = P(SA->p[i].x + gx + ex, SA->p[i].y + gy + ey);
-                                cnton += grid_nn(gb, SB->p, SB->t, cw, clsA[i], q, SA->t[i], racc, 0.6) >= 0;
+                                cnton += grid_nnb(gb, SB->p, SB->t, cw, clsA[i], SB->bar, SA->bar[i], q, SA->t[i], racc, 0.6) >= 0;
                             }
                             if (cnton > bon || (cnton == bon && ex * ex + ey * ey < bx * bx + by * by)) bon = cnton, bx = ex, by = ey;
                         }
@@ -3938,7 +4015,8 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
     if (SA.n && SB.n && lid_pairs(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, lpb, lsh, lsub, cov)) goto done;
     if (SA.n && SB.n && cut_lines(A, B, &SA, &SB, clsA, clsB, step, h, rsnap, y, &gb, cov, dropA, ordB)) goto done;
     for (int i = 0; i < SA.n; i++) {
-        snap[i] = SB.n ? grid_nn(&gb, SB.p, SB.t, clsB, clsA[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5) : -1;
+        snap[i] = SB.n ? grid_nnb(&gb, SB.p, SB.t, clsB, clsA[i], SB.bar, SA.bar[i], y[i], prot(SA.t[i], rot[i].x, rot[i].y), rsnap, 0.5)
+                       : -1;
         mt[i] = 0;
     }
     /* a line's samples are kept on B only in runs that stay on one line of B for at least a
@@ -4020,7 +4098,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                 int bj = -1;
                 for (int j = bo; j < bo + bn; j++) {
                     double d = pd2(SB.p[j], y[i]);
-                    if (d < bd && fabs(pdot(SB.t[j], ta)) >= 0.5) bd = d, bj = j;
+                    if (d < bd && !(SA.bar[i] & SB.bar[j]) && fabs(pdot(SB.t[j], ta)) >= 0.5) bd = d, bj = j;
                 }
                 if (bj >= 0) old[i] = snap[i], snap[i] = bj;
             }
@@ -4131,7 +4209,7 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
                             if (bcl) jj = ((jj % bn) + bn) % bn;
                             else if (jj < 0 || jj >= bn) continue;
                             double d = pd2(SB.p[bo + jj], pr);
-                            if (d < bd && fabs(pdot(SB.t[bo + jj], ta)) >= 0.5) bd = d, bj = bo + jj;
+                            if (d < bd && !(SA.bar[o + i] & SB.bar[bo + jj]) && fabs(pdot(SB.t[bo + jj], ta)) >= 0.5) bd = d, bj = bo + jj;
                         }
                         if (bj < 0) break;
                         snap[o + i] = bj, mt[o + i] = 1, jp = bj;
