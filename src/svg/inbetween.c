@@ -3479,6 +3479,64 @@ static int near_other(const sset *S, const int *cls, pt q, int sub, double r) {
     return 0;
 }
 
+/* B's samples that A's lines reach, as the coverage in match_geometry counts them (short gaps
+ * along a line bridged), and those in cov (the lids' and cut lines'), into cv */
+static void reached_b(const sset *SA, const sset *SB, const unsigned char *cov, const int *snap, const unsigned char *mt, unsigned char *cv) {
+    memcpy(cv, cov, (size_t)SB->n);
+    for (int i = 0; i < SA->n; i++) {
+        if (!mt[i]) continue;
+        int j = snap[i], nx = i + 1;
+        cv[j] = 1;
+        if (nx < SA->n && SA->sub[nx] == SA->sub[i] && mt[nx] && SB->sub[snap[nx]] == SB->sub[j] && SB->per[SB->sub[j]] <= 0) {
+            int a = j < snap[nx] ? j : snap[nx], b = j < snap[nx] ? snap[nx] : j;
+            if (b - a <= 4) memset(cv + a, 1, (size_t)(b - a + 1));
+        }
+    }
+}
+
+/* the end of a line of A that pairs, paired with B's sample j0 of line s, whose run on s (its
+ * samples there from the end in, gaps of two or fewer inside it bridged) can be spread out from
+ * its inner partner to B's sample jq (dj: the way from jq to j0): the run on that side of j0,
+ * spread at most twice its length, the A end running jq's way too (as the field turns it, within
+ * 60 degrees), and no other line within two steps of the end (at a junction the end is another
+ * line's to keep). Of those, the one with the most samples on s; its run's innermost sample in
+ * *in; -1 if none. Strokes only (no lid's, no cut line's) */
+static int stretch_pick(const sset *SA, const sset *SB, const int *clsA, const pt *rot, const unsigned char *lsub, const unsigned char *dropA,
+                        double step, const int *snap, const unsigned char *mt, int s, int j0, int jq, int dj, int *in) {
+    const double ct = 0.5; /* cos 60 degrees */
+    pt bw = pmul(SB->t[j0], -dj); /* B's way out to jq */
+    int be = -1, bin = -1, bn = 0;
+    for (int i = 0; i < SA->n; i++) {
+        if (!mt[i] || snap[i] != j0 || clsA[i] != 0) continue;
+        int sa = SA->sub[i], o = SA->s0[sa], cnt = SA->sn[sa], nm = 0;
+        if (cnt < 3 || SA->per[sa] > 0 || lsub[sa] || dropA[sa] || (i != o && i != o + cnt - 1)) continue;
+        for (int q = o; q < o + cnt; q++) nm += mt[q];
+        if (!line_pairs(nm, cnt) || near_other(SA, clsA, SA->p[i], sa, 2 * step)) continue;
+        /* the end's run on B's line: n samples, the innermost `k`, m samples from the end to it */
+        int d = i == o ? 1 : -1, n = 0, k = i, g = 0;
+        for (int q = i; q >= o && q < o + cnt; q += d) {
+            if (mt[q] && SB->sub[snap[q]] == s) n++, k = q, g = 0;
+            else if (mt[q] || ++g > 2) break;
+        }
+        int jr = snap[k], m = d * (k - i) + 1;
+        if (dj * (jr - j0) < 0 || m < 2 || dj * (jr - jq) + 1 > 2 * m) continue;
+        if (pdot(pmul(prot(SA->t[i], rot[i].x, rot[i].y), -d), bw) < ct) continue;
+        if (n > bn) bn = n, be = i, bin = k;
+    }
+    *in = bin;
+    return be;
+}
+
+/* the run of A's end e (its innermost sample on B's line in) spread evenly from its inner partner
+ * out to B's sample jq */
+static void stretch_apply(const sset *SA, int e, int in, int jq, int *snap, unsigned char *mt) {
+    int d = e == SA->s0[SA->sub[e]] ? 1 : -1, m = d * (in - e) + 1, jr = snap[in];
+    for (int p = 0; p < m; p++) {
+        int q = in - d * p;
+        snap[q] = jr + (int)floor((double)(jq - jr) * p / (m - 1) + 0.5), mt[q] = 1;
+    }
+}
+
 /* a line of B that goes on past the end of its partner (a lock, a fold or an edge the second key
  * draws longer, a line the tracer took further): the rest, which no line of A reaches, would come
  * in at the middle drawing as a piece of its own beside a line that stops short of it. Where the
@@ -3490,23 +3548,13 @@ static int near_other(const sset *S, const int *cls, pt q, int sub, double r) {
  * degrees), the spread stretches the run at most twice, and no other line comes within two steps
  * of the A end, of the first sample reached or of the B line's end: at a junction the end is
  * another line's to keep. The run with the most samples on B's line is taken; strokes only (no
- * lid's, no cut line's). cov: B's samples the lids and cut lines took. */
+ * lid's, no cut line's; stretch_pick). cov: B's samples the lids and cut lines took. */
 static int stretch_ends(const sset *SA, const sset *SB, const int *clsA, const int *clsB, const pt *rot, const unsigned char *lsub,
                         const unsigned char *dropA, const unsigned char *cov, double step, int *snap, unsigned char *mt) {
     const double ct = 0.5; /* cos 60 degrees */
     unsigned char *cv = malloc((size_t)SB->n + 1);
     if (!cv) return -1;
-    /* B's samples reached, as the coverage below counts them (short gaps along a line bridged) */
-    memcpy(cv, cov, (size_t)SB->n);
-    for (int i = 0; i < SA->n; i++) {
-        if (!mt[i]) continue;
-        int j = snap[i], nx = i + 1;
-        cv[j] = 1;
-        if (nx < SA->n && SA->sub[nx] == SA->sub[i] && mt[nx] && SB->sub[snap[nx]] == SB->sub[j] && SB->per[SB->sub[j]] <= 0) {
-            int a = j < snap[nx] ? j : snap[nx], b = j < snap[nx] ? snap[nx] : j;
-            if (b - a <= 4) memset(cv + a, 1, (size_t)(b - a + 1));
-        }
-    }
+    reached_b(SA, SB, cov, snap, mt, cv);
     for (int s = 0; s < SB->nsub; s++) {
         int q0 = SB->s0[s], q1 = q0 + SB->sn[s] - 1;
         if (SB->sn[s] < 6 || SB->per[s] > 0) continue;
@@ -3519,34 +3567,62 @@ static int stretch_ends(const sset *SA, const sset *SB, const int *clsA, const i
             for (int j = jq; ok && j != j0 + dj; j += dj) ok = clsB[j] == 0;
             for (int j = j0; ok && dj * (j - jq) >= 3; j -= dj) ok = pdot(SB->t[j], SB->t[j - 3 * dj]) >= ct;
             if (!ok || near_other(SB, clsB, SB->p[j0], s, 2 * step) || near_other(SB, clsB, SB->p[jq], s, 2 * step)) continue;
-            pt bw = pmul(SB->t[j0], -dj); /* B's way out to its end */
-            int be = -1, bin = -1, bn = 0;
-            for (int i = 0; i < SA->n; i++) {
-                if (!mt[i] || snap[i] != j0 || clsA[i] != 0) continue;
-                int sa = SA->sub[i], o = SA->s0[sa], cnt = SA->sn[sa], nm = 0;
-                if (cnt < 3 || SA->per[sa] > 0 || lsub[sa] || dropA[sa] || (i != o && i != o + cnt - 1)) continue;
-                for (int q = o; q < o + cnt; q++) nm += mt[q];
-                if (!line_pairs(nm, cnt) || near_other(SA, clsA, SA->p[i], sa, 2 * step)) continue;
-                /* the end's run on B's line: n samples, the innermost `in`, m samples from the end
-                 * to it */
-                int d = i == o ? 1 : -1, n = 0, in = i, g = 0;
-                for (int q = i; q >= o && q < o + cnt; q += d) {
-                    if (mt[q] && SB->sub[snap[q]] == s) n++, in = q, g = 0;
-                    else if (mt[q] || ++g > 2) break;
-                }
-                int jr = snap[in], m = d * (in - i) + 1;
-                if (dj * (jr - j0) < 0 || m < 2 || dj * (jr - jq) + 1 > 2 * m) continue;
-                if (pdot(pmul(prot(SA->t[i], rot[i].x, rot[i].y), -d), bw) < ct) continue;
-                if (n > bn) bn = n, be = i, bin = in;
-            }
+            int in, be = stretch_pick(SA, SB, clsA, rot, lsub, dropA, step, snap, mt, s, j0, jq, dj, &in);
             if (be < 0) continue;
-            int d = be == SA->s0[SA->sub[be]] ? 1 : -1, m = d * (bin - be) + 1, jr = snap[bin];
-            for (int p = 0; p < m; p++) {
-                int q = bin - d * p;
-                snap[q] = jr + (int)floor((double)(jq - jr) * p / (m - 1) + 0.5), mt[q] = 1;
-            }
+            stretch_apply(SA, be, in, jq, snap, mt);
             /* reached now, for the line's other end */
             for (int j = jq; j != j0; j += dj) cv[j] = 1;
+        }
+    }
+    free(cv);
+    return 0;
+}
+
+/* a stretch inside a line of B that no line reaches, between two samples that are (a contour the
+ * first key draws in dashes and the second whole, a pencil line the tracer broke in one key): it
+ * came in at the middle drawing as a piece of its own, in a gap that held still until then. Where
+ * it is two samples or more and goes the line's way (no turn of more than 60 degrees within three
+ * samples), and the ends of lines of A paired with the samples reached on either side of it can
+ * be spread into it (stretch_pick), each end's run is spread out to the stretch's middle, as
+ * stretch_ends spreads one out to a line's end: the dashes draw out along the line to meet, the
+ * gap closing by its share of the way. Where one side only has such an end, its run is spread over
+ * the whole stretch, or to the middle if it may not stretch so far. Open lines of B only, strokes
+ * only. cov: B's samples the lids and cut lines took. */
+static int stretch_gaps(const sset *SA, const sset *SB, const int *clsA, const int *clsB, const pt *rot, const unsigned char *lsub,
+                        const unsigned char *dropA, const unsigned char *cov, double step, int *snap, unsigned char *mt) {
+    const double ct = 0.5; /* cos 60 degrees */
+    unsigned char *cv = malloc((size_t)SB->n + 1);
+    if (!cv) return -1;
+    reached_b(SA, SB, cov, snap, mt, cv);
+    for (int s = 0; s < SB->nsub; s++) {
+        int q0 = SB->s0[s], q1 = q0 + SB->sn[s] - 1;
+        if (SB->sn[s] < 6 || SB->per[s] > 0) continue;
+        for (int j = q0 + 1; j < q1; j++) {
+            if (cv[j] || !cv[j - 1]) continue;
+            /* the stretch: ja + 1 to jb - 1, ja and jb reached */
+            int ja = j - 1, jb = j;
+            while (jb <= q1 && !cv[jb]) jb++;
+            if (jb > q1) break; /* it runs to the line's end: stretch_ends' */
+            int g = jb - ja - 1, ok = g >= 2;
+            j = jb;
+            for (int q = ja + 1; ok && q < jb; q++) ok = clsB[q] == 0;
+            for (int q = ja + 3; ok && q <= jb; q++) ok = pdot(SB->t[q], SB->t[q - 3]) >= ct;
+            if (!ok) continue;
+            int jm = ja + (g + 1) / 2, ia, ib, i1;
+            int ea = stretch_pick(SA, SB, clsA, rot, lsub, dropA, step, snap, mt, s, ja, jm, -1, &ia);
+            int eb = stretch_pick(SA, SB, clsA, rot, lsub, dropA, step, snap, mt, s, jb, jm + 1, 1, &ib);
+            if (ea >= 0 && eb >= 0) {
+                stretch_apply(SA, ea, ia, jm, snap, mt);
+                stretch_apply(SA, eb, ib, jm + 1, snap, mt);
+            } else if (ea >= 0) {
+                int e1 = stretch_pick(SA, SB, clsA, rot, lsub, dropA, step, snap, mt, s, ja, jb - 1, -1, &i1);
+                if (e1 >= 0) stretch_apply(SA, e1, i1, jb - 1, snap, mt);
+                else stretch_apply(SA, ea, ia, jm, snap, mt);
+            } else if (eb >= 0) {
+                int e1 = stretch_pick(SA, SB, clsA, rot, lsub, dropA, step, snap, mt, s, jb, ja + 1, 1, &i1);
+                if (e1 >= 0) stretch_apply(SA, e1, i1, ja + 1, snap, mt);
+                else stretch_apply(SA, eb, ib, jm + 1, snap, mt);
+            }
         }
     }
     free(cv);
@@ -3940,6 +4016,9 @@ static int match_geometry(const drawing *A, const drawing *B, const unsigned cha
         for (int k = 0; k < cnt; k++) nm += mt[o + k];
         if (nm && !line_pairs(nm, cnt)) memset(mt + o, 0, (size_t)cnt);
     }
+    /* a stretch inside a line of B that no line reaches, between two that are: the ends on either
+     * side drawn out along it to meet (stretch_gaps) */
+    if (stretch_gaps(&SA, &SB, clsA, clsB, rot, lsub, dropA, cov, step, snap, mt)) goto done;
     /* B's samples that A's lines reach (with short gaps along a line bridged) */
     for (int i = 0; i < SA.n; i++) {
         if (!mt[i]) continue;

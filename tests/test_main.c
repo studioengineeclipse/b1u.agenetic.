@@ -4150,6 +4150,27 @@ static int ib_box_lines(const char *svg, size_t n, const double *b, double *xy, 
     return k;
 }
 
+/* the y extents of the stroked lines of an SVG text wholly in the box b (x0, y0, x1, y1), the
+ * first max of them in lo and hi; returns how many lines there are */
+static int ib_box_spans(const char *svg, size_t n, const double *b, double *lo, double *hi, int max) {
+    char err[256];
+    int ns = 0, k = 0;
+    b1u_svg *s = b1u_svg_parse(svg, n, err, sizeof err);
+    if (!s) return 0;
+    b1u_svg_shape *sh = b1u_svg_shapes(s, &ns);
+    for (int i = 0; i < ns; i++) {
+        double bx[6];
+        if (!sh[i].stroke) continue;
+        ib_extent(&sh[i], bx, 0, 0);
+        if (bx[0] < b[0] || bx[2] > b[2] || bx[1] < b[1] || bx[3] > b[3]) continue;
+        if (k < max) lo[k] = bx[1], hi[k] = bx[3];
+        k++;
+    }
+    b1u_svg_shapes_free(sh, ns);
+    b1u_svg_free(s);
+    return k;
+}
+
 /* the left eye's stroked lines in an SVG text (the lines wholly in its box) */
 static int ib_eye_lines(const char *svg, size_t n, double *xy, int max, double *len) {
     static const double box[4] = {120, 115, 190, 170};
@@ -4329,6 +4350,21 @@ static char *ib_long_key(int second, double gap, double dx, double extra) {
     double still[] = {300 - gap, 130, 300 - gap, 200}, line[] = {300, 140, 300, 180};
     if (second) line[0] += dx, line[2] += dx, line[3] += extra;
     ib_poly(o, cap, &L, still, 2, 0, ink), ib_poly(o, cap, &L, line, 2, 0, ink);
+    snprintf(o + L, cap - L, "</svg>\n");
+    return o;
+}
+
+/* a drawing that holds still (ib_still_head) with a line at x 300 from y 130 to 200 on its right:
+ * the first key draws it as two dashes with a gap `gap` long round y 165 between them (a pencil
+ * line the tracer broke, a contour drawn in strokes), the second whole, dx to the right */
+static char *ib_dash_key(int second, double gap, double dx) {
+    size_t cap = 64000, L = 0;
+    char *o = malloc(cap);
+    const char *ink = "fill=\"none\" stroke=\"#202020\" stroke-width=\"2\"";
+    ib_still_head(o, cap, &L, ink);
+    double whole[] = {300 + dx, 130, 300 + dx, 200}, up[] = {300, 130, 300, 165 - gap / 2}, down[] = {300, 165 + gap / 2, 300, 200};
+    if (second) ib_poly(o, cap, &L, whole, 2, 0, ink);
+    else ib_poly(o, cap, &L, up, 2, 0, ink), ib_poly(o, cap, &L, down, 2, 0, ink);
     snprintf(o + L, cap - L, "</svg>\n");
     return o;
 }
@@ -5466,6 +5502,39 @@ static void test_inbetween(void) {
             }
             CHECK(st.paired == 12 && st.vanishing == 0 && st.appearing == 0,
                   "and the longer line pairs whole (%.0f longer): %d lines paired, %d only in the first key, %d only in the second", lk[k][2], st.paired,
+                  st.vanishing, st.appearing);
+            free(ka), free(kb);
+        }
+    }
+    /* a line the second key draws whole and the first as two dashes: the stretch between the
+     * dashes' partners, which no line reached, came in at the middle drawing as a piece of its own
+     * (the dashes holding still until then). The dashes' ends now draw out along the line to meet,
+     * the gap closing by its share of the way: two pieces, nothing coming in */
+    {
+        static const double dk[2][2] = {{14, 0}, {20, 2}};
+        static const float du[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.match = B1U_IB_MATCH_SHAPE;
+        so.ease = B1U_IB_EVEN;
+        for (int k = 0; k < 2; k++) {
+            char *ka = ib_dash_key(0, dk[k][0], dk[k][1]), *kb = ib_dash_key(1, dk[k][0], dk[k][1]);
+            for (int c = 0; c < 3; c++) {
+                char *mid = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &so, du[c], &len, &st, err, sizeof err);
+                double at = 300 + du[c] * dk[k][1], box[4] = {at - 4, 125, at + 4, 205}, lo[4] = {0}, hi[4] = {0};
+                double share = (1 - du[c]) * dk[k][0], top = 0, bot = 0;
+                int np = mid ? ib_box_spans(mid, len, box, lo, hi, 4) : 0;
+                for (int i = 0; i < np && i < 4; i++) {
+                    if (lo[i] < 140) top = hi[i];
+                    if (hi[i] > 190) bot = lo[i];
+                }
+                CHECK(mid && np == 2 && top > 0 && bot > 0 && fabs(bot - top - share) < 0.75,
+                      "a line two dashes in the first key (a gap %.0f long), whole in the second, at u = %.2f: %d pieces, the gap from y %.2f to %.2f "
+                      "(%.2f long, its share: %.2f)",
+                      dk[k][0], du[c], np, top, bot, bot - top, share);
+                free(mid);
+            }
+            CHECK(st.paired == 12 && st.vanishing == 0 && st.appearing == 0,
+                  "and both dashes pair, nothing else (a gap %.0f long): %d lines paired, %d only in the first key, %d only in the second", dk[k][0], st.paired,
                   st.vanishing, st.appearing);
             free(ka), free(kb);
         }

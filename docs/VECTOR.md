@@ -762,6 +762,42 @@ to 7,355 px two thirds of the way, the five triplets together: 1,741, 1,929, 1,9
 801 px to 1,703, 1,874, 1,822, 1,165 and 791); lines only the first key has are as they were
 (2,475 px a third of the way).
 
+**Gaps between dashes.** One key can draw a line in dashes where the other draws it whole: a
+pencil line drawn lightly, which the tracer breaks, or a contour drawn in strokes. Key 1 draws
+the back of the head so, key 3 draws it whole. Each dash pairs with its part of the whole line,
+and the stretches of it between the dashes' partners, which no line reached, came in at the
+middle drawing as pieces of their own. Until then the gaps held still, and then shut all at
+once.
+
+Now, where such a stretch inside an open stroke of the other key is two samples or more and
+goes the line's way (no turn of more than 60° within three samples), the ends on either side of
+it draw out along the line to meet, as a line drawn longer in one key does (above). The two
+runs ending at it are each spread out to its middle, and the gap closes by its share of the
+way. The same rules as above choose the ends (one that pairs, that runs the stretch's way, a run
+stretched no more than twice, no other line near the end). Where only one side has such an
+end, its run is spread over the whole stretch, or to the middle where it may not stretch so far.
+This runs after the lines that would vanish are fitted again, when the most lines are paired.
+Run earlier, with the stretching of line ends, it took 75 px off the switch below, not 125.
+
+On the reference clip 22 gaps close so (12, 8, 1, 0 and 1 on the five triplets): 9 along the
+back and the top of the head (1 to 3, 2 to 4), 6 along the shoulders, and the rest in the hair,
+by the ear and on the collar. On the five triplets (on twos):
+
+| | before | after |
+|---|---|---|
+| middle drawing against the animator's, F at 2 px | .515, .583, .684, .614, .867 | .516, .582, .684, .614, .867 |
+| line ends poking 1.5 or more through a line | 11, 12, 19, 9, 4 (55) | 9, 12, 19, 9, 4 (53) |
+| line ends touching a line | 612 | 610 |
+| places where a line turns back more than 120° within 2 px | 193 | 193 |
+| ink that changes at the middle drawing (switch) | 2,130, 2,622, 2,285, 1,532, 1,098 (9,667 px) | 2,030, 2,602, 2,285, 1,532, 1,093 (9,542 px) |
+
+Lines only the second key has are 117 px shorter two thirds of the way (7,184 to 7,067 px:
+1,617, 1,857, 1,766, 1,153 and 791 to 1,526, 1,837, 1,766, 1,153 and 785); lines only the
+first key has are as they were. Between each pair of keys on ones, the switch is 7,540 to
+7,379 px, and ends poke through a line 51 times, not 49: a junction that poked by 1.5 px in two
+drawings does so in two more (05-06), and a line that comes in at the middle drawing pokes 1.8
+px past another (06-07).
+
 **Tone.** A pencil key's shading is traced as tone: filled shapes with no line, drawn under
 the lines. The tracer cuts it into flat patches that differ from key to key. A patch in one
 key is two in the next, or merged with its neighbour, or a little larger. Paired patch by
@@ -1031,6 +1067,14 @@ middle drawing of the blink (keys 3 to 5) is gone with it. The scores barely mov
   in beside it, and all 12 lines pair. Before, its end held at the first key's (y 180), or
   lagged 1.3 to 3.8 behind its share with the line moving, and the rest came in at the middle
   drawing as a line only in the second key.
+- The same drawing with a line 70 long on its right that the first key draws as two dashes,
+  a gap 14 long between them (or 20 long, the second key drawing the line whole 2 to the
+  right), on even spacing with the lines paired by shape: a quarter, half and three quarters
+  of the way the line is two pieces, the gap between them 0.18, 0.36 and 0.54 longer than its
+  share of the first key's gap (the two ends meet a sample spacing apart in the second key),
+  and all 12 lines pair, none in one key only. Before, the gap stayed near the first key's (13.7
+  to 13.1 long, or 19.1 to 17.3), and the stretch between came in at the middle drawing as a
+  line only in the second key.
 - Tone between two keys whose lines move 20 right, with tone under them that differs as
   traced keys' does: a patch the second key has cut in two (in two greys) and grown 2
   taller, a small patch only the first key has and one only the second has, and a thin
@@ -1671,6 +1715,9 @@ job's JSON.
     on the line in each drawing of that half, and is the second key's alone;
   - a loop that moves down a line spacing and more, past a stroke only the second key draws
     near where it was: it pairs, and is half way down at the middle drawing (within 2);
+  - a line the first key draws as two dashes and the second whole: two pieces in each
+    drawing, the gap between them its share of the first key's (within 0.75), nothing coming
+    in;
   - tone under moving lines, in-betweened as areas: it rides the drawing, its area goes
     evenly from one key's to the other's, a patch only one key has shrinks or grows
     evenly, a thin strip far from other tone never goes at once, each end is its key's
