@@ -694,14 +694,17 @@ static int pair_subpaths(track *t, const subp *a, const subp *b, double step) {
  * when it is not known; 0: no matter. l is to the left of the way the samples run, r to the right. */
 typedef struct {
     unsigned char l, r;
+    unsigned char ink; /* and its ink: 1 dark, 2 light, both bits in between */
 } sides;
 
-enum { SIDE_SOLID = 128, SIDE_ANY = 255 };
+enum { SIDE_SOLID = 128, SIDE_ANY = 255, INK_ANY = 3 };
+static const sides SIDES_ANY = {SIDE_ANY, SIDE_ANY, INK_ANY};
 
 /* whether two samples can be of one line, by their sides: on one side at least it looks the same (what a
  * line borders on changes as things move, but not on both sides at once; the two edges of an arm have
- * their skin on the other side). with: the two run the same way */
-static int sides_go(sides a, sides b, int with) { return with ? (a.l & b.l) | (a.r & b.r) : (a.l & b.r) | (a.r & b.l); }
+ * their skin on the other side); and by their ink (a wall's pale lines are no figure's outlines). with: the two
+ * run the same way */
+static int sides_go(sides a, sides b, int with) { return (a.ink & b.ink) && (with ? (a.l & b.l) | (a.r & b.r) : (a.l & b.r) | (a.r & b.l)); }
 
 /* samples every `step` units along a drawing's subpaths, with unit tangents */
 typedef struct {
@@ -719,7 +722,7 @@ typedef struct {
     double box[4]; /* the frame: left, top, right, bottom */
 } sset;
 
-static sides side_at(const sset *S, int i) { return S->sd ? S->sd[i] : (sides){SIDE_ANY, SIDE_ANY}; }
+static sides side_at(const sset *S, int i) { return S->sd ? S->sd[i] : SIDES_ANY; }
 
 static void sset_free(sset *s) {
     free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per), free(s->bar), free(s->sd);
@@ -853,7 +856,7 @@ static int grid_nnb(const grid *g, const pt *p, const pt *tan, const int *cls, i
 }
 
 static int grid_nn(const grid *g, const pt *p, const pt *tan, const int *cls, int c, pt q, pt t, double maxr, double mincos) {
-    return grid_nnb(g, p, tan, cls, c, NULL, 0, NULL, (sides){SIDE_ANY, SIDE_ANY}, q, t, maxr, mincos);
+    return grid_nnb(g, p, tan, cls, c, NULL, 0, NULL, SIDES_ANY, q, t, maxr, mincos);
 }
 
 /* the same of O's samples (g over them) for sample i of S, at q and running t: one that its sides go with */
@@ -1710,15 +1713,20 @@ static int jt_way(pt t, const pt *way) {
 typedef struct {
     unsigned char *map;
     int slot[9]; /* where in map the colours' maps are, a bit's each, and last every line's; -1: none */
+    int inks;    /* 2: each twice, the dark lines' and the pale ones' */
 } jmaps;
 
-static int jmaps_build(jmaps *M, const jside *b, const unsigned char *taken, const jset *J, const pt *way, double x0, double y0, int W, int H) {
+static int jmaps_build(jmaps *M, const jside *a, const jside *b, const unsigned char *taken, const jset *J, const pt *way, double x0, double y0, int W, int H) {
     const sides *sd = b->S->sd;
-    int nb = b->S->n, rr = (int)ceil(J->cut / J->step), wide = 2 * rr + 1, used = 0, k = 0;
+    int nb = b->S->n, rr = (int)ceil(J->cut / J->step), wide = 2 * rr + 1, used = 0, k = 0, some = 0;
     size_t cells = (size_t)W * H;
+    for (int j = 0; j < nb; j++) some |= sd[j].ink != INK_ANY ? sd[j].ink : 0;
+    for (int i = 0; i < a->S->n; i++) some |= a->S->sd[i].ink != INK_ANY ? a->S->sd[i].ink : 0;
+    M->inks = some == 3 ? 2 : 1;
     for (int j = 0; j < nb; j++) used |= (sd[j].l != SIDE_ANY ? sd[j].l : 0) | (sd[j].r != SIDE_ANY ? sd[j].r : 0);
     for (int c = 0; c < 9; c++) M->slot[c] = c == 8 || (used >> c & 1) ? k++ : -1;
     unsigned char *spot = malloc((size_t)wide * wide);
+    k *= M->inks;
     M->map = malloc(cells * 2 * JT_WAYS * (size_t)k);
     if (!M->map || !spot) {
         free(spot);
@@ -1740,11 +1748,14 @@ static int jmaps_build(jmaps *M, const jside *b, const unsigned char *taken, con
             int on = along > 0 ? sd[j].l : sd[j].r;
             for (int c = 0; c < 9 && on; c++) {
                 if (M->slot[c] < 0 || (c < 8 && !(on >> c & 1))) continue;
-                unsigned char *m = M->map + ((size_t)M->slot[c] * 2 * JT_WAYS + (size_t)q) * cells + (size_t)(cy - rr) * W + (cx - rr);
-                for (int y = 0; y < wide; y++, m += W) {
-                    const unsigned char *restrict from = spot + y * wide;
-                    unsigned char *restrict to = m;
-                    for (int x = 0; x < wide; x++) to[x] = from[x] < to[x] ? from[x] : to[x];
+                for (int e = 0; e < M->inks; e++) {
+                    if (M->inks == 2 && !(sd[j].ink >> e & 1)) continue;
+                    unsigned char *m = M->map + (((size_t)M->slot[c] * M->inks + (size_t)e) * 2 * JT_WAYS + (size_t)q) * cells + (size_t)(cy - rr) * W + (cx - rr);
+                    for (int y = 0; y < wide; y++, m += W) {
+                        const unsigned char *restrict from = spot + y * wide;
+                        unsigned char *restrict to = m;
+                        for (int x = 0; x < wide; x++) to[x] = from[x] < to[x] ? from[x] : to[x];
+                    }
                 }
             }
         }
@@ -1761,8 +1772,8 @@ static int jmaps_for(const jmaps *M, sides s, pt t, const pt *way, size_t cells,
     for (int e = 0; e < 2; e++) {
         int on = e ? s.r : s.l, w = e ? (q + JT_WAYS) % (2 * JT_WAYS) : q;
         for (int c = 0; c < 9; c++)
-            if (M->slot[c] >= 0 && (on == SIDE_ANY ? c == 8 : c < 8 && (on >> c & 1)))
-                m[n++] = M->map + ((size_t)M->slot[c] * 2 * JT_WAYS + (size_t)w) * cells;
+            for (int k = 0; k < M->inks && M->slot[c] >= 0 && (on == SIDE_ANY ? c == 8 : c < 8 && (on >> c & 1)); k++)
+                if (M->inks == 1 || (s.ink >> k & 1)) m[n++] = M->map + (((size_t)M->slot[c] * M->inks + (size_t)k) * 2 * JT_WAYS + (size_t)w) * cells;
     }
     return n;
 }
@@ -1786,7 +1797,7 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
     for (size_t i = 0; !ink && i < cells * JT_WAYS * 2; i++) map[i] = c2;
     pt way[JT_WAYS];
     for (int q = 0; q < JT_WAYS; q++) ib_sincos((q + 0.5) * (IB_PI / JT_WAYS), &way[q].y, &way[q].x);
-    if (ink && jmaps_build(&M, b, taken, J, way, x0, y0, W, H)) {
+    if (ink && jmaps_build(&M, a, b, taken, J, way, x0, y0, W, H)) {
         free(M.map);
         return -1;
     }
@@ -1810,7 +1821,7 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
         for (int i = 0; i < JT_L; i++) u[i] = 0;
         for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) {
             size_t set = a->cls[i] ? JT_WAYS : 0;
-            const unsigned char *in[18];
+            const unsigned char *in[36];
             const float *m = ink ? NULL : map + (jt_way(a->t[i], way) + set) * cells;
             int xs[JT_NL], ni = ink ? jmaps_for(&M, a->S->sd[i], a->t[i], way, cells, in) : 0;
             for (int x = 0; x < JT_NL; x++) xs[x] = (int)((a->p[i].x + (x - JT_R) * J->st - x0) / step);
@@ -2141,6 +2152,31 @@ static void jside_costs(const jside *a, const int *lab, const int *reg, const js
     }
 }
 
+/* whether sample i of a leads to a line of b's that leads back, to within two line spacings along the line
+ * i is of, or within 0.7 on another (drawn in pieces in the one key and not in the other); to: b's
+ * sample it leads to, or -1 */
+static int jside_back(const jside *a, const jside *b, int i, const jset *J, int *to) {
+    int j = *to = jside_near(&b->g, b->p, b->t, b, a, i, padd(a->p[i], a->mv[i]), a->tv[i], J->cut);
+    int o = j < 0 ? -1 : jside_near(&a->g, a->p, a->t, a, b, j, padd(b->p[j], b->mv[j]), b->tv[j], J->cut);
+    if (o < 0) return 0;
+    double lim = (a->S->sub[o] == a->S->sub[i] ? 2 : 0.7) * J->h;
+    return pd2(a->p[o], a->p[i]) <= lim * lim;
+}
+
+/* and in keys in ink, what those of a's samples cost that lead to a line of b's that does not lead back: it is
+ * another line's, and they have none (of a row of hair lines that swings by more than they are apart, all but the
+ * last lie as well on the next one's place as on their own, and the last on one the next has taken). For their
+ * piece's region (ra) or, where they go the same way by both answers, that of what they lead to (rb). */
+static void jside_astray(const jside *a, const jside *b, const int *ra, const int *rb, const jset *J, double *cost) {
+    for (int k = 0; k < a->npc; k++)
+        for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) {
+            int j, r = ra[k];
+            if (jside_back(a, b, i, J, &j) || j < 0) continue;
+            if (r < 0 && b->pid[j] >= 0) r = rb[b->pid[j]];
+            if (r >= 0) cost[r] += (a->cls[i] ? 0.5 : 1) * fmax(J->cut * J->cut - pd2(padd(a->p[i], a->mv[i]), b->p[j]), 0);
+        }
+}
+
 /* the pieces of b that a's pieces lead to are of one region with them (those that differ, up[] >= 0;
  * b's come after a's) */
 static void jt_leads(const jside *a, const jside *b, const jset *J, int *up, int oa, int ob) {
@@ -2201,6 +2237,7 @@ static int joint_choose(jside *a, jside *b, const jset *J) {
         jside_moves(a, J), jside_moves(b, J);
         if (jside_loosen(a, b, J) || jside_loosen(b, a, J)) goto done;
         jside_costs(a, l, reg, J, cost + s * n), jside_costs(b, l + na, reg + na, J, cost + s * n);
+        if (a->S->sd) jside_astray(a, b, reg, reg + na, J, cost + s * n), jside_astray(b, a, reg + na, reg, J, cost + s * n);
     }
     for (int k = 0; k < n; k++) (k < na ? a->lab : b->lab)[k < na ? k : k - na] = reg[k] >= 0 && cost[reg[k]] < cost[n + reg[k]] ? l0[k] : l1[k];
     jside_moves(a, J), jside_moves(b, J);
@@ -2212,18 +2249,11 @@ done:
 }
 
 /* which of a's pieces have a partner: at least half of the samples lead to a line of b's that
- * leads back, to within two line spacings along the line they are of, or within 0.7 on another
- * (drawn in pieces in the one key and not in the other) */
+ * leads back (jside_back) */
 static void jside_partners(jside *a, const jside *b, const jset *J) {
     for (int k = 0; k < a->npc; k++) {
-        int m = 0;
-        for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) {
-            int j = jside_near(&b->g, b->p, b->t, b, a, i, padd(a->p[i], a->mv[i]), a->tv[i], J->cut);
-            int o = j < 0 ? -1 : jside_near(&a->g, a->p, a->t, a, b, j, padd(b->p[j], b->mv[j]), b->tv[j], J->cut);
-            if (o < 0) continue;
-            double lim = (a->S->sub[o] == a->S->sub[i] ? 2 : 0.7) * J->h;
-            m += pd2(a->p[o], a->p[i]) <= lim * lim;
-        }
+        int m = 0, j;
+        for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) m += jside_back(a, b, i, J, &j);
         a->two[k] = 2 * m >= a->pn[k];
     }
 }
@@ -6725,7 +6755,7 @@ static int sides_build(const ground *gr, sset *SA, sset *SB) {
     int na = SA->n, n = na + SB->n, np = 0, rc = -1;
     float *col = malloc(sizeof(float) * 6 * (size_t)(n + 1));
     unsigned char *known = malloc(2 * (size_t)(n + 1));
-    double pal[FEW][3], hit[2][FEW + 1] = {{0}}, tot[2] = {0, 0}, both = 0;
+    double pal[FEW][3], hit[2][FEW + 1] = {{0}}, tot[2] = {0, 0}, both = 0, pale[2] = {0, 0}, lines[2] = {0, 0};
     if (!col || !known) goto done;
     for (int i = 0; i < n; i++) {
         const sset *S = i < na ? SA : SB;
@@ -6748,10 +6778,14 @@ static int sides_build(const ground *gr, sset *SA, sset *SB) {
             }
             if (d->kind[d->sp[S->sub[i]].shape] == K_SOLID) {
                 int l = m[0] == SIDE_SOLID, r = m[1] == SIDE_SOLID;
-                S->sd[i] = l == r ? (sides){SIDE_ANY, SIDE_ANY} : (sides){(unsigned char)(l ? SIDE_SOLID : 0), (unsigned char)(r ? SIDE_SOLID : 0)};
+                S->sd[i] = l == r ? SIDES_ANY : (sides){(unsigned char)(l ? SIDE_SOLID : 0), (unsigned char)(r ? SIDE_SOLID : 0), INK_ANY};
                 continue;
             }
-            S->sd[i] = (sides){(unsigned char)m[0], (unsigned char)m[1]};
+            const b1u_svg_shape *sh = &d->sh[d->sp[S->sub[i]].shape];
+            const float *k4 = sh->stroke ? sh->stroke_rgba : sh->fill_rgba;
+            double light = 0.299 * k4[0] + 0.587 * k4[1] + 0.114 * k4[2];
+            S->sd[i] = (sides){(unsigned char)m[0], (unsigned char)m[1], light <= 0.16 ? 1 : light >= 0.31 ? 2 : INK_ANY};
+            pale[key] += S->sd[i].ink == 2, lines[key]++;
             for (int e = 0; e < 2; e++) {
                 int k = 0;
                 while (k < np && !(m[e] >> k & 1)) k++;
@@ -6761,6 +6795,10 @@ static int sides_build(const ground *gr, sset *SA, sset *SB) {
     }
     for (int z = 0; z <= FEW && tot[0] > 0 && tot[1] > 0; z++) both += fmin(hit[0][z] / tot[0], hit[1][z] / tot[1]);
     if (both < 0.5) free(SA->sd), free(SB->sd), SA->sd = SB->sd = NULL;
+    /* (and nor does the ink where few lines are pale, those being dark ones drawn thin, or the lines of one key are much
+     * paler than the other's) */
+    else if (!(pale[0] >= 0.08 * lines[0] && pale[1] >= 0.08 * lines[1] && lines[0] > 0 && lines[1] > 0 && fabs(pale[0] / lines[0] - pale[1] / lines[1]) <= 0.35))
+        for (int i = 0; i < n; i++) (i < na ? &SA->sd[i] : &SB->sd[i - na])->ink = INK_ANY;
     rc = 0;
 done:
     free(col), free(known);
@@ -11371,6 +11409,62 @@ static void regions_label(const regions *R, int ns, int nl, double some, double 
     }
 }
 
+static int cmp_side3(const void *x, const void *y) {
+    const int *p = x, *q = y;
+    return p[0] != q[0] ? (p[0] < q[0] ? -1 : 1) : p[1] != q[1] ? (p[1] < q[1] ? -1 : 1) : p[2] - q[2];
+}
+
+/* What lies behind goes as one (z), and a line between two things of it with it. One that does not, so many samples or more,
+ * is the outline of one of the two, and that is in front: a sheet of hair that swings out over the sky, though most of what
+ * is round it holds still. The one that has the more such lines round it for all that does go with what lies behind, round it
+ * and on it; and a tenth of that at least, or it is a line or two paired wrongly. A line with one colour on both sides is most
+ * often drawn on a thing, and no outline. (A thing is all the regions with no line between them: a sky is many bands of
+ * colour, a sheet of hair its light and shade.) */
+static int outlines_go(const regions *R, int ns, int z, int some, signed char *lab) {
+    typedef struct {
+        int a, b, is;
+    } side;
+    int *up = malloc(sizeof(int) * 2 * (size_t)(ns + 1)), *off = up ? up + ns + 1 : NULL, n = 0;
+    side *q = malloc(sizeof(side) * (size_t)(R->n + 1));
+    double *on = malloc(sizeof(double) * (size_t)(ns + 1));
+    if (!up || !q || !on) {
+        free(up), free(q), free(on);
+        return -1;
+    }
+    for (int s = 0; s <= ns; s++) up[s] = s;
+    for (int i = 0; i < R->n; i++) {
+        const border *b = &R->b[i];
+        if (b->a == b->b || lab[b->a] != z || lab[b->b] != z) continue;
+        q[n++] = (side){b->a < b->b ? b->a : b->b, b->a < b->b ? b->b : b->a, b->is == AT_EDGE};
+    }
+    if (n) qsort(q, (size_t)n, sizeof(side), cmp_side3);
+    for (int i = 0, e; i < n; i = e) {
+        int edge = 0;
+        for (e = i; e < n && q[e].a == q[i].a && q[e].b == q[i].b; e++) edge += q[e].is;
+        if (edge >= 4 && 3 * edge >= 2 * (e - i)) jt_join(up, q[i].a, q[i].b);
+    }
+    for (;;) {
+        double most = 0;
+        int in = -1;
+        for (int s = 0; s <= ns; s++) off[s] = 0, on[s] = 0;
+        for (int i = 0; i < R->n; i++) {
+            const border *b = &R->b[i];
+            int x = jt_root(up, b->a), y = jt_root(up, b->b);
+            if (b->is == AT_ALONE) continue;
+            on[x] += fmaxf(b->e[z], 0), on[y] += x == y ? 0 : fmaxf(b->e[z], 0);
+            if (x != y && R->of[b->a] != R->of[b->b] && b->is == AT_LINE && lab[b->a] == z && lab[b->b] == z && b->e[z] < 0.25f) off[x]++, off[y]++;
+        }
+        for (int s = 0; s < ns; s++)
+            if (off[s] >= some && 9 * off[s] >= on[s] && off[s] / (on[s] + 2 * some) > most) most = off[s] / (on[s] + 2 * some), in = s;
+        if (in < 0) break;
+        if (getenv("B1U_IB_LID")) fprintf(stderr, "ib: region %d is in front: %d border samples do not go with what lies behind, %.0f do\n", in, off[in], on[in]);
+        for (int s = 0; s < ns; s++)
+            if (lab[s] == z && jt_root(up, s) == in) lab[s] = OWN;
+    }
+    free(up), free(q), free(on);
+    return 0;
+}
+
 /* the lines a skin's outline or a region lies on, that have what lies behind on both sides: a line is one of them when most of it has.
  * One at the frame's edge has nothing on the other side */
 static int sides_behind(const gap *g, int key, pt p, pt t, double w) {
@@ -11526,6 +11620,8 @@ static int regions_behind(gap *g, const edgepts *E, float *const *ev, double pal
     }
     if (g->back) { /* the fills in their new order; the lines; the points */
         const int z = g->back - 1;
+        for (int key = 0; key < 2; key++)
+            if (outlines_go(&R[key], (key ? g->B : g->A)->nsh, z, (int)ceil(2 * g->h / g->step), g->rl[key])) goto done;
         if (!(g->bl = calloc((size_t)g->tv.n + 1, 1)) || over_front(g, 0, z) || over_front(g, 1, z)) goto done;
         for (int key = 0; key < 2; key++) {
             skin **f = malloc(sizeof(skin *) * (size_t)(g->nfills[key] + 1));
