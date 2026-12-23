@@ -10146,6 +10146,15 @@ static double gap_u(double tau, int first, int last, int slow_out, int slow_in, 
     return 1 + ovs * (1 - spacing((tau - a1) / (1 - a1), 1, 1, p));
 }
 
+/* u of the drawing on frame f, from key k to the next: by the key's own timing chart, or by the ease */
+static double place_of(const b1u_ib_key *keys, int n, int k, int f, int on, const b1u_ib_opts *o) {
+    int f0 = keys[k].frame, f1 = keys[k + 1].frame, i = (f - f0) / on - 1;
+    if (keys[k].chart && i >= 0 && i < keys[k].charted) return (double)keys[k].chart[i];
+    int so = !keys[k].breakdown && (o->ease == B1U_IB_SLOW_OUT || o->ease == B1U_IB_SLOW_BOTH);
+    int si = !keys[k + 1].breakdown && (o->ease == B1U_IB_SLOW_IN || o->ease == B1U_IB_SLOW_BOTH);
+    return gap_u((double)(f - f0) / (f1 - f0), k == 0, k + 2 == n, so, si, o->ease_power > 0 ? o->ease_power : 1, o->anticipation, o->overshoot);
+}
+
 /* ---------------------------------------------------------------- arcs through the keys */
 
 /* the point at fraction t along the circular arc from p1 to p2 that leaves p1 at angle al to the
@@ -15824,6 +15833,19 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     }
     int on = o->on >= 1 ? o->on : 1;
     double fps = o->fps > 0 ? o->fps : 24, tol = o->tolerance > 0 ? o->tolerance : 0.1;
+    for (int i = 0; i + 1 < n; i++) {
+        int between = (keys[i + 1].frame - keys[i].frame - 1) / on;
+        if (!keys[i].chart) continue;
+        if (keys[i].charted != between) {
+            snprintf(err, errn, "the timing chart of key %d has %d places; there are %d drawings up to the next key", i + 1, keys[i].charted, between);
+            return -1;
+        }
+        for (int j = 0; j < between; j++)
+            if (!(keys[i].chart[j] >= -1 && keys[i].chart[j] <= 2)) {
+                snprintf(err, errn, "the timing chart of key %d: a place lies from -1 to 2 (0 is this key, 1 the next)", i + 1);
+                return -1;
+            }
+    }
     if (b1u_mkdirs(dir)) {
         snprintf(err, errn, "cannot make %s", dir);
         return -1;
@@ -15854,12 +15876,10 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     }
     if (keys_ready(D, n)) goto done;
     for (int i = 0; i < n; i++) K[i] = D[i].ink;
-    double tiny = 0.002 * D[0].diag, power = o->ease_power > 0 ? o->ease_power : 1;
+    double tiny = 0.002 * D[0].diag;
     if (to_carry(o, &D[0], &net, err, errn) < 0) goto done;
     for (int k = 0; k + 1 < n; k++) {
         int f0 = keys[k].frame, f1 = keys[k + 1].frame;
-        int so = !keys[k].breakdown && (o->ease == B1U_IB_SLOW_OUT || o->ease == B1U_IB_SLOW_BOTH);
-        int si = !keys[k + 1].breakdown && (o->ease == B1U_IB_SLOW_IN || o->ease == B1U_IB_SLOW_BOTH);
         if (put_drawing(&out, dir, f0, D[k].text, D[k].textn, err, errn)) goto done;
         if (f0 + on >= f1) continue;
         if (net) {
@@ -15870,7 +15890,7 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
             for (int i = 0; c && note && i < m; i++) {
                 int f = f0 + (i + 1) * on;
                 char what[160];
-                double u = gap_u((double)(f - f0) / (f1 - f0), k == 0, k + 2 == n, so, si, power, o->anticipation, o->overshoot);
+                double u = place_of(keys, n, k, f, on, o);
                 snprintf(what, sizeof what, "frame %d: an in-between by the B1U in-betweener, %d%% of the way from key %d to key %d", f, (int)floor(u * 100 + 0.5), k + 1, k + 2);
                 carried_note(net, note + (size_t)i * NOTE, NOTE, what);
                 c[i].u = (float)u, c[i].note = note + (size_t)i * NOTE;
@@ -15895,7 +15915,7 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
         }
         stats_add(st, &g);
         for (int f = f0 + on; f < f1; f += on) {
-            double u = gap_u((double)(f - f0) / (f1 - f0), k == 0, k + 2 == n, so, si, power, o->anticipation, o->overshoot);
+            double u = place_of(keys, n, k, f, on, o);
             pt shift = P(0, 0);
             if (o->arcs && n >= 3) { /* the bend of the path through the keys */
                 pt S = circle_spline(K, n, k, u, tiny);

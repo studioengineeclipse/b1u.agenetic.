@@ -1471,6 +1471,7 @@ static int cmd_inbetween(int argc, char **argv) {
     no.mode = B1U_NTRACE_LINE; /* keys are line art: the lines in-between, colour comes after */
     const char *out = NULL, *ins[256], *video = NULL;
     int nin = 0, png = 0, every = 12, at[256], nat = -1, bd[256], nbd = 0;
+    const char *charts = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
@@ -1490,6 +1491,7 @@ static int cmd_inbetween(int argc, char **argv) {
             }
         } else if (!strcmp(a, "--ease-power") && i + 1 < argc) o.ease_power = num("--ease-power", argv[++i], 1, 8);
         else if (!strcmp(a, "--breakdown") && i + 1 < argc) nbd = int_list("--breakdown", argv[++i], bd, 256);
+        else if (!strcmp(a, "--chart") && i + 1 < argc) charts = argv[++i];
         else if (!strcmp(a, "--anticipate") && i + 1 < argc) o.anticipation = num("--anticipate", argv[++i], 0, 1);
         else if (!strcmp(a, "--overshoot") && i + 1 < argc) o.overshoot = num("--overshoot", argv[++i], 0, 1);
         else if (!strcmp(a, "--match") && i + 1 < argc) {
@@ -1529,8 +1531,8 @@ static int cmd_inbetween(int argc, char **argv) {
     }
     if (nin < 2 || !out) {
         fprintf(stderr, "b1u inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24 | --every 12] [--on 1|2|3] [--fps 24]\n"
-                        "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--anticipate 0.15] [--overshoot 0.1]\n"
-                        "              [--by auto|lines|carry] [--size 2656] [--threads n] [--match auto|order|shape] [--straight] [--tolerance 0.1]\n"
+                        "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--chart 0.2,0.5,0.8] [--anticipate 0.15]\n"
+                        "              [--overshoot 0.1] [--by auto|lines|carry] [--size 2656] [--threads n] [--match auto|order|shape] [--straight] [--tolerance 0.1]\n"
                         "              [--mode line|ink|color|auto]\n"
                         "              [--png] [--video out.gif|.avi|.y4m]\n"
                         "  keys are SVGs, or pictures traced natively first (as line art; --mode ink for inked and painted ones, with their colours);\n"
@@ -1538,6 +1540,8 @@ static int cmd_inbetween(int argc, char **argv) {
                         "  --by lines: the keys' lines are paired and moved; auto carries inked keys and takes the lines of others;\n"
                         "  --size: how large carried keys are drawn (pixels; half is a quick draft); --match, --straight, --tolerance: lines only;\n"
                         "  --at puts key i on frame at[i], else every --every frames;\n"
+                        "  --chart: the timing chart, where each drawing lies between its keys (0 to 1), one list for each gap (0.1,0.4,0.8:0.5:...);\n"
+                        "  a gap with an empty list goes by --ease;\n"
                         "  --breakdown names the keys (1 is the first) the motion passes through without cushions\n");
         return 2;
     }
@@ -1550,6 +1554,7 @@ static int cmd_inbetween(int argc, char **argv) {
         return 1;
     }
     b1u_ib_key keys[256];
+    memset(keys, 0, sizeof keys);
     char traced[256][4096];
     char err[1024];
     for (int i = 0; i < nin; i++) {
@@ -1580,6 +1585,25 @@ static int cmd_inbetween(int argc, char **argv) {
             return 2;
         }
         keys[bd[k] - 1].breakdown = 1;
+    }
+    static float place[4096];
+    for (int k = 0, m = 0; charts && *charts; k++) { /* one list of places for each gap */
+        int n = 0;
+        while (*charts && *charts != ':') {
+            char *end;
+            float v = strtof(charts, &end);
+            if (end == charts || (*end && *end != ',' && *end != ':') || m == 4096) {
+                fprintf(stderr, "b1u inbetween: --chart expects places like 0.1,0.4,0.8, and a colon between the lists of two gaps\n");
+                return 2;
+            }
+            place[m++] = v, n++, charts = *end == ',' ? end + 1 : end;
+        }
+        if (*charts) charts++;
+        if (k + 1 >= nin) {
+            fprintf(stderr, "b1u inbetween: --chart has more lists than the %d gaps between the keys\n", nin - 1);
+            return 2;
+        }
+        if (n) keys[k].chart = place + m - n, keys[k].charted = n;
     }
     b1u_ib_stats st;
     if (b1u_inbetween(keys, nin, &o, out, &st, err, sizeof err)) {

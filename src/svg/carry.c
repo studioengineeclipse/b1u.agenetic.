@@ -118,8 +118,8 @@ struct b1u_carry {
     float tap[(2 * REACH + 1) * (2 * REACH + 1)], wide[(2 * REACH + 1) * (2 * REACH + 1)], soft[SOFT + 1];
     view v[2];
     spot *g;
-    int *list, *queue;
-    uint8_t *path, *same, *ground;
+    int *list, *queue, *loose;
+    uint8_t *same, *ground;
     float *share, *agree, *cells, *kept;
 };
 
@@ -941,7 +941,7 @@ static void choose(b1u_carry *c, view *v, float t) {
             for (int k = 0; k < 4; k++)
                 if ((k == 0 ? x + 1 < w : k == 1 ? y + 1 < h : k == 2 ? x > 0 : y > 0) && g[q + off[k]].level == -2) g[q + off[k]].level = -1, c->list[m++] = q + off[k];
         }
-        if (any && t >= 0 && t <= 1) cut(g, w, c->list, m, c->queue, c->path);
+        if (any && t >= 0 && t <= 1) cut(g, w, c->list, m, c->queue, c->loose);
         for (int i = 0; i < m; i++) {
             spot *a = g + c->list[i];
             v->far[c->list[i]] = a->level >= 0, v->nfar += a->level >= 0, a->level = -1;
@@ -1133,13 +1133,13 @@ b1u_carry *b1u_carry_start(const b1u_flow_net *m, const uint8_t *a, const uint8_
     for (int k = 0; k < 5; k++) c->pad[k] = room(sizeof(float) * (np + LANES)), bad |= !c->pad[k];
     for (int k = 0; k < 6; k++) c->tmp[k] = room(sizeof(float) * (n + LANES)), bad |= !c->tmp[k];
     for (int k = 0; k < c->threads; k++) c->desk[k] = room(sizeof(float) * (6 * (size_t)(c->w + 64) + (1 + (2 * REACH + 1) * (2 * REACH + 1)) * LANES)), bad |= !c->desk[k];
-    c->sure = room(sizeof(float) * n), c->g = room(sizeof(spot) * n), c->list = room(sizeof(int) * n), c->queue = room(sizeof(int) * n), c->path = room(n), c->same = room(n);
+    c->sure = room(sizeof(float) * n), c->g = room(sizeof(spot) * n), c->list = room(sizeof(int) * n), c->queue = room(sizeof(int) * n), c->loose = room(sizeof(int) * n), c->same = room(n);
     c->share = room(sizeof(float) * n), c->agree = room(sizeof(float) * n), c->kept = room(4 * sizeof(float) * n);
     size_t sheet = (size_t)((c->w + CELL - 1) / CELL + 2 * REACH) * (size_t)((c->h + CELL - 1) / CELL + 2 * REACH), nc = sheet * SHEETS + LANES;
     c->cells = room(sizeof(float) * nc), c->ground = room(sheet);
     if (c->cells) memset(c->cells, 0, sizeof(float) * nc);
     uint8_t *px = room(8 * n);
-    bad |= !c->sure || !c->g || !c->list || !c->queue || !c->path || !c->same || !c->share || !c->agree || !c->kept || !c->cells || !c->ground || !px;
+    bad |= !c->sure || !c->g || !c->list || !c->queue || !c->loose || !c->same || !c->share || !c->agree || !c->kept || !c->cells || !c->ground || !px;
     if (!bad) {
         half_job J = {c, {px, px + 4 * n}};
         share(c, half_rows, &J, c->h);
@@ -1224,5 +1224,5 @@ void b1u_carry_end(b1u_carry *c) {
     for (int k = 0; k < 5; k++) free(c->pad[k]);
     for (int k = 0; k < 6; k++) free(c->tmp[k]);
     for (int k = 0; k < c->threads; k++) free(c->desk[k]);
-    free(c->sure), free(c->g), free(c->list), free(c->queue), free(c->path), free(c->same), free(c->share), free(c->agree), free(c->kept), free(c->cells), free(c->ground), free(c);
+    free(c->sure), free(c->g), free(c->list), free(c->queue), free(c->loose), free(c->same), free(c->share), free(c->agree), free(c->kept), free(c->cells), free(c->ground), free(c);
 }

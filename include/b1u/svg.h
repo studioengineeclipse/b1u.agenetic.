@@ -235,6 +235,9 @@ typedef struct {
     const char *path; /* the key's SVG */
     int frame;        /* its frame on the timeline (frames start at 0) */
     int breakdown;    /* 1: a breakdown: the motion passes through it without cushions */
+    const float *chart; /* its timing chart: where each drawing up to the next key lies between the two (0: here, 1: at
+                         * the next key; below 0 it backs off, above 1 it goes past). NULL: the spacing goes by `ease` */
+    int charted;        /* how many places the chart has: one for each drawing between the two keys */
 } b1u_ib_key;
 
 typedef struct {

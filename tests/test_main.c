@@ -4154,7 +4154,7 @@ static void test_cut(void) {
     for (int t = 0; t < tries; t++) {
         spot g[12], was[12];
         int w = 1 + (int)(b1u_rng_next(&rng) % 4), h = 1 + (int)(b1u_rng_next(&rng) % 3), n = w * h, list[12], queue[12], most = t % 3 ? 9 : 3;
-        uint8_t path[12];
+        int loose[12];
         memset(g, 0, sizeof g);
 #define RND(k) ((int)(b1u_rng_next(&rng) % (unsigned)(k)))
         for (int i = 0; i < n; i++) {
@@ -4164,7 +4164,7 @@ static void test_cut(void) {
         }
 #undef RND
         memcpy(was, g, sizeof g);
-        cut(g, w, list, n, queue, path);
+        cut(g, w, list, n, queue, loose);
         unsigned got = 0, common = (1u << n) - 1;
         long least = 1L << 40;
         for (int i = 0; i < n; i++) got |= (unsigned)(g[i].level >= 0) << i;
@@ -5912,6 +5912,55 @@ static void test_inbetween(void) {
         b1u_ib_key bad[2] = {{kp[0], 10, 0}, {kp[1], 10, 0}};
         CHECK(b1u_inbetween(bad, 2, &so, out, &st, err, sizeof err) && strstr(err, "frame"), "keys must go forward in time: %s", err);
         CHECK(b1u_inbetween(bad, 1, &so, out, &st, err, sizeof err) && err[0], "one key is not enough: %s", err);
+    }
+    /* a timing chart: each drawing lies where it says */
+    {
+        char kp[3][600];
+        for (int i = 0; i < 3; i++) {
+            snprintf(kp[i], sizeof kp[i], "%s/chart%d.svg", dir, i + 1);
+            char *k = ib_ball(100 + 100 * i, 180);
+            b1u_write_file(kp[i], k, strlen(k));
+            free(k);
+        }
+        static const float say[3] = {-0.1f, 0.15f, 1.2f}, even[3] = {0.25f, 0.5f, 0.75f};
+        b1u_ib_opts so = o;
+        so.on = 1;
+        so.ease = B1U_IB_EVEN;
+        double off = 0, x5 = 0;
+        int same = 0, read = 0;
+        for (int go = 0; go < 3; go++) { /* 0: with the chart, 1: with an even one, 2: with none */
+            b1u_ib_key keys[3] = {{kp[0], 0, 0, NULL, 0}, {kp[1], 4, 0, NULL, 0}, {kp[2], 6, 0, NULL, 0}};
+            if (go < 2) keys[0].chart = go ? even : say, keys[0].charted = 3;
+            char out[600];
+            snprintf(out, sizeof out, "%s/chart%d", dir, go);
+            int rc = b1u_inbetween(keys, 3, &so, out, &st, err, sizeof err);
+            for (int f = 1; f < 6 && !rc; f++) {
+                char p[700], q[700];
+                snprintf(p, sizeof p, "%s/ib_%05d.svg", out, f), snprintf(q, sizeof q, "%s/chart1/ib_%05d.svg", dir, f);
+                size_t n = 0, m = 0;
+                char *t = ib_read(p, &n), *u = go == 2 ? ib_read(q, &m) : NULL;
+                ib_meas b[2];
+                if (!go && t && ib_shapes(t, n, b, 2) == 1) {
+                    read++;
+                    if (f < 4) off = fmax(off, fabs(b[0].cx - (100 + 100 * (double)say[f - 1])));
+                    if (f == 5) x5 = b[0].cx;
+                }
+                same += t && u && m == n && !memcmp(t, u, n);
+                free(t), free(u);
+            }
+        }
+        CHECK(read == 5 && off < 0.5, "a timing chart of -0.1, 0.15 and 1.2: %d drawings, %.3f from their places at worst (%s)", read, off, err);
+        CHECK(fabs(x5 - 250) < 0.5, "and the gap without one goes by the spacing asked for: %.2f, half way from 200 to 300", x5);
+        CHECK(same == 5, "an even chart gives the drawings of even spacing, byte for byte: %d of 5", same);
+        b1u_ib_key keys[2] = {{kp[0], 0, 0, say, 3}, {kp[1], 5, 0, NULL, 0}};
+        char out[600];
+        snprintf(out, sizeof out, "%s/chart3", dir);
+        CHECK(b1u_inbetween(keys, 2, &so, out, &st, err, sizeof err) && strstr(err, "3 places") && strstr(err, "4 drawings"), "a chart must fit the gap: %s", err);
+        static const float off_it[2][3] = {{0.2f, 2.5f, 0.8f}, {0.2f, NAN, 0.8f}};
+        for (int i = 0; i < 2; i++) {
+            keys[0].chart = off_it[i], keys[1].frame = 4;
+            CHECK(b1u_inbetween(keys, 2, &so, out, &st, err, sizeof err) && strstr(err, "from -1 to 2"), "and its places lie near the two keys: %s", err);
+        }
     }
     /* overshoot and anticipation, on a ball that only moves across */
     {

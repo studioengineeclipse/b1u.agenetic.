@@ -365,6 +365,7 @@ traces it as an inked frame).
 b1u inbetween k1.svg k2.svg -o ib/ --at 0,12 --png             # two keys 12 frames apart, on twos
 b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swing.gif
 b1u inbetween a.svg b.svg -o ib/ --on 1 --ease out --overshoot 0.1   # leave slowly, pass the key, settle
+b1u inbetween a.svg b.svg -o ib/ --at 0,4 --on 1 --chart 0.1,0.25,0.7   # the animator's own spacing
 b1u animate ib/ -o shot.avi                                     # play it back: cut, not cross-faded
 ```
 
@@ -1382,6 +1383,10 @@ circle spline through the keys' centres, so a breakdown bends its path.
 - `--ease both|out|in|even` and `--ease-power` set the cushions: slow out of a key, slow
   into the next;
 - `--breakdown i` names a key the motion passes through at speed, with no cushion;
+- `--chart 0.1,0.4,0.8:0.5` is the chart itself: where each drawing lies between its two keys (0 is
+  the one, 1 the next; below 0 it backs off, above 1 it goes past), one list for each gap, with a colon
+  between the lists. A gap whose list is empty goes by `--ease`. This is how an animator's own timing,
+  or one measured on film, is given;
 - `--anticipate a` backs off by a fraction `a` of the first move before it starts;
 - `--overshoot o` passes the last key by a fraction `o`, then settles back;
 - `--on 1|2|3` draws on ones, twos (the default) or threes, at `--fps` (24);
