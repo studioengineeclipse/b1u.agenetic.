@@ -1462,6 +1462,8 @@ enum {
     JT_ROW = JT_NL + JT_PAD,
     JT_NEAR = 6,   /* the pieces of other lines a piece is tied to */
     JT_ROUND = 48, /* and those round it that tell how it goes (jside_things) */
+    JT_IN = 128,   /* the maps a sample looks in, at most (jmaps_for) */
+    JT_KIND = 64,  /* what one costs more there on a line of the other kind, in 255ths of the cut's (jmaps) */
     JT_MOST = 3000 /* the pieces of a drawing, at most (some 45 kB of messages each) */
 };
 
@@ -1491,11 +1493,15 @@ typedef struct {
 
 /* the maps of b's lines for keys in ink, by which way a line runs (twice JT_WAYS: the way back is
  * JT_WAYS on) and what is on its left as it does: for each such pair the squared distance from each cell
- * to the nearest, in 255ths of the cut's. A line's right is the left of its way back. */
+ * to the nearest, in 255ths of the cut's. A line's right is the left of its way back. The outline of a thing
+ * (something else on its other side) and the lines drawn inside it are two kinds, each with maps of its own: one
+ * can become the other, when what is behind turns out to have the same colour, but where there is one of its own
+ * kind to go to, a line goes there. */
 typedef struct {
     unsigned char *map;
-    int slot[17]; /* where in map the colours' maps are, a bit's each, and last every line's; -1: none */
-    int inks;    /* 2: each twice, the dark lines' and the pale ones' */
+    int slot[2][17]; /* where in map the colours' maps are, a bit's each, of outlines and of lines inside, and last (with
+                      * the first) every line's; -1: none */
+    int inks;        /* 2: each twice, the dark lines' and the pale ones' */
 } jmaps;
 
 /* and all there is to see in the other key's drawing, to look up how a piece would lie there: those maps and the colours in
@@ -1806,15 +1812,19 @@ static int jt_way(pt t, const pt *way) {
     return q;
 }
 
+/* the colours a line with sides s is drawn inside of: those on both */
+static int sides_within(sides s) { return s.l != SIDE_ANY && s.r != SIDE_ANY ? s.l & s.r : 0; }
+
 static int jmaps_build(jmaps *M, const jside *a, const jside *b, const unsigned char *taken, const jset *J, const pt *way, double x0, double y0, int W, int H) {
     const sides *sd = b->S->sd;
-    int nb = b->S->n, rr = (int)ceil(J->cut / J->step), wide = 2 * rr + 1, used = 0, k = 0, some = 0;
+    int nb = b->S->n, rr = (int)ceil(J->cut / J->step), wide = 2 * rr + 1, used[2] = {0, 0}, k = 0, some = 0;
     size_t cells = (size_t)W * H;
     for (int j = 0; j < nb; j++) some |= sd[j].ink != INK_ANY ? sd[j].ink : 0;
     for (int i = 0; i < a->S->n; i++) some |= a->S->sd[i].ink != INK_ANY ? a->S->sd[i].ink : 0;
     M->inks = some == 3 ? 2 : 1;
-    for (int j = 0; j < nb; j++) used |= (sd[j].l != SIDE_ANY ? sd[j].l : 0) | (sd[j].r != SIDE_ANY ? sd[j].r : 0);
-    for (int c = 0; c < 17; c++) M->slot[c] = c == 16 || (used >> c & 1) ? k++ : -1;
+    for (int j = 0; j < nb; j++) used[0] |= (sd[j].l != SIDE_ANY ? sd[j].l : 0) | (sd[j].r != SIDE_ANY ? sd[j].r : 0), used[1] |= sides_within(sd[j]);
+    for (int z = 0; z < 2; z++)
+        for (int c = 0; c < 17; c++) M->slot[z][c] = (c == 16 && !z) || (used[z] >> c & 1) ? k++ : -1;
     unsigned char *spot = malloc((size_t)wide * wide);
     k *= M->inks;
     M->map = malloc(cells * 2 * JT_WAYS * (size_t)k);
@@ -1837,10 +1847,11 @@ static int jmaps_build(jmaps *M, const jside *a, const jside *b, const unsigned 
             if (fabs(along) < 0.86602540378443864676) continue;
             int on = along > 0 ? sd[j].l : sd[j].r;
             for (int c = 0; c < 17 && on; c++) {
-                if (M->slot[c] < 0 || (c < 16 && !(on >> c & 1))) continue;
-                for (int e = 0; e < M->inks; e++) {
+                if (c < 16 && !(on >> c & 1)) continue;
+                const int slot = M->slot[c < 16 && (sides_within(sd[j]) >> c & 1)][c];
+                for (int e = 0; e < M->inks && slot >= 0; e++) {
                     if (M->inks == 2 && !(sd[j].ink >> e & 1)) continue;
-                    unsigned char *m = M->map + (((size_t)M->slot[c] * M->inks + (size_t)e) * 2 * JT_WAYS + (size_t)q) * cells + (size_t)(cy - rr) * W + (cx - rr);
+                    unsigned char *m = M->map + (((size_t)slot * M->inks + (size_t)e) * 2 * JT_WAYS + (size_t)q) * cells + (size_t)(cy - rr) * W + (cx - rr);
                     for (int y = 0; y < wide; y++, m += W) {
                         const unsigned char *restrict from = spot + y * wide;
                         unsigned char *restrict to = m;
@@ -1854,18 +1865,49 @@ static int jmaps_build(jmaps *M, const jside *a, const jside *b, const unsigned 
     return 0;
 }
 
-/* the maps a sample with sides s looks in when it runs the way t: those of its left's colours, and of its
- * right's the way back */
-static int jmaps_for(const jmaps *M, sides s, pt t, const pt *way, size_t cells, const unsigned char **m) {
+/* the maps a sample with sides s looks in when it runs the way t, JT_IN at most: those of its left's colours, and of its
+ * right's the way back. First come those with lines of its own kind (how many: own); in the others it costs JT_KIND more. */
+static int jmaps_for(const jmaps *M, sides s, pt t, const pt *way, size_t cells, const unsigned char **m, int *own) {
+    const int within = sides_within(s);
     int q = jt_way(t, way), n = 0;
     if (pdot(t, way[q]) < 0) q += JT_WAYS;
-    for (int e = 0; e < 2; e++) {
-        int on = e ? s.r : s.l, w = e ? (q + JT_WAYS) % (2 * JT_WAYS) : q;
-        for (int c = 0; c < 17; c++)
-            for (int k = 0; k < M->inks && M->slot[c] >= 0 && (on == SIDE_ANY ? c == 16 : c < 16 && (on >> c & 1)); k++)
-                if (M->inks == 1 || (s.ink >> k & 1)) m[n++] = M->map + (((size_t)M->slot[c] * M->inks + (size_t)k) * 2 * JT_WAYS + (size_t)w) * cells;
+    for (int z = 0; z < 2; z++) {
+        const int kind = z ? !within : within != 0; /* 1: lines inside */
+        for (int e = 0; e < 2; e++) {
+            const int on = e ? s.r : s.l, w = e ? (q + JT_WAYS) % (2 * JT_WAYS) : q;
+            for (int c = 0; c < 17; c++) {
+                if (on == SIDE_ANY ? c < 16 || z : c == 16 || !((on & (within && !z ? within : on)) >> c & 1)) continue;
+                const int slot = M->slot[c < 16 && kind][c];
+                for (int k = 0; k < M->inks && slot >= 0; k++)
+                    if (M->inks == 1 || (s.ink >> k & 1)) m[n++] = M->map + (((size_t)slot * M->inks + (size_t)k) * 2 * JT_WAYS + (size_t)w) * cells;
+            }
+        }
+        if (!z) *own = n;
     }
     return n;
+}
+
+/* the least a sample costs in cell at of the maps m it looks in */
+static unsigned char jmaps_least(const unsigned char **m, int n, int own, size_t at) {
+    int least = 255;
+    for (int e = 0; e < n; e++) {
+        int v = m[e][at] + (e < own ? 0 : JT_KIND);
+        if (v < least) least = v;
+    }
+    return (unsigned char)least;
+}
+
+/* and the same for w cells in a row */
+static void jmaps_row(const unsigned char **m, int n, int own, size_t at, int w, unsigned char *restrict least) {
+    memset(least, 255, (size_t)w);
+    for (int e = 0; e < n; e++) {
+        const unsigned char *restrict from = m[e] + at;
+        const int more = e < own ? 0 : JT_KIND, most = 255 - more;
+        for (int x = 0; x < w; x++) {
+            unsigned char v = (unsigned char)((from[x] < most ? from[x] : most) + more);
+            least[x] = v < least[x] ? v : least[x];
+        }
+    }
 }
 
 /* the colours of b's key (sset.cov) in the cells of a grid over its samples, cs wide from x0, y0 */
@@ -1989,19 +2031,15 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
         memset(G, 0, sizeof(unsigned short) * shifts * (size_t)npc);
         for (int k = 0; k < npc; k++)
             for (int i = a->ps[k] + 1; i < a->ps[k] + a->pn[k]; i += SOME) {
-                const unsigned char *in[68];
+                const unsigned char *in[JT_IN];
                 pt q = padd(c[k], prot(psub(a->p[i], c[k]), co, si));
-                int ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], co, si), way, cells, in), cx = (int)floor((q.x - x0) / cs), cy = (int)floor((q.y - y0) / cs);
+                int kin, ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], co, si), way, cells, in, &kin), cx = (int)floor((q.x - x0) / cs), cy = (int)floor((q.y - y0) / cs);
                 int lo = cx - R < 0 ? 0 : cx - R, hi = cx + R >= W ? W - 1 : cx + R;
                 for (int y = cy - R < 0 ? 0 : cy - R; y <= cy + R && y < Hh && lo <= hi; y++) {
                     unsigned char least[4096];
                     unsigned short *restrict to = G + (size_t)k * shifts + (size_t)(y - cy + R) * N + (lo - cx + R);
                     int m = hi - lo + 1 < 4096 ? hi - lo + 1 : 4096;
-                    memset(least, 255, (size_t)m);
-                    for (int e = 0; e < ni; e++) {
-                        const unsigned char *restrict from = in[e] + (size_t)y * W + lo;
-                        for (int x = 0; x < m; x++) least[x] = from[x] < least[x] ? from[x] : least[x];
-                    }
+                    jmaps_row(in, ni, kin, (size_t)y * W + (size_t)lo, m, least);
                     for (int x = 0; x < m; x++) to[x] = (unsigned short)(to[x] + (255 - least[x]));
                     int own = t || abs(y - cy) > JT_R ? SIDE_ANY : own_colours(a, i);
                     for (int x = cx - JT_R; x <= cx + JT_R && own != SIDE_ANY; x++)
@@ -2140,14 +2178,13 @@ static double jside_fit(const jside *a, const jside *b, const jset *J, int k, co
     double m = sqrt(T->lr * T->lr + T->li * T->li), on = 0, most = 255 * r * r / (J->cut * J->cut);
     size_t cells = (size_t)v->w * v->h;
     for (int i = a->ps[k] + 1; i < a->ps[k] + a->pn[k]; i += 3) {
-        const unsigned char *in[68];
+        const unsigned char *in[JT_IN];
         pt q = sim_apply(T, a->p[i]), o = sim_apply(&b->own, q);
         double fx = floor((q.x - v->x0) / v->cs), fy = floor((q.y - v->y0) / v->cs);
         if (o.x < b->S->box[0] || o.y < b->S->box[1] || o.x > b->S->box[2] || o.y > b->S->box[3] || !(fx >= 0 && fy >= 0 && fx < v->w && fy < v->h)) continue;
         size_t at = (size_t)fy * v->w + (size_t)fx;
-        int ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], T->lr / m, T->li / m), v->way, cells, in), own = own_colours(a, i);
-        unsigned char least = 255;
-        for (int e = 0; e < ni; e++) least = in[e][at] < least ? in[e][at] : least;
+        int kin, ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], T->lr / m, T->li / m), v->way, cells, in, &kin), own = own_colours(a, i);
+        unsigned char least = jmaps_least(in, ni, kin, at);
         if (least >= most && own != SIDE_ANY && !(v->cov[at] & own)) continue;
         ++*seen;
         if (least < most) on += 1 - least / most;
@@ -2343,9 +2380,9 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
         for (int i = 0; i < JT_GRID && cov; i++) hid[i] = (unsigned char)(255 * (1 - H0 * clampd((a->like_round[(size_t)k * JT_GRID + i] - H1) / H2, 0, 1)));
         for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) {
             size_t set = a->cls[i] ? JT_WAYS : 0;
-            const unsigned char *in[68];
+            const unsigned char *in[JT_IN];
             const float *m = ink ? NULL : map + (jt_way(a->t[i], way) + set) * cells;
-            int xs[JT_NL], ni = ink ? jmaps_for(&M, a->S->sd[i], a->t[i], way, cells, in) : 0;
+            int xs[JT_NL], kin = 0, ni = ink ? jmaps_for(&M, a->S->sd[i], a->t[i], way, cells, in, &kin) : 0;
             int own = cov ? own_colours(a, i) : SIDE_ANY;
             for (int x = 0; x < JT_NL; x++) xs[x] = (int)((a->p[i].x + (x - JT_R) * J->st - x0) / step);
             for (int y = 0; y < JT_NL; y++) {
@@ -2353,12 +2390,7 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
                 float *uo = u + y * JT_NL;
                 if (ink) {
                     unsigned char least[JT_NL];
-                    memset(least, 255, sizeof least);
-                    for (int e = 0; e < ni; e++)
-                        for (int x = 0; x < JT_NL; x++) {
-                            unsigned char v = in[e][at + (size_t)xs[x]];
-                            if (v < least[x]) least[x] = v;
-                        }
+                    for (int x = 0; x < JT_NL; x++) least[x] = jmaps_least(in, ni, kin, at + (size_t)xs[x]);
                     for (int x = 0; x < JT_NL && own != SIDE_ANY; x++)
                         if (least[x] > hid[y * JT_NL + x] && !(cov[at + (size_t)xs[x]] & own)) least[x] = hid[y * JT_NL + x];
                     for (int x = 0; x < JT_NL; x++) uo[x] += least[x];
@@ -2378,10 +2410,8 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
                 }
                 size_t at = out ? 0 : (size_t)(int)fy * W + (size_t)(int)fx;
                 if (ink) {
-                    unsigned char least = 255;
-                    ni = out ? 0 : jmaps_for(&M, a->S->sd[i], a->u[z][i], way, cells, in);
-                    for (int e = 0; e < ni; e++)
-                        if (in[e][at] < least) least = in[e][at];
+                    ni = out ? 0 : jmaps_for(&M, a->S->sd[i], a->u[z][i], way, cells, in, &kin);
+                    unsigned char least = jmaps_least(in, ni, kin, at);
                     if (!out && least > 0 && a->like_all && z >= a->np - a->npan && own != SIDE_ANY && !(cov[at] & own)) {
                         unsigned char h = (unsigned char)(255 * (1 - H0 * clampd((a->like_all[k * JT_ALL + z - a->np + a->npan] - H1) / H2, 0, 1)));
                         least = h < least ? h : least;
