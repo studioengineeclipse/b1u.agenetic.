@@ -9078,6 +9078,7 @@ typedef struct {
     double oc[4];         /* its colour in the other key */
     unsigned char bl;     /* on what lies behind */
     unsigned char *up;    /* then, where it is the outline of something in front (NULL: nowhere): drawn over that */
+    pt *at;               /* where its points are in the drawing, whole (strands_mend) */
 } strand;
 
 typedef struct {
@@ -9147,7 +9148,7 @@ typedef struct {
 } gap;
 
 static void strand_free(strand *z) {
-    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->up);
+    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->up), free(z->at);
 }
 
 static void gap_free(gap *g) {
@@ -12249,6 +12250,176 @@ static int strand_place(gap *g, const strand *z, int key, double u, int under, p
     return nv;
 }
 
+/* the median of n numbers, at most 11 (v is sorted) */
+static double few_median(double *v, int n) {
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && v[j] < v[j - 1]; j--) {
+            double t = v[j];
+            v[j] = v[j - 1], v[j - 1] = t;
+        }
+    return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+/* A line of a key is one line in its half of the move too, whatever carries it: where the tracks along it put two
+ * neighbours apart (its other key's line was taken from another there), the break is closed. d: the moves of its n points.
+ * go: how they go on from each point to the next, as they do on either side of it (the median of those near it); brk:
+ * after which points they do not. Returns how many */
+enum { MEND_W = 5 };
+static const double MEND_BREAK = 0.5, MEND_SPREAD = 6, MEND_FAR = 2;
+
+static int moves_breaks(const pt *d, int n, int closed, double step, pt *go, int *brk) {
+    const int m = closed ? n : n - 1;
+    int nb = 0;
+    for (int i = 0; i < m; i++) {
+        double vx[2 * MEND_W + 1], vy[2 * MEND_W + 1];
+        int k = 0;
+        for (int j = i - MEND_W; j <= i + MEND_W && k < m; j++) {
+            if (!closed && (j < 0 || j >= m)) continue;
+            int a = ((j % n) + n) % n;
+            pt v = psub(d[(a + 1) % n], d[a]);
+            vx[k] = v.x, vy[k++] = v.y;
+        }
+        go[i] = P(few_median(vx, k), few_median(vy, k));
+        if (pd2(psub(d[(i + 1) % n], d[i]), go[i]) > MEND_BREAK * MEND_BREAK * step * step) brk[nb++] = i;
+    }
+    return nb;
+}
+
+/* the breaks closed: what a break is over how the moves go on is shared by the two parts beside it, the one with less to say
+ * (sure: how much each point has) taking more, and spread along each over six times its share (six samples at least). The
+ * part with least to say is joined first. One wider than far stays: the two have gone different ways. sum: n + 1 numbers */
+static void moves_close(pt *d, const pt *go, const double *sure, int n, int closed, double step, double far, int *brk, int nb, double *sum) {
+    sum[0] = 0;
+    for (int i = 0; i < n; i++) sum[i + 1] = sum[i] + sure[i];
+    while (nb) {
+        int b = -1, la = 0, ra = 0;
+        double bw = 0, bl = 0, br = 0;
+        for (int k = 0; k < nb; k++) { /* the parts beside each: la and ra samples */
+            int i = brk[k], p0 = k ? brk[k - 1] + 1 : closed ? brk[nb - 1] + 1 - n : 0, p1 = k + 1 < nb ? brk[k + 1] : closed ? brk[0] + n : n - 1;
+            if (pd2(psub(d[(i + 1) % n], d[i]), go[i]) > far * far) continue;
+            double l = p0 < 0 ? sum[i + 1] + sum[n] - sum[p0 + n] : sum[i + 1] - sum[p0], r = p1 >= n ? sum[n] - sum[i + 1] + sum[p1 - n + 1] : sum[p1 + 1] - sum[i + 1], w = fmin(l, r);
+            if (b < 0 || w < bw) b = k, bw = w, bl = l, br = r, la = i - p0 + 1, ra = p1 - i;
+        }
+        if (b < 0) break;
+        const int i = brk[b];
+        pt x = psub(psub(d[(i + 1) % n], d[i]), go[i]);
+        double sl = bl * bl + br * br > 0 ? br * br / (bl * bl + br * br) : 0.5, l = plen(x) / step;
+        double rl = fmax(MEND_SPREAD * l * sl, MEND_SPREAD), rr = fmax(MEND_SPREAD * l * (1 - sl), MEND_SPREAD);
+        for (int j = 0; j < la && j < rl; j++) {
+            double z = j / rl, w = sl * (1 - z * z * (3 - 2 * z));
+            int a = ((i - j) % n + n) % n;
+            d[a] = padd(d[a], pmul(x, w));
+        }
+        for (int j = 0; j < ra && j < rr; j++) {
+            double z = j / rr, w = (1 - sl) * (1 - z * z * (3 - 2 * z));
+            int a = (i + 1 + j) % n;
+            d[a] = psub(d[a], pmul(x, w));
+        }
+        for (nb--; b < nb; b++) brk[b] = brk[b + 1];
+    }
+}
+
+/* the moves of a key's lines at every fourth sample of each, and which line it is of */
+typedef struct {
+    pt *p, *d;
+    double *sure;
+    int *z, n;
+    grid g;
+} movepts;
+
+/* how much a point of line si that moves by d goes with the other lines round it: 1 as they do, 0 nothing like them */
+static double moves_agree(const movepts *V, int si, pt p, pt d, double h) {
+    const double R = V->g.cs, i2 = 4 / (h * h);
+    double sw = 0, sk = 0;
+    int cx = grid_cell(&V->g, p.x, V->g.x0, V->g.gw), cy = grid_cell(&V->g, p.y, V->g.y0, V->g.gh);
+    for (int y = cy > 0 ? cy - 1 : 0; y <= cy + 1 && y < V->g.gh; y++)
+        for (int x = cx > 0 ? cx - 1 : 0; x <= cx + 1 && x < V->g.gw; x++)
+            for (int c = y * V->g.gw + x, e = V->g.start[c]; e < V->g.start[c + 1]; e++) {
+                int j = V->g.idx[e];
+                double dd = pd2(V->p[j], p) / (R * R);
+                if (V->z[j] == si || dd >= 1) continue;
+                double w = (1 - dd) * V->sure[j];
+                sw += w, sk += w / (1 + pd2(V->d[j], d) * i2);
+            }
+    return sw > 0.5 ? sk / sw : 0.5;
+}
+
+/* the lines of the key whose half of the move the drawing at u is in, each whole (moves_close): where their points are
+ * (strand.at), and the tracks that carry them moved with them, for what holds to those. A part of a line has the more to
+ * say the longer it is, where both keys have it, and as it goes with the lines round it */
+static int strands_mend(gap *g, int key, double u) {
+    int most = 0, all = 0, rc = -1, tot = g->tv.n ? g->pos0[g->tv.n - 1] + g->tv.t[g->tv.n - 1].n : 0;
+    for (int i = 0; i < g->nst[key]; i++) most = g->st[key][i].n > most ? g->st[key][i].n : most, all += g->st[key][i].n / 4 + 1;
+    size_t N = (size_t)most + 1, M = (size_t)all + 1;
+    movepts V = {malloc(sizeof(pt) * M), malloc(sizeof(pt) * M), malloc(sizeof(double) * M), malloc(sizeof(int) * M), 0, {0}};
+    pt *d = malloc(sizeof(pt) * 2 * N), *go = d ? d + N : NULL, *off = calloc((size_t)tot + 1, sizeof(pt));
+    double *w = malloc(sizeof(double) * 3 * N), *sure = w ? w + N : NULL, *sum = w ? w + 2 * N : NULL, *sw = calloc((size_t)tot + 1, sizeof(double));
+    int *brk = malloc(sizeof(int) * N), any = 0;
+    if (!V.p || !V.d || !V.sure || !V.z || !d || !w || !brk || !off || !sw) goto done;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int si = 0; si < g->nst[key]; si++) {
+            strand *z = &g->st[key][si];
+            const int n = z->n;
+            if (z->bl || (pass && !z->at)) continue;
+            if (!pass) {
+                if (!z->at && !(z->at = malloc(sizeof(pt) * (size_t)(n + 1)))) goto done;
+                if (!strand_place(g, z, key, u, 0, z->at, w, g->vis)) {
+                    free(z->at), z->at = NULL;
+                    continue;
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                const track *t = z->tk[i] >= 0 ? &g->tv.t[z->tk[i]] : NULL;
+                d[i] = psub(z->at[i], z->p[i]);
+                sure[i] = !t || !g->drawn[z->tk[i]] ? 0.1 : t->kind == TK_PAIR && sample_in(t, z->tj[i], 1) && sample_in(t, (z->tj[i] + 1) % t->n, 1) ? 1 : 0.25;
+            }
+            if (!pass) {
+                for (int i = n > 2 ? 2 : 0; i < n; i += 4) V.p[V.n] = z->p[i], V.d[V.n] = d[i], V.sure[V.n] = sure[i], V.z[V.n++] = si;
+                continue;
+            }
+            int nb = moves_breaks(d, n, z->closed, g->step, go, brk);
+            if (!nb) continue;
+            for (int i = 0; i < n; i += 4) {
+                int c = i + 2 < n ? i + 2 : n - 1;
+                double a = moves_agree(&V, si, z->p[c], d[c], g->h);
+                for (int j = i; j < i + 4 && j < n; j++) sure[j] *= 0.02 + a * a;
+            }
+            moves_close(d, go, sure, n, z->closed, g->step, MEND_FAR * g->h, brk, nb, sum);
+            for (int i = 0; i < n; i++) {
+                pt q = padd(z->p[i], d[i]), e = psub(q, z->at[i]);
+                int k = z->tk[i];
+                z->at[i] = q;
+                if (k < 0 || !g->drawn[k]) continue;
+                int j0 = g->pos0[k] + z->tj[i], j1 = g->pos0[k] + (z->tj[i] + 1) % g->tv.t[k].n;
+                off[j0] = padd(off[j0], pmul(e, 1 - z->tu[i])), sw[j0] += 1 - z->tu[i], off[j1] = padd(off[j1], pmul(e, z->tu[i])), sw[j1] += z->tu[i];
+                any = 1;
+            }
+        }
+        if (!pass && grid_build(&V.g, V.p, V.n, 4 * g->h)) goto done;
+    }
+    for (int k = 0; k < g->tv.n && any; k++) { /* (a sample between two moved, with them) */
+        const int n = g->tv.t[k].n, p0 = g->pos0[k];
+        for (int i = 0, last = -1; i < n; i++) {
+            if (!(sw[p0 + i] > 0)) continue;
+            off[p0 + i] = pmul(off[p0 + i], 1 / sw[p0 + i]);
+            for (int j = last + 1; last >= 0 && j < i && i - last <= 4; j++) g->pos[p0 + j] = padd(g->pos[p0 + j], plerp(off[p0 + last], off[p0 + i], (double)(j - last) / (i - last)));
+            g->pos[p0 + i] = padd(g->pos[p0 + i], off[p0 + i]), last = i;
+        }
+    }
+    rc = 0;
+done:
+    free(V.p), free(V.d), free(V.sure), free(V.z), grid_free(&V.g), free(d), free(w), free(brk), free(off), free(sw);
+    return rc;
+}
+
+/* where the points of a line made whole are (q), and after which it is torn all the same (4 set in vis) */
+static void strand_whole(const gap *g, const strand *z, pt *q, unsigned char *vis) {
+    const int n = z->n;
+    for (int i = 0; i < n; i++) q[i] = z->at[i], vis[i] &= 1;
+    for (int i = 0; i + !z->closed < n; i++)
+        if (pd2(psub(q[i], z->p[i]), psub(q[(i + 1) % n], z->p[(i + 1) % n])) > g->h * g->h) vis[i] |= 4;
+}
+
 /* the two keys' skins, tied to what carries them */
 static int skins_build(gap *g, int arcs) {
     const motion *M = &g->M;
@@ -12625,6 +12796,7 @@ static int put_ink_lines(gap *g, sbuf *sb, double uc, int which, const inkdraw *
             if (k >= 0 && !g->drawn[k]) line_place(g, k, uc), g->drawn[k] = 3;
         }
         int nv = strand_place(g, z, key, uc, which == LN_UNDER, q, w, v);
+        if (z->at && which != LN_UNDER) strand_whole(g, z, q, v);
         if (which != LN_UNDER && z->up) { /* what of it goes over what is in front, or under it */
             nv = 0;
             for (int i = 0; i < n; i++) {
@@ -12684,6 +12856,7 @@ static int put_ink(gap *g, sbuf *sb, double u, double tol) {
     int half = uc >= 0.5, nb = g->nback[half], nf = g->nfills[half];
     inkdraw D;
     g->npaint = 0, tracks_visible(g, uc);
+    if (strands_mend(g, half, uc)) return -1;
     int bad = inkdraw_make(g, half, &D) || put_skins(g, sb, !half, g->nback[!half], g->nfills[!half], D.at[!half], D.show, "under-", 1 - w, tol) ||
               put_skins(g, sb, !half, 0, g->nback[!half], D.at[!half], D.show, "under-", 1 - w, tol) || put_ink_lines(g, sb, uc, LN_UNDER, &D, tol) ||
               put_skins(g, sb, half, 0, nb, D.at[half], NULL, "behind-", w, tol) || put_ink_lines(g, sb, uc, LN_BEHIND, &D, tol) ||
