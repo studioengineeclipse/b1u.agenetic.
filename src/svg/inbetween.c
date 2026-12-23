@@ -7239,7 +7239,7 @@ static int parts_root(int *up, int i) {
 }
 
 /* how much two pieces have to do with one another: the cells of their border, those of them with no line on it, and those with none
- * where it looks as if one was left out (meets_two) */
+ * where it looks as if one was left out (meets_two), or cannot be seen (meets_dark) */
 typedef struct {
     int a, b, n, open, two;
 } meet;
@@ -7384,6 +7384,13 @@ static double col_like(const double *a, const double *b, double r) {
     return fmax(0, 1 - (x * x + y * y + z * z) / (r * r));
 }
 
+/* whether two colours can be the same paint, one a little darker than the other (the bands of a sky): much the same hue, and as strong for
+ * how light each is */
+static int paint_like(const double *a, const double *b) {
+    const double k = b[0] > 0 ? a[0] / b[0] : 1, y = a[1] - k * b[1], z = a[2] - k * b[2];
+    return fabs(a[0] - b[0]) < 3 * FEW_R && y * y + z * z < FEW_R * FEW_R;
+}
+
 /* Two colours far apart that meet with no line between are the light on a thing and the thing (a gleam on glass), or they are two
  * things and the line is left out: the arm before a white wall, drawn in a fast move with its edge open. Which it is shows where
  * else in the two keys the same two colours meet: where less than a third of that is open it is in doubt here (two) */
@@ -7405,6 +7412,53 @@ static void meets_two(pieces *Q) {
                 }
             if (3 * open < all) m->two = m->open, m->open = 0;
         }
+}
+
+typedef struct {
+    double l, n;
+} lightlen;
+
+static int cmp_lightlen(const void *x, const void *y) {
+    const lightlen *p = x, *q = y;
+    return p->l != q->l ? (p->l < q->l ? -1 : 1) : p->n < q->n ? -1 : p->n > q->n;
+}
+
+/* how light the ink of a drawing is, half of all the length of its lines being darker (up to 255); -1 where it has none */
+static double ink_light(const drawing *d) {
+    lightlen *v = malloc(sizeof(lightlen) * (size_t)(d->nsh + 1));
+    double all = 0, sum = 0, l = -1;
+    int n = 0;
+    if (!v) return -1;
+    for (int s = 0; s < d->nsh; s++) {
+        const float *c = d->sh[s].stroke_rgba;
+        double len = 0;
+        if (d->kind[s] != K_LINE) continue;
+        for (int r = d->sp0[s]; r < d->sp0[s + 1]; r++)
+            for (int i = 0; i + 1 < d->sp[r].n; i++) len += plen(psub(d->sp[r].p[i + 1], d->sp[r].p[i]));
+        v[n++] = (lightlen){255 * (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]), len}, all += len;
+    }
+    if (n) qsort(v, (size_t)n, sizeof(lightlen), cmp_lightlen);
+    for (int i = 0; i < n && l < 0; i++) sum += v[i].n, l = 2 * sum >= all ? v[i].l : -1;
+    free(v);
+    return l;
+}
+
+/* The line round a thing nearly as dark as the ink (black hair before the sky) cannot be told from the thing: with something much
+ * lighter beside it the two are two things, whether there is a line or not. But what is light and all round has the dark
+ * one is a gleam on it */
+static int meets_dark(pieces *Q, double ink) {
+    int *round = calloc((size_t)Q->n + 1, sizeof(int));
+    if (!round) return -1;
+    for (int i = 0; i < Q->nm; i++) round[Q->m[i].a] += Q->m[i].n, round[Q->m[i].b] += Q->m[i].n;
+    for (int i = 0; i < Q->nm && ink >= 0; i++) {
+        meet *m = &Q->m[i];
+        const double *a = Q->col + 3 * m->a, *b = Q->col + 3 * m->b;
+        const int light = a[0] > b[0] ? m->a : m->b;
+        const double lo = fmin(a[0], b[0]) - ink, hi = fmax(a[0], b[0]) - ink;
+        if (m->open + m->two && Q->known[m->a] && Q->known[m->b] && 4 * lo < hi && col_like(a, b, 4 * FEW_R) <= 0 && 4 * m->n < 3 * round[light]) m->open = m->two = 0;
+    }
+    free(round);
+    return 0;
 }
 
 /* a key's pieces put together */
@@ -7473,6 +7527,7 @@ static int parts_build(parts *pp, const ground *G) {
     memset(Q, 0, sizeof Q), memset(pp, 0, 2 * sizeof *pp);
     int bad = pieces_build(&Q[0], &pp[0], &G[0]) || pieces_build(&Q[1], &pp[1], &G[1]);
     if (!bad) meets_two(Q);
+    bad = bad || meets_dark(&Q[0], ink_light(G[0].d)) || meets_dark(&Q[1], ink_light(G[1].d));
     bad = bad || pieces_join(&Q[0], &pp[0], G[0].d) || pieces_join(&Q[1], &pp[1], G[1].d) || parts_thin(&pp[0]) || parts_thin(&pp[1]);
     for (int key = 0; key < 2; key++) free(Q[key].m), free(Q[key].pc), free(Q[key].col), free(Q[key].known);
     return -bad;
@@ -12438,7 +12493,7 @@ typedef struct {
     int *at, *ix;      /* those of each region: ix[at[s]] .. ix[at[s + 1] - 1] */
     unsigned char *of; /* each region's colour, of the few: FEW none of them, FEW + 1 a solid, FEW + 2 it does not show */
     int *seen;         /* how many of the cells looked at it has; those: their region, and the other key's where */
-    int *reg, *to, nc; /* each move takes the cell, when that is of another colour (or -1) */
+    int *reg, *to, nc; /* each move takes the cell: that part where it is of another colour, -2 - it where it is not, or -1 */
     float *off;        /* how much of a region each move takes to where the other key has something else that goes with it */
 } regions;
 
@@ -12597,7 +12652,7 @@ static int regions_build(const gap *g, int key, const edgepts *E, const float *e
             for (int z = 0; z < nl; z++) {
                 pt q = sim_apply(&to[z], p);
                 int o = part_at(op, q), c = o < 0 ? f : region_colour(O, q, pal, np);
-                R->to[R->nc * nl + z] = c == f || c == FEW || f == FEW ? -1 : o;
+                R->to[R->nc * nl + z] = o < 0 ? -1 : c == f || c == FEW || f == FEW ? -2 - o : o;
             }
             R->nc++;
         }
@@ -12616,12 +12671,15 @@ static int regions_build(const gap *g, int key, const edgepts *E, const float *e
  * between. Against it, what the region is taken to: a place where the other key has something of another colour that goes
  * with that move too (what is in front of it there says nothing), the more the bigger it is: small patches (some: this many
  * cells) come and go with the tracing. Once it is known what lies behind (back: 1 + the
- * move), a border of that is the outline of what is on its other side, and goes with that. */
+ * move), a border of that is the outline of what is on its other side, and goes with that; and nothing else is taken to where the other
+ * key has what lies behind, of whatever colour: it would be in sight there, before it. */
 static void regions_label(const regions *R, int ns, int nl, double some, double share[FEW + 3][JT_PANS + 1], const signed char *other, int back, signed char *lab) {
     memset(R->off, 0, sizeof(float) * (size_t)(ns + 1) * nl);
     for (int c = 0; c < R->nc; c++)
-        for (int z = 0; z < nl; z++)
-            if (R->to[c * nl + z] >= 0 && other[R->to[c * nl + z]] == z) R->off[R->reg[c] * nl + z]++;
+        for (int z = 0; z < nl; z++) {
+            const int o = R->to[c * nl + z], p = o < -1 ? -2 - o : o;
+            if (p >= 0 && (o >= 0 ? other[p] == z || (back && other[p] == back - 1) : back && z != back - 1 && other[p] == back - 1)) R->off[R->reg[c] * nl + z]++;
+        }
     for (int sweep = 0, ch = 1; sweep < 30 && ch; sweep++) {
         ch = 0;
         for (int s = 0; s < ns; s++) {
@@ -12713,8 +12771,11 @@ static int like_beside(const regions *R, const signed char *lab, const double *m
         for (int i = R->at[o]; i < R->at[o + 1]; i++) {
             const int q = R->b[R->ix[i]].a == o ? R->b[R->ix[i]].b : R->b[R->ix[i]].a;
             int on = 0;
-            if (q == s || lab[q] != z || !((R->of[q] == R->of[s] && R->of[s] < FEW) || col_like(mean + 3 * q, mean + 3 * s, 3 * FEW_R) > 0)) continue;
-            for (int j = R->at[q]; j < R->at[q + 1] && on < 3; j++) on += R->b[R->ix[j]].e[z] >= 0.5f; /* (and is known to) */
+            if (q == s || lab[q] != z || !((R->of[q] == R->of[s] && R->of[s] < FEW) || paint_like(mean + 3 * q, mean + 3 * s))) continue;
+            for (int j = R->at[q]; j < R->at[q + 1] && on < 3; j++) { /* (and is known to, by what is not the outline of something in front) */
+                const border *b = &R->b[R->ix[j]];
+                on += b->e[z] >= 0.5f && lab[b->a] == z && lab[b->b] == z;
+            }
             if (on > 2) return 1;
         }
     }
@@ -13656,25 +13717,110 @@ static int strands_behind(gap *g, int key) {
     return 0;
 }
 
-/* the anchors nearest p of n of them (of; those that are sure), as near_anchors weighs them. Returns how many */
-static int anchors_among(const motion *H, const int *of, int n, const unsigned char *sure, pt p, int *an, double *aw) {
-    int ki[IB_K + 1], m = 0;
-    double kd[IB_K + 1];
-    for (int k = 0; k < n; k++) {
-        double d = pd2(H->va[of[k]], p);
-        int c = m;
-        if (sure && !sure[of[k]]) continue;
-        for (int j = 0; j < m; j++)
-            if (ki[j] == of[k]) c = -1;
-        if (c < 0) continue;
-        if (m == IB_K + 1) {
-            if (d >= kd[m - 1]) continue;
-            c = --m;
+/* How far it is from place to place over what is in front: the two sides of a lock of hair are near each other, the tips of two
+ * locks, with the sky between, are not. There is a node every other cell of a key's parts; from one to the next is as far as it
+ * is, and over a line into another part some more; over what lies behind there is no way. reach_start looks from some
+ * nodes, reach_next gives those round them, nearest first */
+enum { REACH_NO = 1 << 30 };
+typedef struct {
+    int w, h, *id;                        /* the part each node is in (-1: none, or one that lies behind) */
+    double ns, x0, y0;                    /* how far apart they are */
+    int *d, *at, nat;                     /* how far each is (REACH_NO: not reached yet), in fifths of that; those reached */
+    int *head, *next, *node, nn, cap, cp; /* the nodes by how far they are, and where that has got to */
+    int most, far, line;                  /* how far one can look, how far one does, and what a line costs */
+} reach;
+
+static void reach_free(reach *R) { free(R->id), free(R->d), free(R->at), free(R->head), free(R->next), free(R->node); }
+
+static int reach_build(const gap *g, int key, double far, double line, reach *R) {
+    const parts *pp = &g->pp[key];
+    const int z = g->back - 1;
+    memset(R, 0, sizeof *R);
+    R->w = (pp->w + 1) / 2, R->h = (pp->h + 1) / 2, R->ns = 2 * pp->cs, R->x0 = pp->x0, R->y0 = pp->y0;
+    R->far = R->most = (int)(5 * far / R->ns), R->line = (int)(5 * line / R->ns);
+    const size_t n = (size_t)R->w * R->h;
+    R->id = malloc(sizeof(int) * (n + 1)), R->d = malloc(sizeof(int) * (n + 1)), R->at = malloc(sizeof(int) * (n + 1)), R->head = malloc(sizeof(int) * (size_t)(R->most + 1));
+    if (!R->id || !R->d || !R->at || !R->head) return -1;
+    for (int y = 0; y < R->h; y++)
+        for (int x = 0; x < R->w; x++) {
+            int s = -1;
+            for (int k = 0; k < 4 && s < 0; k++) { /* (a node on a line is on one of its sides) */
+                int a = 2 * x + (k & 1), b = 2 * y + (k >> 1);
+                if (a < pp->w && b < pp->h) s = pp->of[(size_t)b * pp->w + a];
+            }
+            R->id[(size_t)y * R->w + x] = s >= 0 && (z < 0 || g->pl[key][s] != z) ? s : -1;
         }
-        for (; c > 0 && kd[c - 1] > d; c--) ki[c] = ki[c - 1], kd[c] = kd[c - 1];
-        ki[c] = of[k], kd[c] = d, m++;
+    for (size_t i = 0; i < n; i++) R->d[i] = REACH_NO;
+    return 0;
+}
+
+/* the node of part s nearest p (-1: none within four) */
+static int reach_node(const reach *R, int s, pt p) {
+    const int cx = (int)floor((p.x - R->x0) / R->ns), cy = (int)floor((p.y - R->y0) / R->ns);
+    int b = -1;
+    double bd = 1e300;
+    for (int r = 0; r <= 4 && s >= 0 && b < 0; r++)
+        for (int y = cy - r; y <= cy + r; y++)
+            for (int x = cx - r; x <= cx + r; x += y == cy - r || y == cy + r || !r ? 1 : 2 * r) {
+                if (x < 0 || y < 0 || x >= R->w || y >= R->h || R->id[(size_t)y * R->w + x] != s) continue;
+                double d = pd2(p, P(R->x0 + (x + 0.5) * R->ns, R->y0 + (y + 0.5) * R->ns));
+                if (d < bd) bd = d, b = y * R->w + x;
+            }
+    return b;
+}
+
+static int reach_put(reach *R, int i, int d) {
+    if (d >= R->d[i] || d > R->far) return 0;
+    if (R->nn == R->cap) {
+        int c = R->cap ? 2 * R->cap : 4096, *a = realloc(R->next, sizeof(int) * (size_t)c), *b;
+        if (!a) return -1;
+        R->next = a;
+        if (!(b = realloc(R->node, sizeof(int) * (size_t)c))) return -1;
+        R->node = b, R->cap = c;
     }
-    const double e2 = H->h * H->h, cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
+    if (R->d[i] == REACH_NO) R->at[R->nat++] = i;
+    R->d[i] = d, R->node[R->nn] = i, R->next[R->nn] = R->head[d], R->head[d] = R->nn++;
+    return 0;
+}
+
+static int reach_start(reach *R, const int *from, int n) {
+    for (int i = 0; i < R->nat; i++) R->d[R->at[i]] = REACH_NO;
+    for (int i = 0; i <= R->most; i++) R->head[i] = -1;
+    R->nat = R->nn = R->cp = 0;
+    for (int i = 0; i < n; i++)
+        if (from[i] >= 0 && reach_put(R, from[i], 0)) return -1;
+    return 0;
+}
+
+/* (-1: that is all; -2: out of memory) */
+static int reach_next(reach *R) {
+    static const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    for (;;) {
+        while (R->cp <= R->far && R->head[R->cp] < 0) R->cp++;
+        if (R->cp > R->far) return -1;
+        const int e = R->head[R->cp], i = R->node[e], x = i % R->w, y = i / R->w;
+        R->head[R->cp] = R->next[e];
+        if (R->d[i] != R->cp) continue; /* (nearer another way) */
+        for (int k = 0; k < 8; k++) {
+            const int a = x + DX[k], b = y + DY[k], j = b * R->w + a;
+            if (a < 0 || b < 0 || a >= R->w || b >= R->h || R->id[j] < 0) continue;
+            if (reach_put(R, j, R->cp + (k < 4 ? 5 : 7) + (R->id[j] == R->id[i] ? 0 : R->line))) return -2;
+        }
+        return i;
+    }
+}
+
+/* the anchors nearest two nodes (head, next: two a node's anchor, by the nodes they are at; was, look: scratch, and a new number each time), as
+ * near_anchors weighs them. Returns how many */
+static int reach_anchors(reach *R, const int *from, double h, const int *head, const int *next, int *was, int look, int *an, double *aw) {
+    int ki[IB_K + 1], m = 0, i = -1;
+    double kd[IB_K + 1];
+    if (reach_start(R, from, 2)) return -1;
+    while (m <= IB_K && (i = reach_next(R)) >= 0)
+        for (int k = head[i]; k >= 0 && m <= IB_K; k = next[k])
+            if (was[k / 2] != look) was[k / 2] = look, ki[m] = k / 2, kd[m] = R->d[i] * R->ns / 5, kd[m] *= kd[m], m++;
+    if (i < -1) return -1;
+    const double e2 = h * h, cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
     for (int j = 0; j < IB_K; j++) an[j] = j < m ? ki[j] : 0, aw[j] = j < m ? fmax(ib_exp(-(kd[j] - kd[0]) / (2 * e2)) - cut, 0) : 0;
     return m;
 }
@@ -13696,12 +13842,19 @@ static double vote_off(pt e, pt t) {
     return a * a + b * b;
 }
 
-/* how much of what the others on part s say of where vote v is agrees with it (all: how much they are); at, of: each part's */
-static double vote_agrees(const vote *v, const vote *V, const int *at, const int *of, int s, const double *ok, double h, double *all) {
+/* the votes round each, on one of its sides (2 a vote): which (of, from at[side]), and how far they are */
+typedef struct {
+    int *at, *of, n, cap, capd;
+    float *d;
+} votenear;
+
+/* how much of what the others round vote v on side e of it say of where it is agrees with it (all: how much they are) */
+static double vote_agrees(int v0, int e, const vote *V, const votenear *N, const double *ok, double h, double step, double *all) {
+    const vote *v = &V[v0];
     double num = 0, den = 0;
-    for (int k = at[s]; k < at[s + 1]; k++) {
-        const vote *o = &V[of[k]];
-        double d2 = pd2(v->p, o->p), w = ok[o->run] / (1 + d2 / (16 * h * h)), lim = h + 0.5 * sqrt(d2);
+    for (int k = N->at[2 * v0 + e]; k < N->at[2 * v0 + e + 1]; k++) {
+        const vote *o = &V[N->of[k]];
+        double d = N->d[k], w = (o->run == v->run ? 0.25 : 1) * ok[o->run] / (1 + d * d / (16 * h * h)), lim = 2.5 * step + 0.6 * d;
         den += w;
         pt e = psub(v->d, o->d);
         if (fmin(vote_off(e, v->t), vote_off(e, o->t)) <= lim * lim) num += w;
@@ -13710,13 +13863,14 @@ static double vote_agrees(const vote *v, const vote *V, const int *at, const int
     return den > 0 ? num / den : 0;
 }
 
-/* the way the others on part s have it go at p, near that */
-static simil votes_move(const vote *V, const int *at, const int *of, int s, int run, const double *ok, double h, pt p, pt *a, double *w, double *all) {
-    int n = 0, most = at[s + 1] - at[s];
+/* the way those have it go there */
+static simil votes_move(int v0, int e, const vote *V, const votenear *N, const double *ok, double h, pt *a, double *w, double *all) {
+    const int run = V[v0].run, most = N->at[2 * v0 + e + 1] - N->at[2 * v0 + e];
+    int n = 0;
     *all = 0;
-    for (int k = at[s]; k < at[s + 1]; k++) {
-        const vote *o = &V[of[k]];
-        double x = 1 + pd2(p, o->p) / (16 * h * h), y = ok[o->run] / (x * x);
+    for (int k = N->at[2 * v0 + e]; k < N->at[2 * v0 + e + 1]; k++) {
+        const vote *o = &V[N->of[k]];
+        double x = 1 + (double)N->d[k] * N->d[k] / (16 * h * h), y = ok[o->run] / (x * x);
         if (o->run == run || y <= 0) continue;
         a[n] = o->p, a[most + n] = padd(o->p, o->d), w[n++] = y, *all += y;
     }
@@ -13743,6 +13897,55 @@ static int strand_onto(const gap *g, const strand *z, int key, int i) {
     return 0;
 }
 
+/* whether the track of a point runs another way in the other key (more than some 75 degrees off), or is less than a third as long there or
+ * more than three times: over the eight samples round it. A line is not drawn back to front from one drawing to the next */
+static int strand_turned(const gap *g, const strand *z, int i) {
+    const track *t = z->tk[i] >= 0 ? &g->tv.t[z->tk[i]] : NULL;
+    if (!t || t->kind != TK_PAIR || t->n < 6) return 0;
+    int a = z->tj[i] - 4, b = z->tj[i] + 4;
+    if (!t->closed) {
+        a = a < 0 ? 0 : a, b = b > t->n - 1 ? t->n - 1 : b;
+        while (a < z->tj[i] && !(sample_in(t, a, 0) && sample_in(t, a, 1))) a++;
+        while (b > z->tj[i] && !(sample_in(t, b, 0) && sample_in(t, b, 1))) b--;
+        if (b - a < 4) return 0;
+    } else a = (a + t->n) % t->n, b %= t->n;
+    pt p = psub(t->pa[b], t->pa[a]), q = psub(t->pb[b], t->pb[a]);
+    const double x = plen(p), y = plen(q);
+    return y < x / 3 || x < y / 3 || pdot(p, q) < 0.25 * x * y;
+}
+
+/* those round each, no further than far: from the parts on its two sides out, as far as one gets over what is in front */
+static int votes_near(reach *R, double far, const vote *V, int nv, votenear *N) {
+    const size_t nn = (size_t)R->w * R->h;
+    int *head = malloc(sizeof(int) * (nn + 1)), *next = malloc(sizeof(int) * 2 * (size_t)(nv + 1)), *node = malloc(sizeof(int) * 2 * (size_t)(nv + 1)), *was = malloc(sizeof(int) * (size_t)(nv + 1)), rc = -1, i;
+    if (!head || !next || !node || !was || !(N->at = calloc(2 * (size_t)nv + 1, sizeof(int)))) goto done;
+    R->far = (int)fmin(5 * far / R->ns, R->most);
+    for (size_t k = 0; k < nn; k++) head[k] = -1;
+    for (int v = 0; v < nv; v++) was[v] = -1;
+    for (int k = 0; k < 2 * nv; k++)
+        if ((node[k] = reach_node(R, V[k / 2].s[k & 1], V[k / 2].p)) >= 0) next[k] = head[node[k]], head[node[k]] = k;
+    for (int k = 0; k < 2 * nv; k++) {
+        N->at[k + 1] = N->n;
+        if (node[k] < 0) continue;
+        if (reach_start(R, &node[k], 1)) goto done;
+        for (was[k / 2] = k; (i = reach_next(R)) >= 0;)
+            for (int j = head[i]; j >= 0; j = next[j]) {
+                if (was[j / 2] == k) continue;
+                int *of = xgrow(N->of, &N->cap, N->n + 1, sizeof(int));
+                if (of) N->of = of;
+                float *d = of ? xgrow(N->d, &N->capd, N->n + 1, sizeof(float)) : NULL;
+                if (!d) goto done;
+                N->d = d, was[j / 2] = k, N->of[N->n] = j / 2, N->d[N->n++] = (float)(R->d[i] * R->ns / 5);
+            }
+        if (i < -1) goto done;
+        N->at[k + 1] = N->n;
+    }
+    rc = 0;
+done:
+    free(head), free(next), free(node), free(was);
+    return rc;
+}
+
 static int strands_vote(gap *g, int key) {
     const parts *pp = &g->pp[key];
     const motion *H = &g->held[key];
@@ -13750,15 +13953,18 @@ static int strands_vote(gap *g, int key) {
     const int z = g->back - 1, ns = g->nst[key], every = 4;
     int nv = 0, nr = 0, tot = 0, cap = 0, rc = -1, nf = 0, onto = 0;
     vote *V = NULL;
+    votenear N;
+    reach R;
+    memset(&N, 0, sizeof N);
     for (int si = 0; si < ns; si++) tot += S[si].n;
     int *run = malloc(sizeof(int) * (size_t)(tot + 1)), *o0 = malloc(sizeof(int) * (size_t)(ns + 1)), *side = malloc(sizeof(int) * 2 * (size_t)(tot + 1));
-    int *at = calloc((size_t)pp->n + 2, sizeof(int)), *of = NULL, *aat = calloc((size_t)pp->n + 2, sizeof(int)), *aof = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1)), *fi = malloc(sizeof(int) * (size_t)(H->nv + 1));
+    int *ahead = NULL, *anext = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1)), *awas = malloc(sizeof(int) * (size_t)(H->nv + 1)), *fi = malloc(sizeof(int) * (size_t)(H->nv + 1));
     unsigned char *sure = calloc((size_t)H->nv + 1, 1);
     double *ok = NULL, *w = NULL;
     pt *a = NULL, *fp = malloc(sizeof(pt) * (size_t)(H->nv + 1)), *ep = NULL, *et = NULL;
     grid ge, gf;
     memset(&ge, 0, sizeof ge), memset(&gf, 0, sizeof gf);
-    if (!run || !o0 || !side || !at || !aat || !aof || !fi || !sure || !fp) goto done;
+    if (reach_build(g, key, 16 * g->h, g->h, &R) || !run || !o0 || !side || !anext || !awas || !fi || !sure || !fp) goto done;
     /* the parts on both sides of each point that do not lie behind; the stretches, and their votes */
     for (int si = 0, o = 0; si < ns; o += S[si++].n) {
         const strand *q = &S[si];
@@ -13772,7 +13978,7 @@ static int strands_vote(gap *g, int key) {
         }
         for (int i = 0, from = 0; i < q->n; i++) {
             int has = q->how[i] != GO_BEHIND && q->how[i] != GO_OWN && strand_goes(g, q, key, i, &d);
-            if (has && strand_onto(g, q, key, i)) has = 0, onto++;
+            if (has && (strand_turned(g, q, i) || strand_onto(g, q, key, i))) has = 0, onto++;
             run[o + i] = !has ? -1 : i && run[o + i - 1] >= 0 && pd2(d, was) < 4 * g->step * g->step ? run[o + i - 1] : nr++;
             was = d;
             if (!has) continue;
@@ -13785,17 +13991,7 @@ static int strands_vote(gap *g, int key) {
             V = nw, V[nv++] = (vote){q->p[i], d, track_way(q->p, q->n, q->closed, i), run[o + i], si, i, {s[0], s[1] == s[0] ? -1 : s[1]}};
         }
     }
-    ok = malloc(sizeof(double) * 5 * (size_t)(nr + 1)), of = malloc(sizeof(int) * 2 * (size_t)(nv + 1));
-    if (!ok || !of) goto done;
-    for (int pass = 0; pass < 2; pass++) {
-        for (int v = 0; v < nv; v++)
-            for (int e = 0; e < 2; e++) {
-                if (V[v].s[e] < 0) continue;
-                if (pass) of[at[V[v].s[e] + 1]++] = v;
-                else at[V[v].s[e] + 2]++;
-            }
-        for (int s = 0; s < pp->n && !pass; s++) at[s + 2] += at[s + 1];
-    }
+    if (!(ok = malloc(sizeof(double) * 5 * (size_t)(nr + 1))) || votes_near(&R, 4 * g->h, V, nv, &N)) goto done;
     double *sum = ok + nr + 1, *num = ok + 2 * (nr + 1), *way = ok + 3 * (nr + 1), *got = ok + 4 * (nr + 1);
     for (int r = 0; r < nr; r++) ok[r] = 1, way[r] = 0;
     for (int round = 0; round < 8; round++) {
@@ -13803,8 +13999,8 @@ static int strands_vote(gap *g, int key) {
         for (int v = 0; v < nv; v++) {
             double most = 0, all;
             for (int e = 0; e < 2; e++)
-                if (V[v].s[e] >= 0) most = fmax(most, vote_agrees(&V[v], V, at, of, V[v].s[e], ok, g->h, &all));
-            sum[V[v].run] += most, num[V[v].run]++;
+                if (N.at[2 * v + e + 1] > N.at[2 * v + e]) most = fmax(most, vote_agrees(v, e, V, &N, ok, g->h, g->step, &all));
+            if (N.at[2 * v + 2] > N.at[2 * v]) sum[V[v].run] += most, num[V[v].run]++;
         }
         for (int r = 0; r < nr; r++) {
             double x = got[r] = num[r] > 0 ? sum[r] / num[r] : 1;
@@ -13817,7 +14013,7 @@ static int strands_vote(gap *g, int key) {
         const strand *O = g->st[!key];
         int m = 0, most = 0;
         for (int si = 0; si < g->nst[!key]; si++) m += O[si].n;
-        for (int s = 0; s < pp->n; s++) most = at[s + 1] - at[s] > most ? at[s + 1] - at[s] : most;
+        for (int k = 0; k < 2 * nv; k++) most = N.at[k + 1] - N.at[k] > most ? N.at[k + 1] - N.at[k] : most;
         ep = malloc(sizeof(pt) * (size_t)(m + 1)), et = malloc(sizeof(pt) * (size_t)(m + 1)), a = malloc(sizeof(pt) * 2 * (size_t)(most + 1)), w = malloc(sizeof(double) * (size_t)(most + 1));
         if (!ep || !et || !a || !w) goto done;
         m = 0;
@@ -13829,10 +14025,10 @@ static int strands_vote(gap *g, int key) {
             double most_d = 0, all[2] = {0, 0};
             if (got[V[v].run] >= 0.5) continue;
             for (int e = 0; e < 2; e++)
-                if (V[v].s[e] >= 0) vote_agrees(&V[v], V, at, of, V[v].s[e], ok, g->h, &all[e]);
+                vote_agrees(v, e, V, &N, ok, g->h, g->step, &all[e]);
             int e = all[1] > all[0];
             if (V[v].s[e] < 0) continue;
-            simil T = votes_move(V, at, of, V[v].s[e], V[v].run, ok, g->h, V[v].p, a, w, &most_d);
+            simil T = votes_move(v, e, V, &N, ok, g->h, a, w, &most_d);
             if (most_d <= 0) continue;
             pt t = V[v].t, q = sim_apply(&T, V[v].p), c = padd(V[v].p, pmul(P(-t.y, t.x), (e ? -1 : 1) * (0.5 * S[V[v].st].w[2 * V[v].i] + 2.4 * g->step)));
             double l = sqrt(T.lr * T.lr + T.li * T.li);
@@ -13846,7 +14042,7 @@ static int strands_vote(gap *g, int key) {
         }
     }
     for (int r = 0; r < nr; r++) ok[r] = got[r] >= 0.5 || 2 * way[r] < num[r];
-    /* the anchors that are sure, by part, and all of them */
+    /* the anchors that are sure, by the nodes they are at, and all of them */
     for (int k = 0; k < g->nrail[key]; k++) {
         const rail *r = &g->rails[key][k];
         for (int y = 0; y < r->na && r->st >= 0; y++) {
@@ -13855,20 +14051,16 @@ static int strands_vote(gap *g, int key) {
             if (sure[v]) fp[nf] = H->va[v], fi[nf++] = v;
         }
     }
-    for (int pass = 0; pass < 2; pass++) {
-        for (int v = 0; v < H->nv; v++)
-            for (int e = 0; e < 2; e++) {
-                int s = g->hside[key][2 * v + e];
-                if (!sure[v] || s < 0 || (e && s == g->hside[key][2 * v])) continue;
-                if (pass) aof[aat[s + 1]++] = v;
-                else aat[s + 2]++;
-            }
-        for (int s = 0; s < pp->n && !pass; s++) aat[s + 2] += aat[s + 1];
+    if (!(ahead = malloc(sizeof(int) * ((size_t)R.w * R.h + 1)))) goto done;
+    for (size_t k = 0; k < (size_t)R.w * R.h; k++) ahead[k] = -1;
+    for (int k = 0; k < 2 * H->nv; k++) {
+        const int i = sure[k / 2] ? reach_node(&R, g->hside[key][k], H->va[k / 2]) : -1;
+        if (i >= 0) anext[k] = ahead[i], ahead[i] = k;
     }
+    for (int v = 0; v < H->nv; v++) awas[v] = -1;
+    R.far = R.most;
     if (nf > 0 && grid_build(&gf, fp, nf, g->h)) goto done;
-    int *list = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1));
-    if (!list) goto done;
-    for (int si = 0; si < ns; si++) {
+    for (int si = 0, look = 0; si < ns; si++) {
         strand *q = &g->st[key][si];
         int any = 0;
         for (int i = 0; i < q->n; i++) {
@@ -13878,26 +14070,22 @@ static int strands_vote(gap *g, int key) {
             q->how[i] = GO_PART, any = 1;
         }
         if (!any) continue;
-        if (!(q->anc = calloc((size_t)q->n * IB_K, sizeof(int))) || !(q->aw = calloc((size_t)q->n * IB_K, sizeof(double)))) {
-            free(list);
-            goto done;
-        }
+        if (!(q->anc = calloc((size_t)q->n * IB_K, sizeof(int))) || !(q->aw = calloc((size_t)q->n * IB_K, sizeof(double)))) goto done;
         for (int i = 0; i < q->n; i++) {
             if (q->how[i] != GO_PART) continue;
-            int s[2] = {-1, -1}, n = 0;
-            for (int d = 0; d < q->n && s[0] < 0 && s[1] < 0 && d <= 6; d++)
+            int from[2] = {-1, -1}, *an = q->anc + (size_t)i * IB_K, m;
+            for (int d = 0; d < q->n && from[0] < 0 && from[1] < 0 && d <= 6; d++)
                 for (int e = -1; e <= 1; e += 2)
-                    if (i + e * d >= 0 && i + e * d < q->n && s[0] < 0 && s[1] < 0) s[0] = side[2 * (o0[si] + i + e * d)], s[1] = side[2 * (o0[si] + i + e * d) + 1];
-            for (int e = 0; e < 2; e++)
-                if (s[e] >= 0 && !(e && s[1] == s[0])) memcpy(list + n, aof + aat[s[e]], sizeof(int) * (size_t)(aat[s[e] + 1] - aat[s[e]])), n += aat[s[e] + 1] - aat[s[e]];
-            if (anchors_among(H, list, n, NULL, q->p[i], q->anc + (size_t)i * IB_K, q->aw + (size_t)i * IB_K) >= 3) continue;
-            near_anchors(&gf, fp, q->p[i], g->h * g->h, q->anc + (size_t)i * IB_K, q->aw + (size_t)i * IB_K);
-            for (int j = 0; j < IB_K; j++) q->anc[(size_t)i * IB_K + j] = fi[q->anc[(size_t)i * IB_K + j]];
+                    if (i + e * d >= 0 && i + e * d < q->n && from[0] < 0 && from[1] < 0)
+                        for (int k = 0; k < 2; k++) from[k] = reach_node(&R, side[2 * (o0[si] + i + e * d) + k], q->p[i + e * d]);
+            if ((m = reach_anchors(&R, from, g->h, ahead, anext, awas, look++, an, q->aw + (size_t)i * IB_K)) < 0) goto done;
+            if (m) continue;
+            near_anchors(&gf, fp, q->p[i], g->h * g->h, an, q->aw + (size_t)i * IB_K);
+            for (int j = 0; j < IB_K; j++) an[j] = fi[an[j]];
         }
     }
-    free(list);
     if (getenv("B1U_IB_LID")) {
-        if (onto) fprintf(stderr, "ib: key %d: %d points of lines in front were taken onto lines behind\n", key + 1, onto);
+        if (onto) fprintf(stderr, "ib: key %d: %d points of lines in front were taken onto lines behind, or back to front\n", key + 1, onto);
         for (int r = 0; r < nr; r++) {
             int x = 0, si = 0, n = 0;
             if (ok[r]) continue;
@@ -13910,7 +14098,8 @@ static int strands_vote(gap *g, int key) {
     }
     rc = 0;
 done:
-    free(run), free(o0), free(side), free(at), free(of), free(aat), free(aof), free(fi), free(sure), free(ok), free(w), free(a), free(fp), free(ep), free(et), free(V);
+    free(run), free(o0), free(side), free(ahead), free(anext), free(awas), free(fi), free(sure), free(ok), free(w), free(a), free(fp), free(ep), free(et), free(V), free(N.at), free(N.of), free(N.d);
+    reach_free(&R);
     grid_free(&ge), grid_free(&gf);
     return rc;
 }
