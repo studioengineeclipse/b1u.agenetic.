@@ -10,13 +10,16 @@ that builds with only a C compiler, `libc`, `libm`, and pthreads, and no third-p
 libraries.
 
 B1U also works from drawings: it traces frames and keys into SVG and draws the in-betweens.
-See [docs/VECTOR.md](docs/VECTOR.md). Two trained networks can help there, and both only
-redraw pictures you give them:
+See [docs/VECTOR.md](docs/VECTOR.md). Three trained networks can help there. They only work
+on pictures you give them:
 
-- a small one is built in: `realesr-animevideov3` from
-  [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause, 1.25 MB). It enlarges
-  anime frames four times with sharp lines. `b1u enlarge` and `b1u vectorize --mode ink` use it,
-  run by B1U's own C code;
+- two are built in, and B1U's own C code runs them:
+  - `realesr-animevideov3` from [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)
+    (BSD-3-Clause, 1.25 MB). It enlarges anime frames four times with sharp lines.
+    `b1u enlarge` and `b1u vectorize --mode ink` use it;
+  - RIFE 4.25 from [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) (MIT, 11.4 MB).
+    It finds how everything moves from one key drawing to the next. `b1u inbetween` uses it
+    for inked and painted keys;
 - a large one is optional: Baidu's Unlimited-SVG, run as a Python sidecar, traces pictures into
   SVG. Without it `b1u vectorize` uses B1U's own tracer in C.
 
@@ -268,12 +271,20 @@ Chromium hints the glyphs and B1U does not. Not yet: `textPath`, right-to-left t
 complex scripts and colour emoji.
 
 **In-betweens.** `b1u inbetween` draws the frames between key drawings, the way an
-animator's in-betweens are drawn. It pairs the lines of the keys and moves them as rigidly
-as the keys allow, so a part that turns swings on an arc about its pivot and keeps its
-volume. Lines that do not move stay exactly still. Three or more keys carry the motion
-along a circle spline through them, so a breakdown bends the path. The spacing has slow
-out and slow in, anticipation and overshoot, on ones, twos or threes. Keys are SVGs, or
-pictures of pencil keys traced as line art. See [docs/VECTOR.md](docs/VECTOR.md).
+animator's in-betweens are drawn. The spacing has slow out and slow in, anticipation and
+overshoot, on ones, twos or threes. What does not move between the keys stays still. It has
+two ways to work:
+
+- Inked and painted keys are carried. A trained network (RIFE 4.25) finds where everything
+  goes. Each in-between is the nearer key, moved whole and traced again, so lines keep their
+  weight and nothing fades or doubles.
+- Pencil keys, and SVGs drawn by hand, go by their lines. The lines of the keys are paired and
+  moved as rigidly as the keys allow, so a part that turns swings on an arc about its pivot
+  and keeps its volume. Three or more keys carry the motion along a circle spline through
+  them, so a breakdown bends the path.
+
+Keys are SVGs, or pictures that the native tracer traces first. See
+[docs/VECTOR.md](docs/VECTOR.md).
 
 **Scenes.** A `.b1v` scene animates SVG layers into video: eased keys, an idle sway, and a
 camera with per-layer depth for parallax. Sequence layers play traced frames, with
@@ -455,7 +466,7 @@ Live streaming adapts resolution to hold the requested frame rate.
 
 ## What is real, precisely
 
-- **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library (the one built-in network runs in B1U's own C code). Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
+- **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library (the two built-in networks run in B1U's own C code). Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
 - **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
 - **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer posterizes soft film frames into bands of flat or shaded regions, and its line-art mode gives each stroke one width. Its ink mode keeps tapering lines and solid blacks; it first enlarges the frame with a network from Real-ESRGAN, which guesses fine detail, and the SVG says so. Drawing, animating and encoding the SVGs are B1U's own code.
@@ -473,7 +484,7 @@ src/motion/      KAGENASHI JMV motion-design compiler + director
 src/paint/       PAINT dense 2.5D painter (forest, corridor) + parameter registry; STROKE finish (oil, sketch)
 src/synth/       SYNTH: corpus learning, PatchMatch/EM pixel synthesis on the stacked fabric
 src/svg/         SVG reader + rasterizer (Skia's analytic coverage, ported), filters, font reader + text layout, vector scenes (.b1v), tracing plumbing, native tracer (colour, line art, ink), in-betweener
-src/nn/          the enlarger: Real-ESRGAN's anime network (weights as a .b1w pack, with its licence) and the C code that runs it
+src/nn/          the two built-in networks, each with its weights as a .b1w pack, its licence and the C code that runs it: the enlarger (Real-ESRGAN's anime network) and the motion between two pictures (RIFE 4.25)
 src/audio/       music, foley, formant voice
 src/quantum/     state-vector circuits on the fabric, .b1q interpreter
 src/serve/       HTTP live studio
@@ -482,7 +493,7 @@ tests/           unit/property tests, CLI integration script
 examples/        atom programs, quantum circuits, game demo
 tools/eval/      evaluation gate (Python): metrics, baseline, regression check
 tools/usvg/      Unlimited-SVG sidecar (Python): image -> SVG on CUDA or CPU, used by b1u vectorize
-tools/nn/        packs the enlarger's published weights into a .b1w (Python, checks their SHA-256)
+tools/nn/        pack the two networks' published weights into .b1w files (Python, checks their SHA-256)
 tools/b1w-rs/    independent .b1w reader/verifier/writer (Rust, std only): format conformance
 tools/farm/      render farm (Go, stdlib only): shards a video across processes, bit-identical
 tools/api/       the HTTP API as a typed contract + client (TypeScript), with a contract test

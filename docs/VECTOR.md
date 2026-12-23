@@ -24,12 +24,15 @@ The pictures it traces come from somewhere else: your references, frames of a cl
 art you made. B1U's text prompts still go to the procedural engine. The procedural
 painter (PAINT/STROKE) is kept as it is; no further work is planned on it.
 
-Two parts of B1U are machine learning, and both work on pictures you give them:
+Three parts of B1U are machine learning, and all work on pictures you give them:
 
 - Unlimited-SVG, which is optional. It runs inside `b1u vectorize`, in Python (PyTorch), as
   a separate process.
 - The enlarger (below), a small network from Real-ESRGAN whose trained numbers are built
   into the library. `b1u enlarge` and the native tracer's ink mode use it.
+- The motion network (below), RIFE 4.25 from Practical-RIFE, whose trained numbers are built in
+  too. It finds where everything in one key drawing goes in the next. `b1u inbetween` uses it
+  for inked and painted keys.
 
 Everything else is B1U's own C code: tracing, reading SVG, rasterizing, animating, encoding.
 
@@ -254,6 +257,33 @@ own C, with no ML runtime.
 
 `include/b1u/enlarge.h` is the C interface.
 
+## The motion network
+
+To draw what lies between two keys, one has to know where everything in the first goes in the
+second. For inked and painted keys `b1u inbetween` asks a trained network (**Carrying**, below).
+
+It is RIFE 4.25, from [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) by hzwer and
+others, trained by them on video. Its licence is MIT (`src/nn/LICENSE.rife`). It has 5,664,776
+trained numbers. The code that runs it (`src/nn/flow.c`) is B1U's own C, with no ML runtime.
+
+- **What is used.** RIFE is made to mix the picture between two video frames from both of them.
+  B1U does not use that picture: between drawings it shows lines twice, or faint. It uses the
+  motion: for each pixel of the picture part-way, where the same thing is in either key.
+- **The weights** are in `src/nn/rife-4.25.b1w`, a sealed pack (`b1u tensor info` lists it). They
+  are the published numbers; the convolutions' are rounded to 16-bit floats. `tools/nn/pack_rife.py`
+  made the pack from `model.safetensors` of the Hugging Face repository `mlx-community/RIFE-4.25`,
+  and refuses any file with another SHA-256. The pack (11.4 MB) is linked into the library. A
+  build with `-DB1U_NO_PACKS` leaves it out, and inked keys are then in-betweened by lines.
+- **Against PyTorch** running the same network with the same 16-bit weights, 25 places of a test
+  picture gave the same motion to a hundredth of a pixel, for two orders of its steps.
+- **The same bits everywhere.** Each output of a convolution is one sum in a fixed order, so the
+  vector width, the compiler and the number of threads make no difference.
+- **Speed.** A whole in-between at 1328 × 748, with this network asked up to four times and all
+  that **Carrying** does, took 7 to 10 s on one thread. The 171 in-betweens of a 15-second scene
+  took 7.5 minutes in four processes of one thread each, on a Xeon with AVX-512.
+
+`include/b1u/flow.h` is the C interface.
+
 ## Setup
 
 The sidecar is `tools/usvg/vectorize.py`. It needs:
@@ -337,6 +367,79 @@ b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swin
 b1u inbetween a.svg b.svg -o ib/ --on 1 --ease out --overshoot 0.1   # leave slowly, pass the key, settle
 b1u animate ib/ -o shot.avi                                     # play it back: cut, not cross-faded
 ```
+
+There are two ways to make the drawings, and `--by auto|lines|carry` picks one:
+
+- **By carrying**: each drawing is the nearer key, carried whole to where it is at that moment and
+  traced again. The motion network says where everything goes. `auto`, the default, does this for
+  inked and painted keys (drawings of the native tracer's ink mode).
+- **By lines**: the lines of the keys are paired, and each is moved from the one to the other. This
+  needs no network. `auto` does it for all other keys: pencil keys, and SVGs drawn by hand.
+
+### Carrying
+
+A cel is moved under the camera; it does not melt into the next one. So a carried drawing is not a
+mix of two keys. All of it is the nearer key, so its lines keep their weight and its shapes stay
+closed. Only where that key cannot know what is there, because something was in front of it or its
+frame ended, does the other key show.
+
+1. **The keys are drawn large**: a whole number of pixels to a unit, about 2656 pixels along the
+   longer side (`--size`). The motion is worked out at half that size.
+2. **The motion** at that moment comes from the network. Close to a key the network is unreliable: it
+   hardly moves the nearer key and loses the farther one. So it is asked only between a quarter and
+   three quarters of the way, and step 5 does the rest.
+3. **What holds still, holds.** Where both keys show the same thing at the same place (five by five
+   pixels, no colour more than 4% off), a move of up to two pixels is taken as none.
+4. **The motion is calmed.** As it comes, it swings by a pixel or two across every line and squeezes
+   lines. Each place takes the mean of the motion round it (within 12 pixels), weighed by nearness,
+   by how alike the motion is, so that a border between two moving parts stays, and by how much is
+   drawn there, since lines know where they go and flat colour does not.
+5. **The motion is timed.** A thing should go from where it is in the first key to where it is in the
+   second straight, and by the share of the way that the timing chart says. So each place is shifted
+   to where it belongs at that moment. That needs both ends. Where only one key shows a thing, it
+   takes the shift of what is round it and goes its way. This is what makes slow in and slow out,
+   winding up and overshoot come out right.
+6. **Lines keep their shape.** Where a part was drawn anew (the spikes of hair in the wind), there is
+   nothing to find, and the network's guess bends or notches lines that run smoothly in the key. The
+   motion along a line shows it: how much it draws the line out, and how much it turns one stretch of
+   the line against the next. That is taken twice: over 3 pixels each way, which finds hooks and
+   steps, and over 12 along the line, which finds notches and bumps too wide to look bent at any one
+   place. So, on cells of 4 by 4 pixels, a line keeps its own motion only as far as it is not bent
+   (half of it at 10%, hardly any at 20%). Near a bend, that also goes for what the two
+   keys do not agree on: the stretch between two bends is not bent, but as wrong as they are. For the
+   rest, the line goes with what is round it (within 48 pixels) as one stiff piece: moved and turned,
+   not bent. Only what is of the same thing counts: what lines run to, and what lies inside them, but
+   not what is on the other side of the ground, by which the largest flat areas are meant. (A scarf's
+   edge that flutters close under a still spark is not held back by it.) What the motion folds over or
+   draws out, where one thing passes into another, is not counted as drawn.
+7. **Flat colour goes with the lines.** Flat colour does not show where it goes, and the network guesses.
+   A wrong guess beside a line pulls in a bit of the next line or frays the edge of this one. So only
+   what is drawn has a say, and flat colour goes with the lines nearest to it. Steps 6 and 7 are done
+   three times over, because what is mended carries what is next to it.
+8. **Which key shows.** Wherever the two carried keys differ, each place is given to one of them. The
+   nearer key has it unless the drawing would be torn, that is, unless places side by side would show
+   what is not side by side in the key. Half-way between the keys neither is nearer, and each place
+   may go to either. A least cut (`src/core/cut.h`) weighs tears, the steps along the border between
+   the keys, and places outside a key's frame against each other. The first few pixels outside count
+   little: lines that the frame cuts are drawn on there as they are at its edge. From 16 on, the key
+   is taken to know nothing.
+9. **The best of up to four.** The network works in steps, from coarse to fine, and their order can
+   be chosen. Coarse steps find big moves, fine ones put lines on lines. Steps 2 to 8 are done for one
+   order. Where that tears the drawing or bends its lines, they are done for a second one, and where
+   both come out badly, for two more. Half-way, steps 6 to 8 are also done with the other key as the
+   one the drawing is made of. What tears and bends least is kept. Tears within 16 pixels of the
+   picture's edge count a tenth: things come in and go out there, whichever way it is.
+10. **It is drawn and traced again.** The key is painted at full size, each pixel by a cubic through 16
+    of the key's, and the ink tracer makes the drawing of it. The SVG's comment says how it was made.
+
+Not carried well:
+
+- a part the animator redrew in another shape stays in the nearer key's shape until the middle, and
+  is in the other's after it, as in the lines' way (no shape is melted into another);
+- a swing of a large part of the frame between two drawings: the network can lose it;
+- the move between two keys is straight. `--straight`, `--match` and `--tolerance` have no effect.
+
+### By lines
 
 **Pairing the lines.** The keys' lines are paired in one of three ways:
 
@@ -1284,6 +1387,13 @@ circle spline through the keys' centres, so a breakdown bends its path.
 - `--on 1|2|3` draws on ones, twos (the default) or threes, at `--fps` (24);
 - `--at f1,f2,...` puts the keys on frames; else they are `--every` frames apart (12).
 
+**The way.**
+
+- `--by auto|lines|carry`: see above. `auto` looks at how the keys were made;
+- `--size N` draws carried keys about N pixels along the longer side (2656). Half of that is quicker,
+  and coarser;
+- `--threads N` sets how many threads carrying uses (all the machine has).
+
 **Output.**
 
 - `ib_00000.svg` and so on: one file per drawing, named by its frame. The keys are copied
@@ -2152,7 +2262,24 @@ job's JSON.
     three);
   - one drawing at 576, 1,158 and 3,462 pixels wide, which traces alike;
   - broad lines in dark and in lighter grey: two strokes, and nothing of them left to the areas;
-  - pictures of one and two pixels, all paper and all black.
+  - pictures of one and two pixels, all paper and all black;
+  - a drawing whose units are not the picture's pixels: line widths and all the rest as large as
+    if they were.
+  For the motion network and carrying, they cover:
+  - the network: its name and licence, PyTorch's numbers for 25 places of a picture and two orders
+    of its steps, a face that goes where it was drawn, the bits every build gives (by their SHA-256),
+    one thread and five; and what is refused, with its reason (odd sizes, a pack with one bit
+    flipped, another pack, a missing one);
+  - the least cut, on small grids, against every way there is to cut them;
+  - carrying: a disc is on its way at three moments, round, its line whole and of its width, and
+    nothing of it shows twice; two keys that are the same give that drawing; the bytes every build
+    gives, on one thread and three; and a line whose motion was given a dent, close to another thing
+    that moves another way, gets most of it taken out while the rest of it and the other thing go
+    where they went; a line that turns counts as not bent, a wide notch in one does; and half-way, a
+    thing that the frame cuts in one key and that has another colour in the other is all of one key;
+  - in-betweens that are carried: on ones through three keys, the keys as they were, timing with a
+    step back at the start, the network named in each file, one thread and four, and which keys are
+    carried and which go by lines.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.

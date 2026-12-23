@@ -1738,6 +1738,7 @@ void b1u_ntrace_defaults(b1u_ntrace_opts *o) {
     o->detail = 0.5f;
     o->tolerance = 0.6f;
     o->smooth = 4;
+    o->zoom = 1;
     o->enlarge = 1;
 }
 

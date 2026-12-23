@@ -38,6 +38,7 @@
  */
 #include "b1u/core.h"
 #include "b1u/svg.h"
+#include "carried.h"
 #include "vgeom.h"
 
 #include <math.h>
@@ -14765,7 +14766,7 @@ static int tiers_build(gap *g) {
         for (int k = 0; k < all.n; k++)
             if (keep[k]) all.v[m++] = all.v[k];
         all.n = m, m = 0;
-        qsort(all.v, (size_t)all.n, sizeof(lying), cmp_lying_most);
+        if (all.n) qsort(all.v, (size_t)all.n, sizeof(lying), cmp_lying_most);
         for (int k = 0; k < all.n; k++) {
             if (!lies_above(&all, m, &on[key], all.v[k].b, all.v[k].a, np, seen, open)) all.v[m++] = all.v[k];
             else if (getenv("B1U_IB_LID")) {
@@ -15704,6 +15705,24 @@ static void stats_add(b1u_ib_stats *st, const gap *g) {
     st->by_order += g->by_order;
 }
 
+/* the motion network, when keys like d are to be carried and it can be had: 1. 0: they go by lines. -1 with
+ * err: they were to be carried and cannot be. */
+static int to_carry(const b1u_ib_opts *o, const drawing *d, b1u_flow_net **m, char *err, size_t errn) {
+    *m = NULL;
+    if (o->by == B1U_IB_BY_LINES || (o->by != B1U_IB_BY_CARRY && !d->kind)) return 0;
+    *m = b1u_flow_open(NULL, err, errn);
+    if (*m) return 1;
+    if (o->by == B1U_IB_BY_CARRY) return -1;
+    if (err && errn) err[0] = 0;
+    return 0;
+}
+
+/* what is said in a carried drawing about how it was made */
+static void carried_note(const b1u_flow_net *m, char *out, size_t n, const char *what) {
+    char name[64];
+    snprintf(out, n, "%s: the nearer key, carried by the motion that %s finds between the two, and traced again", what, b1u_flow_about(m, "name", name, sizeof name));
+}
+
 char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, const b1u_ib_opts *o, float u, size_t *len,
                   b1u_ib_stats *st, char *err, size_t errn) {
     b1u_ib_opts def;
@@ -15732,12 +15751,25 @@ char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, co
         if (err && errn) snprintf(err, errn, "out of memory");
         return NULL;
     }
+    char note[128];
+    snprintf(note, sizeof note, "an in-between by the B1U in-betweener, %d%% of the way from the first key to the second",
+             (int)floor(u * 100 + 0.5));
+    b1u_flow_net *net;
+    int way = to_carry(o, &A, &net, err, errn);
+    if (way) {
+        char more[256];
+        carried f = {.u = u, .note = more};
+        if (way > 0) carried_note(net, more, sizeof more, note), way = carried_go(net, svg_a, na, svg_b, nb, A.kind != NULL, o->size, &f, 1, o->threads, err, errn);
+        b1u_flow_close(net);
+        drawing_free(&A), drawing_free(&B);
+        if (way) return NULL;
+        if (len) *len = f.len;
+        if (st) st->drawings = st->carried = 1, st->ms = b1u_now_ms() - t0;
+        return f.svg;
+    }
     gap g;
     char *out = NULL;
     if (!gap_build(&g, &A, &B, o, err, errn)) {
-        char note[128];
-        snprintf(note, sizeof note, "an in-between by the B1U in-betweener, %d%% of the way from the first key to the second",
-                 (int)floor(u * 100 + 0.5));
         out = gap_frame(&g, u, o->arcs, P(0, 0), o->tolerance > 0 ? o->tolerance : 0.1, note, len);
         stats_add(st, &g);
         if (st) st->drawings = 1;
@@ -15746,6 +15778,26 @@ char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, co
     drawing_free(&A), drawing_free(&B);
     if (st) st->ms = b1u_now_ms() - t0;
     return out;
+}
+
+/* the drawings written so far: their frames */
+typedef struct {
+    int *f, n, cap;
+} shelf;
+
+/* the drawing at frame f, into its file. 0, or -1 with err. */
+static int put_drawing(shelf *s, const char *dir, int f, const char *text, size_t n, char *err, size_t errn) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s/ib_%05d.svg", dir, f);
+    if (!text || b1u_write_file(path, text, n)) {
+        snprintf(err, errn, "cannot write %s", path);
+        return -1;
+    }
+    int *nf = xgrow(s->f, &s->cap, s->n + 1, sizeof(int));
+    if (!nf) return -1;
+    s->f = nf;
+    s->f[s->n++] = f;
+    return 0;
 }
 
 int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const char *dir, b1u_ib_stats *st, char *err, size_t errn) {
@@ -15778,7 +15830,8 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     }
     drawing *D = calloc((size_t)n, sizeof(drawing));
     pt *K = calloc((size_t)n, sizeof(pt));
-    int *fr = NULL, nfr = 0, capfr = 0;
+    shelf out = {0};
+    b1u_flow_net *net = NULL;
     int rc = -1;
     if (!D || !K) goto done;
     for (int i = 0; i < n; i++) {
@@ -15801,8 +15854,37 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     }
     if (keys_ready(D, n)) goto done;
     for (int i = 0; i < n; i++) K[i] = D[i].ink;
-    double tiny = 0.002 * D[0].diag;
+    double tiny = 0.002 * D[0].diag, power = o->ease_power > 0 ? o->ease_power : 1;
+    if (to_carry(o, &D[0], &net, err, errn) < 0) goto done;
     for (int k = 0; k + 1 < n; k++) {
+        int f0 = keys[k].frame, f1 = keys[k + 1].frame;
+        int so = !keys[k].breakdown && (o->ease == B1U_IB_SLOW_OUT || o->ease == B1U_IB_SLOW_BOTH);
+        int si = !keys[k + 1].breakdown && (o->ease == B1U_IB_SLOW_IN || o->ease == B1U_IB_SLOW_BOTH);
+        if (put_drawing(&out, dir, f0, D[k].text, D[k].textn, err, errn)) goto done;
+        if (f0 + on >= f1) continue;
+        if (net) {
+            enum { NOTE = 256 };
+            int m = (f1 - f0 - 1) / on, bad;
+            carried *c = calloc((size_t)m, sizeof *c);
+            char *note = calloc((size_t)m, NOTE);
+            for (int i = 0; c && note && i < m; i++) {
+                int f = f0 + (i + 1) * on;
+                char what[160];
+                double u = gap_u((double)(f - f0) / (f1 - f0), k == 0, k + 2 == n, so, si, power, o->anticipation, o->overshoot);
+                snprintf(what, sizeof what, "frame %d: an in-between by the B1U in-betweener, %d%% of the way from key %d to key %d", f, (int)floor(u * 100 + 0.5), k + 1, k + 2);
+                carried_note(net, note + (size_t)i * NOTE, NOTE, what);
+                c[i].u = (float)u, c[i].note = note + (size_t)i * NOTE;
+            }
+            bad = !c || !note || carried_go(net, D[k].text, D[k].textn, D[k + 1].text, D[k + 1].textn, D[k].kind != NULL, o->size, c, m, o->threads, err, errn);
+            for (int i = 0; c && i < m; i++) {
+                if (!bad) bad = put_drawing(&out, dir, f0 + (i + 1) * on, c[i].svg, c[i].len, err, errn);
+                free(c[i].svg);
+            }
+            free(c), free(note);
+            if (bad) goto done;
+            if (st) st->carried += m;
+            continue;
+        }
         gap g;
         if (gap_build(&g, &D[k], &D[k + 1], o, err, errn)) {
             char tmp[512];
@@ -15812,72 +15894,40 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
             goto done;
         }
         stats_add(st, &g);
-        int f0 = keys[k].frame, f1 = keys[k + 1].frame;
-        int so = !keys[k].breakdown && (o->ease == B1U_IB_SLOW_OUT || o->ease == B1U_IB_SLOW_BOTH);
-        int si = !keys[k + 1].breakdown && (o->ease == B1U_IB_SLOW_IN || o->ease == B1U_IB_SLOW_BOTH);
-        for (int f = f0; f < f1; f += on) {
-            char path[4096];
-            snprintf(path, sizeof path, "%s/ib_%05d.svg", dir, f);
-            int werr;
-            if (f == f0) werr = b1u_write_file(path, D[k].text, D[k].textn);
-            else {
-                double tau = (double)(f - f0) / (f1 - f0);
-                double u = gap_u(tau, k == 0, k + 2 == n, so, si, o->ease_power > 0 ? o->ease_power : 1, o->anticipation, o->overshoot);
-                pt shift = P(0, 0);
-                if (o->arcs && n >= 3) { /* the bend of the path through the keys */
-                    pt S = circle_spline(K, n, k, u, tiny);
-                    pt gp = spiral_at(&g.M.gsim, g.M.gth, g.M.gsc, g.M.gca, g.M.gcb, u);
-                    pt L = padd(K[k], padd(psub(gp, g.M.gca), pmul(psub(psub(K[k + 1], K[k]), psub(g.M.gcb, g.M.gca)), u)));
-                    shift = psub(S, L);
-                }
-                char note[160];
-                snprintf(note, sizeof note, "frame %d: an in-between by the B1U in-betweener, %d%% of the way from key %d to key %d", f,
-                         (int)floor(u * 100 + 0.5), k + 1, k + 2);
-                size_t len = 0;
-                char *svg = gap_frame(&g, u, o->arcs, shift, tol, note, &len);
-                werr = svg ? b1u_write_file(path, svg, len) : -1;
-                free(svg);
+        for (int f = f0 + on; f < f1; f += on) {
+            double u = gap_u((double)(f - f0) / (f1 - f0), k == 0, k + 2 == n, so, si, power, o->anticipation, o->overshoot);
+            pt shift = P(0, 0);
+            if (o->arcs && n >= 3) { /* the bend of the path through the keys */
+                pt S = circle_spline(K, n, k, u, tiny);
+                pt gp = spiral_at(&g.M.gsim, g.M.gth, g.M.gsc, g.M.gca, g.M.gcb, u);
+                pt L = padd(K[k], padd(psub(gp, g.M.gca), pmul(psub(psub(K[k + 1], K[k]), psub(g.M.gcb, g.M.gca)), u)));
+                shift = psub(S, L);
             }
-            if (werr) {
-                snprintf(err, errn, "cannot write %s", path);
+            char note[160];
+            snprintf(note, sizeof note, "frame %d: an in-between by the B1U in-betweener, %d%% of the way from key %d to key %d", f,
+                     (int)floor(u * 100 + 0.5), k + 1, k + 2);
+            size_t len = 0;
+            char *svg = gap_frame(&g, u, o->arcs, shift, tol, note, &len);
+            int bad = put_drawing(&out, dir, f, svg, len, err, errn);
+            free(svg);
+            if (bad) {
                 gap_free(&g);
                 goto done;
             }
-            int *nf = xgrow(fr, &capfr, nfr + 1, sizeof(int));
-            if (!nf) {
-                gap_free(&g);
-                goto done;
-            }
-            fr = nf;
-            fr[nfr++] = f;
         }
         gap_free(&g);
     }
-    { /* the last key */
-        char path[4096];
-        int f = keys[n - 1].frame;
-        snprintf(path, sizeof path, "%s/ib_%05d.svg", dir, f);
-        if (b1u_write_file(path, D[n - 1].text, D[n - 1].textn)) {
-            snprintf(err, errn, "cannot write %s", path);
-            goto done;
-        }
-        int *nf = xgrow(fr, &capfr, nfr + 1, sizeof(int));
-        if (!nf) goto done;
-        fr = nf;
-        fr[nfr++] = f;
-    }
+    if (put_drawing(&out, dir, keys[n - 1].frame, D[n - 1].text, D[n - 1].textn, err, errn)) goto done;
     {
         char mp[4096];
         snprintf(mp, sizeof mp, "%s/frames.txt", dir);
         sbuf sb = {0};
         static const char *ON[4] = {"", "ones", "twos", "threes"};
-        sb_printf(&sb, "# b1u inbetween: %d keys, %d drawings on %s at %g fps (the keys are frames", n, nfr, on <= 3 ? ON[on] : "longer holds",
+        sb_printf(&sb, "# b1u inbetween: %d keys, %d drawings on %s at %g fps (the keys are frames", n, out.n, on <= 3 ? ON[on] : "longer holds",
                   fps);
         for (int i = 0; i < n; i++) sb_printf(&sb, " %d%s", keys[i].frame, keys[i].breakdown ? "b" : "");
         sb_str(&sb, ")\nfade 0\n");
-        for (int i = 0; i < nfr; i++) {
-            sb_printf(&sb, "%.4f ib_%05d.svg\n", fr[i] / fps, fr[i]);
-        }
+        for (int i = 0; i < out.n; i++) sb_printf(&sb, "%.4f ib_%05d.svg\n", out.f[i] / fps, out.f[i]);
         int bad = b1u_write_file(mp, sb.p, sb.n);
         free(sb.p);
         if (bad) {
@@ -15886,14 +15936,15 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
         }
     }
     if (st) {
-        st->drawings = nfr;
+        st->drawings = out.n;
         st->frames = keys[n - 1].frame - keys[0].frame + 1;
     }
     rc = 0;
 done:
     if (rc && err && errn && !err[0]) snprintf(err, errn, "out of memory");
     for (int i = 0; D && i < n; i++) drawing_free(&D[i]);
-    free(D), free(K), free(fr);
+    b1u_flow_close(net);
+    free(D), free(K), free(out.f);
     if (st) st->ms = b1u_now_ms() - t0;
     return rc;
 }

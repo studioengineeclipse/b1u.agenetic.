@@ -1672,7 +1672,9 @@ char *trace_ink(const labtab *T, const uint8_t *rgb, int w, int h, const b1u_ntr
     /* out, from the back */
     sbuf sb = {0};
     int segs = 0, ngrad = 0, blacks = 0;
-    sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", w, h, w, h);
+    double zoom = o->zoom > 0 ? o->zoom : 1;
+    S.s *= zoom; /* from here on it only turns samples into the drawing's units */
+    sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"0 0 %g %g\">\n", w / zoom, h / zoom, w / zoom, h / zoom);
     sb_str(&sb, enlarged ? "<!-- traced by the B1U ink tracer, from the picture enlarged by realesr-animevideov3 (Real-ESRGAN) -->\n"
                          : "<!-- traced by the B1U ink tracer (no model) -->\n");
     int areas = put_areas(&sb, &S, S.m, NULL, det, &segs, &ngrad);

@@ -7,10 +7,11 @@ ULP distance (how many representable floats apart two values are), and packs are
 with SHA-256.
 
 The parameters of B1U's own engine are authored by people or derived procedurally by the
-compilers, not trained. One pack holds trained weights: the enlarger's network
-(`src/nn/realesr-animevideov3.b1w`, from Real-ESRGAN; see [VECTOR.md](VECTOR.md)). Learned corpora (`b1u learn`, see [SYNTH.md](SYNTH.md)) are data, not fitted
-parameters: real frames with their sources and captions. Every pack records where its numbers
-came from.
+compilers, not trained. Two packs hold trained weights, both of networks made by others: the
+enlarger's (`src/nn/realesr-animevideov3.b1w`, from Real-ESRGAN) and the motion network's
+(`src/nn/rife-4.25.b1w`, from Practical-RIFE; see [VECTOR.md](VECTOR.md) for both). Learned
+corpora (`b1u learn`, see [SYNTH.md](SYNTH.md)) are data, not fitted parameters: real frames
+with their sources and captions. Every pack records where its numbers came from.
 
 ## Tensor
 

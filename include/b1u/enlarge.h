@@ -6,8 +6,8 @@
  * The network and its weights are not B1U's work: they are realesr-animevideov3 from Real-ESRGAN
  * (https://github.com/xinntao/Real-ESRGAN, Copyright (c) 2021, Xintao Wang, BSD 3-Clause; the
  * notice is in src/nn/LICENSE.realesrgan), an SRVGGNetCompact of 18 small convolutions trained
- * on anime video. It is the one trained model in the library. The code that runs it is B1U's:
- * plain C, the same bits on any number of threads and for any vector width.
+ * on anime video. The code that runs it is B1U's: plain C, the same bits on any number of threads
+ * and for any vector width.
  *
  * It redraws: detail finer than the picture holds is the network's guess, not a record.
  */

@@ -157,6 +157,7 @@ typedef struct {
     float smooth;    /* smoothing passes between corners (default 4; ink mode has its own) */
     int enlarge;     /* ink mode: 1 (the default) enlarges with the network first, 0 smoothly */
     int threads;     /* for the network: 0 (the default) one per processor; the result is the same */
+    float zoom;      /* ink mode: pixels of the picture to one unit of the drawing (1): what is drawn larger than it is */
 } b1u_ntrace_opts;
 
 typedef struct {
@@ -179,7 +180,12 @@ int b1u_ntrace_file(const char *in, const char *out, const b1u_ntrace_opts *o, b
 int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, size_t errn);
 
 /* ---- the in-betweener (src/svg/inbetween.c): the drawings between key drawings, made as an
- * animator's in-betweens are. The keys' lines are paired (by element id, by drawing order when
+ * animator's in-betweens are, in one of two ways (by, below).
+ * By carrying (b1u/carry.h), for inked and painted keys: a trained network finds where everything
+ * goes, and each drawing is the nearer key carried whole to where it is at that moment, and traced
+ * again; spacing, anticipation and overshoot as below, straight from key to key (arcs, match and
+ * tolerance have no effect).
+ * By lines, for all other keys: the keys' lines are paired (by element id, by drawing order when
  * the keys have the same structure, else by registering one drawing onto the other: where each
  * region went is found as a block matcher finds motion, coarse to fine, so the features that slide
  * across a turning head go with each other and not with the hair round them), and the
@@ -201,6 +207,10 @@ int b1u_image_load(const char *path, uint8_t **rgba, int *w, int *h, char *err, 
 #define B1U_IB_SLOW_IN 2   /* arrive at each key slowly */
 #define B1U_IB_SLOW_BOTH 3 /* both: the usual chart */
 
+#define B1U_IB_BY_AUTO 0  /* carried when the keys are the ink tracer's drawings and the library has the network, else by lines */
+#define B1U_IB_BY_LINES 1
+#define B1U_IB_BY_CARRY 2
+
 #define B1U_IB_MATCH_AUTO 0  /* ids, then the drawing order when the keys have the same structure, else geometry */
 #define B1U_IB_MATCH_ORDER 1 /* shape i with shape i (the keys must have the same structure) */
 #define B1U_IB_MATCH_SHAPE 2 /* geometry only: register the drawings and pair the lines that land on each other */
@@ -215,6 +225,10 @@ typedef struct {
     int match;          /* B1U_IB_MATCH_* */
     int arcs;           /* 1: parts move on arcs (the default); 0: straight lines, for comparison */
     float tolerance;    /* curve fit tolerance of the written paths, in drawing units (0.1) */
+    int by;             /* how: B1U_IB_BY_* */
+    int threads;        /* carrying: 0 one per processor; the result is the same */
+    int size;           /* carrying: how many pixels wide (or high) the keys are drawn for it, about; 0: 2656, which
+                         * suits the network and the tracer; fewer are quicker and coarser */
 } b1u_ib_opts;
 
 typedef struct {
@@ -232,6 +246,7 @@ typedef struct {
     int vertices;     /* the motion meshes' vertices and the links between them (over all gaps) */
     int links;
     int by_order;     /* gaps whose keys were paired by structure (the rest by ids or geometry) */
+    int carried;      /* drawings made by carrying (no lines are paired for them) */
     double ms;
 } b1u_ib_stats;
 

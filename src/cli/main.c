@@ -1501,7 +1501,18 @@ static int cmd_inbetween(int argc, char **argv) {
                 fprintf(stderr, "b1u inbetween: --match is auto, order or shape\n");
                 return 2;
             }
-        } else if (!strcmp(a, "--straight")) o.arcs = 0;
+        } else if (!strcmp(a, "--by") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "auto")) o.by = B1U_IB_BY_AUTO;
+            else if (!strcmp(m, "lines")) o.by = B1U_IB_BY_LINES;
+            else if (!strcmp(m, "carry")) o.by = B1U_IB_BY_CARRY;
+            else {
+                fprintf(stderr, "b1u inbetween: --by is auto, lines or carry\n");
+                return 2;
+            }
+        } else if (!strcmp(a, "--threads") && i + 1 < argc) o.threads = (int)num("--threads", argv[++i], 0, 256);
+        else if (!strcmp(a, "--size") && i + 1 < argc) o.size = (int)num("--size", argv[++i], 0, 8192);
+        else if (!strcmp(a, "--straight")) o.arcs = 0;
         else if (!strcmp(a, "--tolerance") && i + 1 < argc) o.tolerance = num("--tolerance", argv[++i], 0.01f, 10);
         else if (!strcmp(a, "--mode") && i + 1 < argc) {
             if (!ntrace_mode(argv[++i], &no.mode)) {
@@ -1519,9 +1530,13 @@ static int cmd_inbetween(int argc, char **argv) {
     if (nin < 2 || !out) {
         fprintf(stderr, "b1u inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24 | --every 12] [--on 1|2|3] [--fps 24]\n"
                         "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--anticipate 0.15] [--overshoot 0.1]\n"
-                        "              [--match auto|order|shape] [--straight] [--tolerance 0.1] [--mode line|ink|color|auto]\n"
+                        "              [--by auto|lines|carry] [--size 2656] [--threads n] [--match auto|order|shape] [--straight] [--tolerance 0.1]\n"
+                        "              [--mode line|ink|color|auto]\n"
                         "              [--png] [--video out.gif|.avi|.y4m]\n"
-                        "  keys are SVGs, or pictures traced natively first (as line art: pencil and ink keys; colour is not carried);\n"
+                        "  keys are SVGs, or pictures traced natively first (as line art; --mode ink for inked and painted ones, with their colours);\n"
+                        "  --by carry: each drawing is the nearer key moved whole, the way a trained network finds, and traced again;\n"
+                        "  --by lines: the keys' lines are paired and moved; auto carries inked keys and takes the lines of others;\n"
+                        "  --size: how large carried keys are drawn (pixels; half is a quick draft); --match, --straight, --tolerance: lines only;\n"
                         "  --at puts key i on frame at[i], else every --every frames;\n"
                         "  --breakdown names the keys (1 is the first) the motion passes through without cushions\n");
         return 2;
@@ -1572,9 +1587,11 @@ static int cmd_inbetween(int argc, char **argv) {
         return 1;
     }
     static const char *ON[4] = {"", "ones", "twos", "threes"};
-    fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: %d lines paired, %d only in the later key, %d only in the earlier; %s; %.1f ms\n", nin,
-            st.drawings, o.on <= 3 ? ON[o.on] : "longer holds", st.frames, (double)o.fps, st.paired, st.appearing, st.vanishing,
-            o.arcs ? "on arcs" : "straight", st.ms);
+    fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: ", nin, st.drawings, o.on <= 3 ? ON[o.on] : "longer holds", st.frames, (double)o.fps);
+    if (st.carried) fprintf(stderr, "%d of them the nearer key carried and traced again; %.1f ms\n", st.carried, st.ms);
+    else
+        fprintf(stderr, "%d lines paired, %d only in the later key, %d only in the earlier; %s; %.1f ms\n", st.paired, st.appearing, st.vanishing,
+                o.arcs ? "on arcs" : "straight", st.ms);
     fprintf(stderr, "  wrote %s/ib_*.svg and %s/frames.txt\n", out, out);
     if (png) {
         int k = 0;

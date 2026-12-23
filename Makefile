@@ -25,8 +25,9 @@ build/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-# the weights the enlarger's object holds
+# the weights that go into the library
 build/src/nn/enlarge_pack.o build/pic/src/nn/enlarge_pack.o: src/nn/realesr-animevideov3.b1w
+build/src/nn/flow_pack.o build/pic/src/nn/flow_pack.o: src/nn/rife-4.25.b1w
 
 build/libb1u.a: $(OBJ_LIB)
 	@mkdir -p build
@@ -36,7 +37,7 @@ bin/b1u: build/src/cli/main.o build/libb1u.a
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-bin/b1u-test: build/tests/test_main.o build/libb1u.a
+bin/b1u-test: build/tests/test_main.o build/tests/test_carry.o build/libb1u.a
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
@@ -138,4 +139,4 @@ clean:
 	rm -rf build bin
 
 .PHONY: all test clean eval cpp-test shared java-test csharp-test dart-test swift-test kotlin-test bindings-test
--include $(DEPS) $(OBJ_PIC:.o=.d) build/src/cli/main.d build/tests/test_main.d build/examples/game/game_demo.d
+-include $(DEPS) $(OBJ_PIC:.o=.d) build/src/cli/main.d build/tests/test_main.d build/tests/test_carry.d build/examples/game/game_demo.d

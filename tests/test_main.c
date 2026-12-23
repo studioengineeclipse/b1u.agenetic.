@@ -1,5 +1,5 @@
 /*
- * B1U unit + property tests. Run: ./bin/b1u-test
+ * B1U unit + property tests. Run: ./bin/b1u-test (all), or ./bin/b1u-test svg carry (those with such names)
  */
 #include <complex.h>
 #include <dirent.h>
@@ -10,8 +10,11 @@
 #include <unistd.h>
 
 #include "b1u/b1u.h"
+#include "b1u/carry.h"
 #include "b1u/ffi.h"
 #include "b1u/game.h"
+#include "../src/core/cut.h"
+#include "test_carry.h"
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond, ...)                                                                          \
@@ -4007,6 +4010,314 @@ static void test_enlarge(void) {
     }
 }
 
+/* ---- the motion network */
+
+/* a small picture out of whole numbers: a patterned wall and before it a face about (cx, cy) */
+static uint8_t *fl_picture(int w, int h, int cx, int cy) {
+    uint8_t *px = malloc((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = px + 4 * ((size_t)y * w + x);
+            int r2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+#define FL(r, g, b) (p[0] = (uint8_t)(r), p[1] = (uint8_t)(g), p[2] = (uint8_t)(b))
+            FL((200 + x * 7 + y * 3) % 19 + 190, 215 - (x / 9 + y / 7) % 3 * 14, 150 + y * 5 / 8), p[3] = 255;
+            if (r2 < 23 * 23) FL(238, 200, 176);
+            if (r2 >= 21 * 21 && r2 < 24 * 24) FL(24, 20, 30);
+            for (int e = 0; e < 2; e++) {
+                int ex = x - cx - (e ? 8 : -9), ey = y - cy + 3;
+                if (4 * ex * ex + ey * ey < 49) FL(40, 60, 120);
+            }
+            if (abs(y - cy - 11) < 2 && abs(x - cx) < 7) FL(150, 40, 40);
+#undef FL
+        }
+    return px;
+}
+
+extern const uint8_t b1u_flow_pack[], b1u_flow_pack_end[];
+
+static void test_flow(void) {
+    section("motion network: RIFE's numbers, the same bits on any thread count and vector width");
+    char err[256] = "", about[256], hx[65];
+    b1u_flow_net *m = b1u_flow_open(NULL, err, sizeof err);
+    CHECK(m != NULL, "the built-in network opens: %s", err);
+    if (!m) return;
+    CHECK(!strcmp(b1u_flow_about(m, "name", about, sizeof about), "RIFE 4.25"), "it says what it is: %s", about);
+    CHECK(strstr(b1u_flow_about(m, "license", about, sizeof about), "MIT") && strstr(about, "hzwer"), "and its licence: %s", about);
+    CHECK(!strcmp(b1u_flow_about(m, "nothing", about, sizeof about), ""), "what the pack does not say is empty");
+    /* what PyTorch makes of the published network with the pack's numbers: a face that moves 14 to the right
+     * and 6 up; the motion to each picture and the first one's share at 25 places */
+    static const b1u_flow_step ways[2][5] = {{{0, 16}, {1, 8}, {2, 4}, {3, 2}, {4, 1}}, {{0, 32}, {1, 8}, {1, 4}, {3, 1}}};
+    static const float want[2][25][5] = {
+        {
+         {-0.9443f, 0.9904f, 3.362f, -2.326f, 0.9998f}, {-1.956f, 1.059f, 3.261f, -2.639f, 0.9997f}, {-2.044f, 1.066f, 4.323f, -2.664f, 0.9997f}, {-1.207f, 0.8795f, 3.431f, -2.476f, 0.9993f}, {0.007998f, -0.01775f, 0.06116f, -0.05057f, 0.9219f},
+         {-0.99f, 1.045f, 2.432f, -2.264f, 0.9986f}, {-3.902f, 1.96f, 9.4f, -4.366f, 0.985f}, {-4.453f, 1.682f, 9.32f, -4.581f, 0.9353f}, {-3.992f, 2.131f, 9.269f, -4.637f, 0.9038f}, {0.002277f, -0.002083f, -0.003536f, -0.08657f, 0.9713f},
+         {-0.9676f, 0.01455f, 1.759f, -1.17f, 0.9939f}, {-3.714f, 1.928f, 9.46f, -4.416f, 0.9943f}, {-4.281f, 1.983f, 8.874f, -4.346f, 0.9873f}, {-4.211f, 1.946f, 9.281f, -4.275f, 0.9873f}, {-0.0005394f, 0.00859f, 0.08424f, -0.05569f, 0.996f},
+         {-0.457f, -0.002528f, 1.242f, -0.7619f, 0.9984f}, {-4.145f, 1.933f, 9.475f, -4.494f, 0.9752f}, {-4.05f, 1.866f, 9.14f, -4.404f, 0.987f}, {-4.231f, 1.945f, 9.241f, -4.278f, 0.995f}, {-0.009169f, 0.0002694f, 0.1275f, -0.08806f, 0.9802f},
+         {-0.0431f, -0.02138f, 0.3168f, -0.365f, 0.9845f}, {-0.04703f, -0.02304f, 0.7118f, -0.2354f, 0.9998f}, {0.002585f, -0.06634f, 0.3894f, -0.1637f, 0.9997f}, {0.02109f, -0.0213f, 0.4112f, -0.4044f, 0.9975f}, {0.001707f, 0.0008252f, 0.2143f, -0.116f, 0.9905f}},
+        {
+         {0.2705f, 0.2384f, 0.007086f, -0.0117f, 0.05894f}, {-0.1297f, 0.6823f, -0.2267f, 0.006903f, 0.1424f}, {-1.161f, 0.8146f, -0.001328f, -0.04916f, 0.02616f}, {-1.362f, 0.6832f, 0.2069f, -0.04937f, 0.1028f}, {-0.5009f, -0.0006484f, 0.1164f, 0.05304f, 0.1133f},
+         {0.1695f, 0.3632f, -0.07915f, -0.04681f, 0.03209f}, {-10.43f, 3.546f, 2.905f, -1.318f, 0.08934f}, {-10.83f, 4.287f, 3.275f, -1.564f, 0.05487f}, {-11.07f, 4.301f, 3.474f, -1.785f, 0.07961f}, {-0.3943f, -0.05159f, 0.07551f, 0.02316f, 0.1024f},
+         {-0.1368f, 0.3875f, -0.05518f, -0.05815f, 0.0239f}, {-11.28f, 4.262f, 3.229f, -1.431f, 0.1591f}, {-10.92f, 4.688f, 3.402f, -1.701f, 0.02687f}, {-10.62f, 4.179f, 3.433f, -1.64f, 0.1066f}, {-0.4062f, -0.01601f, 0.04463f, 0.01066f, 0.07786f},
+         {-0.3768f, 0.2866f, -0.04585f, -0.04048f, 0.03208f}, {-11.52f, 4.632f, 3.374f, -1.453f, 0.1347f}, {-11.06f, 4.655f, 3.446f, -1.527f, 0.03786f}, {-10.03f, 3.922f, 3.133f, -1.457f, 0.1568f}, {-0.1574f, -0.09143f, -0.01105f, 0.003364f, 0.08892f},
+         {0.1522f, 0.08501f, -0.112f, -0.02265f, 0.0441f}, {-0.9452f, 0.4127f, 0.1282f, -0.09904f, 0.07408f}, {-1.143f, 0.3818f, 0.1354f, -0.095f, 0.01688f}, {-0.8325f, 0.2906f, 0.03483f, -0.03716f, 0.06297f}, {-0.2233f, -0.08194f, 0.01366f, 0.006299f, 0.09089f}}};
+    enum { W = 150, H = 90, N = W * H };
+    uint8_t *a = fl_picture(W, H, 50, 48), *b = fl_picture(W, H, 64, 42);
+    float *f = malloc(sizeof(float) * 5 * N), *g = malloc(sizeof(float) * 5 * N);
+    for (int k = 0; k < 2; k++) {
+        float t = k ? 0.75f : 1.0f / 3, worst = 0, off = 0;
+        int ok = 1;
+        for (int th = 1; th <= 5; th += 4) {
+            b1u_flow_pair *p = b1u_flow_start(m, a, b, W, H, th);
+            float *o = th == 1 ? f : g;
+            ok = ok && p && !b1u_flow_at(p, 0.5f, ways[!k], k ? 5 : 4, o, NULL) && !b1u_flow_at(p, t, ways[k], k ? 4 : 5, o, o + 4 * N);
+            b1u_flow_end(p);
+        }
+        CHECK(ok, "the motion at t = %.2f, on one thread and on five, after another time and other steps", t);
+        for (int i = 0; i < 25; i++) {
+            static const int ys[5] = {4, 34, 46, 58, 86}, xs[5] = {3, 44, 57, 72, 146};
+            for (int c = 0; c < 5; c++) worst = fmaxf(worst, fabsf(f[c * N + ys[i / 5] * W + xs[i % 5]] - want[k][i][c]));
+        }
+        CHECK(ok && worst < 0.01f, "PyTorch's numbers for it: %.5f apart at most", worst);
+        float to[4] = {-14 * t, 6 * t, 14 * (1 - t), -6 * (1 - t)};
+        for (int c = 0; c < 4; c++) off = fmaxf(off, fabsf(f[c * N + 46 * W + 57] - to[c]));
+        CHECK(ok && off < 0.6f, "the face moves as it was drawn: %.2f pixels off", off);
+        CHECK(ok && !memcmp(f, g, sizeof(float) * 5 * N), "the same bits on five threads");
+        uint8_t dg[32];
+        b1u_sha256_oneshot(f, sizeof(float) * 5 * N, dg), b1u_hex(dg, 32, hx);
+        CHECK(ok && !strcmp(hx, k ? "65d12f90763d024294f2e8dd61245496cabd9beee0cd122b8219c6fcd14df742" : "55cbee3269302ea3d9e6282c97590453d0bf0210f3f90629c9e2e89c1588dd2d"), "the bits every build gives: %s", hx);
+    }
+    /* what is transparent lies over white */
+    for (int i = 0; i < N; i++) a[4 * i] = a[4 * i + 1] = a[4 * i + 2] = 255, b[4 * i] = b[4 * i + 1] = b[4 * i + 2] = 9, b[4 * i + 3] = 0;
+    b1u_flow_pair *p = b1u_flow_start(m, a, a, W, H, 2), *q = b1u_flow_start(m, a, b, W, H, 2);
+    CHECK(p && q && !b1u_flow_at(p, 0.5f, ways[0], 5, f, f + 4 * N) && !b1u_flow_at(q, 0.5f, ways[0], 5, g, g + 4 * N) && !memcmp(f, g, sizeof(float) * 5 * N), "nothing drawn is white");
+    /* steps that are not such */
+    static const struct {
+        int n;
+        b1u_flow_step s[2];
+        const char *what;
+    } no[6] = {{0, {{0, 16}}, "no steps"}, {1, {{1, 8}}, "a first step that is not block 0"}, {2, {{0, 16}, {0, 8}}, "block 0 again"}, {2, {{0, 16}, {5, 1}}, "a sixth block"},
+               {2, {{0, 16}, {1, 3}}, "a third of the size"}, {1, {{0, 64}}, "a 64th of it"}};
+    for (int i = 0; i < 6; i++) CHECK(p && b1u_flow_at(p, 0.5f, no[i].s, no[i].n, g, NULL) == -1, "refused: %s", no[i].what);
+    b1u_flow_end(p), b1u_flow_end(q);
+    CHECK(!b1u_flow_start(m, a, b, 0, 5, 1) && !b1u_flow_start(m, a, b, 9000, 5, 1), "sizes it cannot take are refused");
+    free(a), free(b), free(f), free(g);
+    b1u_flow_close(m);
+    /* packs that are not such a network */
+    char dir[512], path[600];
+    snprintf(dir, sizeof dir, "%s/b1u-flow-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (mkdtemp(dir)) {
+        size_t n = (size_t)(b1u_flow_pack_end - b1u_flow_pack);
+        uint8_t *c = malloc(n);
+        memcpy(c, b1u_flow_pack, n);
+        snprintf(path, sizeof path, "%s/net.b1w", dir);
+        b1u_write_file(path, c, n);
+        m = b1u_flow_open(path, err, sizeof err);
+        CHECK(m != NULL, "a pack from a file opens: %s", err);
+        b1u_flow_close(m);
+        c[n / 2] ^= 1;
+        b1u_write_file(path, c, n);
+        CHECK(!b1u_flow_open(path, err, sizeof err) && strstr(err, "seal"), "a flipped bit is refused: %s", err);
+        free(c);
+        b1u_tpack t;
+        b1u_tpack_init(&t);
+        float v[3] = {1, 2, 3};
+        b1u_tpack_add_f32(&t, "enc0.w", v, 3);
+        b1u_tpack_save(&t, path);
+        b1u_tpack_free(&t);
+        CHECK(!b1u_flow_open(path, err, sizeof err) && strstr(err, "enc0.w"), "another pack is refused by name: %s", err);
+        snprintf(path, sizeof path, "%s/none.b1w", dir);
+        CHECK(!b1u_flow_open(path, err, sizeof err) && strstr(err, "none.b1w"), "a missing pack is named: %s", err);
+        rm_tree(dir);
+    }
+}
+
+/* ---- the least cut */
+
+/* what it costs to have the places of set (bits) on the source's side */
+static long cut_cost(const spot *g, int w, int h, unsigned set) {
+    long c = 0;
+    for (int i = 0; i < w * h; i++) {
+        int in = set >> i & 1;
+        if (g[i].e > 0 && !in) c += g[i].e;
+        if (g[i].e < 0 && in) c -= g[i].e;
+        for (int d = 0; d < 4 && in; d++)
+            if (g[i].cap[d] && !(set >> (i + (d == 0 ? 1 : d == 1 ? w : d == 2 ? -1 : -w)) & 1)) c += g[i].cap[d];
+    }
+    return c;
+}
+
+static void test_cut(void) {
+    section("least cut: against every way there is, on small grids");
+    b1u_rng rng;
+    b1u_rng_seed(&rng, 41);
+    int wrong = 0, more = 0, split = 0, tries = 300;
+    for (int t = 0; t < tries; t++) {
+        spot g[12], was[12];
+        int w = 1 + (int)(b1u_rng_next(&rng) % 4), h = 1 + (int)(b1u_rng_next(&rng) % 3), n = w * h, list[12], queue[12], most = t % 3 ? 9 : 3;
+        uint8_t path[12];
+        memset(g, 0, sizeof g);
+#define RND(k) ((int)(b1u_rng_next(&rng) % (unsigned)(k)))
+        for (int i = 0; i < n; i++) {
+            list[i] = i, g[i].e = t % 4 ? RND(2 * most + 1) - most : RND(5) ? 0 : RND(41) - 20;
+            if (i % w + 1 < w) g[i].cap[0] = RND(most), g[i + 1].cap[2] = RND(most);
+            if (i + w < n) g[i].cap[1] = RND(most), g[i + w].cap[3] = RND(most);
+        }
+#undef RND
+        memcpy(was, g, sizeof g);
+        cut(g, w, list, n, queue, path);
+        unsigned got = 0, common = (1u << n) - 1;
+        long least = 1L << 40;
+        for (int i = 0; i < n; i++) got |= (unsigned)(g[i].level >= 0) << i;
+        for (unsigned s = 0; s < 1u << n; s++) {
+            long c = cut_cost(was, w, h, s);
+            if (c < least) least = c, common = s;
+            else if (c == least) common &= s;
+        }
+        wrong += cut_cost(was, w, h, got) != least, more += got != common, split += got && got != (1u << n) - 1;
+    }
+    CHECK(!wrong, "%d grids of up to 12 places, %d of them parted: none costs more than the least", tries, split);
+    CHECK(!more, "and of the least the one with the fewest places on the source's side: %d others", more);
+}
+
+/* ---- a key drawing carried by the motion */
+
+/* four times as large as one sees it: a wall of two colours, and before it a disc in a black outline, 5 wide, with a bar on it */
+static uint8_t *cy_picture(int w, int h, double cx, double cy, double r) {
+    uint8_t *px = malloc((size_t)w * h * 4);
+    static const double C[5][3] = {{240, 214, 150}, {170, 200, 226}, {214, 70, 60}, {20, 18, 24}, {250, 238, 224}};
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = px + 4 * ((size_t)y * w + x);
+            double d = hypot(x + 0.5 - cx, y + 0.5 - cy) - r, c[3];
+#define CY(k, by) \
+    do { \
+        double q = (by) + 0.5; \
+        q = q < 0 ? 0 : q > 1 ? 1 : q; \
+        for (int i = 0; i < 3; i++) c[i] += (C[k][i] - c[i]) * q; \
+    } while (0)
+            for (int i = 0; i < 3; i++) c[i] = C[0][i];
+            CY(1, x + 0.5 - 0.62 * w);
+            CY(3, 2 - fabs(x + 0.5 - 0.62 * w));
+            CY(3, 2.5 - d);
+            CY(2, -2.5 - d);
+            CY(4, fmin(0.4 * r - fabs(x + 0.5 - cx), 0.12 * r - fabs(y + 0.5 - cy - 0.4 * r)));
+#undef CY
+            for (int i = 0; i < 3; i++) p[i] = (uint8_t)(c[i] + 0.5);
+            p[3] = 255;
+        }
+    return px;
+}
+
+/* the disc in a picture: its middle, by its red; how far out its outline lies, 90 ways from there (least and most), and
+ * how wide it is; 0 when some way does not cross one dark line */
+static int cy_disc(const uint8_t *px, int w, int h, double *cx, double *cy, double *lo, double *hi, double *wide) {
+    double n = 0, sx = 0, sy = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const uint8_t *p = px + 4 * ((size_t)y * w + x);
+            if (p[0] > 200 && p[1] < 90) n++, sx += x + 0.5, sy += y + 0.5;
+        }
+    if (n < 100) return 0;
+    *cx = sx / n, *cy = sy / n, *lo = 1e9, *hi = *wide = 0;
+    /* the bar pulls the middle up: the middle of the outline instead */
+    for (int go = 0; go < 4; go++) {
+        double mx = 0, my = 0, out[90], dark[90];
+        for (int k = 0; k < 90; k++) {
+            double a = k * M_PI / 45, in = 0, m = 0;
+            int runs = 0, was = 0;
+            for (double r = 0; r < 60; r += 0.25) {
+                int x = (int)(*cx + r * cos(a)), y = (int)(*cy + r * sin(a));
+                int on = x >= 0 && y >= 0 && x < w && y < h && px[4 * ((size_t)y * w + x) + 1] < 45;
+                if (on && !was) runs++;
+                if (on && runs == 1) in += 0.25, m += 0.25 * r;
+                was = on;
+            }
+            if (!runs) return 0;
+            out[k] = m / in, dark[k] = in, mx += out[k] * cos(a) / 45, my += out[k] * sin(a) / 45;
+        }
+        if (go < 3) *cx += mx, *cy += my;
+        else
+            for (int k = 0; k < 90; k++) *lo = fmin(*lo, out[k]), *hi = fmax(*hi, out[k]), *wide += dark[k] / 90;
+    }
+    return 1;
+}
+
+/* places that show none of the keys' colours nor a step between two of them: something shines through */
+static int cy_ghosts(const uint8_t *px, int w, int h) {
+    static const int C[5][3] = {{240, 214, 150}, {170, 200, 226}, {214, 70, 60}, {20, 18, 24}, {250, 238, 224}};
+    int n = 0;
+    for (int y = 3; y < h - 3; y++)
+        for (int x = 3; x < w - 3; x++) {
+            int flat = 1, own = 0;
+            const uint8_t *p = px + 4 * ((size_t)y * w + x);
+            for (int j = -3; j <= 3 && flat; j++)
+                for (int i = -3; i <= 3 && flat; i++)
+                    for (int c = 0; c < 3; c++) flat &= abs(p[4 * (j * w + i) + c] - p[c]) < 6;
+            for (int k = 0; k < 5; k++) own |= abs(p[0] - C[k][0]) < 6 && abs(p[1] - C[k][1]) < 6 && abs(p[2] - C[k][2]) < 6;
+            n += flat && !own;
+        }
+    return n;
+}
+
+static void test_carry(void) {
+    section("carrying: the nearer key drawing moved whole, not a blend of the two");
+    enum { W = 480, H = 320 };
+    char err[256] = "", hx[65];
+    b1u_flow_net *m = b1u_flow_open(NULL, err, sizeof err);
+    CHECK(m != NULL, "the network opens: %s", err);
+    if (!m) return;
+    const double r = 44, x0 = 150, y0 = 180, dx = 60, dy = -36;
+    uint8_t *a = cy_picture(W, H, x0, y0, r), *b = cy_picture(W, H, x0 + dx, y0 + dy, r), *o = malloc(W * H * 4), *q = malloc(W * H * 4);
+    b1u_carry *c = b1u_carry_start(m, a, b, W, H, 1), *d = b1u_carry_start(m, a, b, W, H, 3);
+    double cx = 0, cy = 0, lo = 0, hi = 0, wide = 0, w0 = 0;
+    CHECK(cy_disc(a, W, H, &cx, &cy, &lo, &hi, &w0) && hypot(cx - x0, cy - y0) < 0.5, "the disc of the key is found where it is: %.1f, %.1f, its line %.1f wide", cx, cy, w0);
+    static const float ts[5] = {1.0f / 3, 0.5f, 0.75f, -0.15f, 1.1f};
+    for (int k = 0; k < 5; k++) {
+        float t = ts[k];
+        int ok = c && d && !b1u_carry_at(c, t, o) && !b1u_carry_at(d, t, q), found = ok && cy_disc(o, W, H, &cx, &cy, &lo, &hi, &wide), ghosts = ok ? cy_ghosts(o, W, H) : -1;
+        CHECK(found && hypot(cx - x0 - dx * t, cy - y0 - dy * t) < 3, "at t = %.2f the disc is on its way: %.1f, %.1f (%.1f, %.1f)", t, cx, cy, x0 + dx * t, y0 + dy * t);
+        CHECK(found && lo > r - 2.5 && hi < r + 2.5 && fabs(wide - w0) < 0.6, "round, in one whole line of its width: %.1f to %.1f from the middle, %.1f wide (%.1f)", lo, hi, wide, w0);
+        CHECK(!ghosts, "and nothing shines through: %d places", ghosts);
+        CHECK(ok && !memcmp(o, q, W * H * 4), "the same bytes on three threads");
+        if (k != 0 && k != 4) continue;
+        uint8_t dg[32];
+        b1u_sha256_oneshot(o, W * H * 4, dg), b1u_hex(dg, 32, hx);
+        CHECK(ok && !strcmp(hx, k ? "3eddf6b72d3f6d8a4a47917a1b574a22af0091ad79a3bbc87f0e854a71105c95" : "03ce802c050536983ae0f4f0a2956457eaf26c0e76fda4f19dada6e89903a4c5"), "the bytes every build gives: %s", hx);
+    }
+    b1u_carry_end(c), b1u_carry_end(d);
+    /* two keys that are the same */
+    c = b1u_carry_start(m, a, a, W, H, 2);
+    int most = 0, ok = c && !b1u_carry_at(c, 0.5f, o);
+    for (int i = 0; ok && i < W * H * 4; i++) most = abs(o[i] - a[i]) > most ? abs(o[i] - a[i]) : most;
+    CHECK(ok && most <= 24, "between two keys that are the same it is the same drawing: %d levels off at most", most);
+    b1u_carry_end(c);
+    CHECK(!b1u_carry_start(m, a, b, W - 1, H, 1) && !b1u_carry_start(m, a, b, 8, 8, 1), "odd and tiny sizes are refused");
+    /* lines keep their shape: a dent in the motion of a line, below a thing that goes another way */
+    for (int k = 0; k < 3; k++) {
+        float dent = 0.25f * (float)(k ? k + 1 : 0), left = 99, line = 99, spark = 99;
+        CHECK(!carry_dent(m, dent, &left, &line, &spark) && left < 4 * dent + 0.2f, "of a line said to be dented by %.0f places, %.1f are left", 8 * dent, left);
+        CHECK(line < 1.2f && spark < 0.4f, "the rest of it goes its own way, and so does what is across the ground: %.2f, %.2f places off", line, spark);
+    }
+    /* a notch in a line, too wide to look bent at any one place of it */
+    double sharp = 0, bent = 0, sharp0 = 0, bent0 = 0;
+    CHECK(!carry_notch(m, 0, &sharp0, &bent0) && sharp0 < 0.02 && bent0 < 0.02, "a line that is only turned is not bent: %.3f, %.3f", sharp0, bent0);
+    CHECK(!carry_notch(m, 10, &sharp, &bent) && bent > 0.2 && bent > 1.3 * sharp, "a wide notch in it is seen as one: %.2f (%.2f close by)", bent, sharp);
+    /* Something comes in over the picture's edge, which still hides a part of it in the first key, and is painted another
+     * colour in the second. Half-way it is all in sight, and of one key: not a cut one, and the rest of the other. */
+    free(a), free(b);
+    a = cy_picture(W, H, x0, H - 22, r), b = cy_picture(W, H, x0 + 12, H - 86, r);
+    for (uint8_t *p = b; p < b + W * H * 4; p += 4)
+        if (p[0] > 200 && p[1] < 90) p[0] = 120, p[1] = 96, p[2] = 176;
+    c = b1u_carry_start(m, a, b, W, H, 2);
+    ok = c && !b1u_carry_at(c, 0.5f, o);
+    int red = 0, blue = 0;
+    for (const uint8_t *p = o; ok && p < o + W * H * 4; p += 4) red += p[0] > 200 && p[1] < 90, blue += p[0] < 135 && p[1] < 110 && p[2] > 160;
+    CHECK(ok && blue > 3000 && red < 40, "what the frame cuts in one key is all of the other half-way: %d pixels of its colour, %d of the first's", blue, red);
+    b1u_carry_end(c);
+    free(a), free(b), free(o), free(q);
+    b1u_flow_close(m);
+}
+
 /* ---- the ink tracer */
 
 static int nt_taper(double x, double y, const double *a) { /* a line a0,a1 -> a2,a3 as wide as a4 there and a5 here */
@@ -4142,6 +4453,28 @@ static void test_ntrace_ink(void) {
         }
         CHECK(ok, "%d pixels wide: the tapering line is where it was drawn and as wide", bw);
         b1u_svg_shapes_free(sh, n), b1u_svg_free(s), free(svg), free(big);
+    }
+    /* drawn six times as large as it is, and traced in its own units */
+    {
+        int bw, bh, ok = 0;
+        uint8_t *big = nt_sized(6, &bw, &bh);
+        o.zoom = 6;
+        svg = b1u_ntrace(big, bw, bh, &o, &len, &st);
+        CHECK(svg && strstr(svg, "width=\"576\" height=\"240\" viewBox=\"0 0 576 240\""), "a picture at six pixels a unit: the drawing has its own size: %.90s", svg ? svg : "none");
+        s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+        sh = b1u_svg_shapes(s, &n);
+        for (int i = 0; i < n; i++) {
+            static const double want[4] = {60, 40, 300, 90};
+            float x0, y0, x1, y1;
+            if (!sh[i].mid) continue;
+            nt_mid_ends(&sh[i], &x0, &y0, &x1, &y1);
+            if (nt_apart(x0, y0, x1, y1, want) > 5) continue;
+            float a = sh[i].width[sh[i].nwidth / 6], b = sh[i].width[sh[i].nwidth - 1 - sh[i].nwidth / 6];
+            ok = fabsf(a + b - 5.2f) < 0.5f && fabsf(fabsf(a - b) - 1.87f) < 0.4f;
+        }
+        CHECK(ok && st.strokes == 2 && st.blacks == 1, "and its line is where it was drawn, as wide: %d strokes, %d blacks", st.strokes, st.blacks);
+        b1u_svg_shapes_free(sh, n), b1u_svg_free(s), free(svg), free(big);
+        o.zoom = 1;
     }
     /* grey ink, some of it broad: a line is a line however wide, and nothing of it is left to the areas */
     for (int k = 0; k < 2; k++) {
@@ -5238,6 +5571,7 @@ static int ib_move(const char *a, const char *b, int n, char **f, b1u_ib_stats *
     int ok = mkdtemp(dir) != NULL;
     b1u_ib_opts o;
     b1u_ib_defaults(&o);
+    o.by = B1U_IB_BY_LINES;
     o.match = B1U_IB_MATCH_SHAPE, o.ease = B1U_IB_EVEN, o.on = 1;
     for (int i = 0; i <= n; i++) f[i] = NULL;
     if (!ok) return 0;
@@ -5341,6 +5675,7 @@ static void test_inbetween(void) {
     char err[512];
     b1u_ib_opts o;
     b1u_ib_defaults(&o);
+    o.by = B1U_IB_BY_LINES;
     CHECK(o.on == 2 && o.ease == B1U_IB_SLOW_BOTH && o.arcs == 1 && fabsf(o.fps - 24) < 1e-6f, "defaults: on twos, both cushions, arcs");
     /* two keys of a pendulum, 0 and 80 degrees: the bob swings on its arc about the pivot, the
      * ceiling and the pivot stay put, the ring stays round */
@@ -6464,6 +6799,105 @@ static void test_inbetween(void) {
     free(A), free(B);
 }
 
+/* a key traced in ink from cy_picture: a disc of 11 about (cx, cy) on a page of 120 x 80 */
+static char *cy_key(double cx, double cy, size_t *len) {
+    uint8_t *px = cy_picture(480, 320, 4 * cx, 4 * cy, 44);
+    b1u_ntrace_opts o;
+    b1u_ntrace_defaults(&o);
+    o.mode = B1U_NTRACE_INK, o.enlarge = 0, o.zoom = 4;
+    char *t = b1u_ntrace(px, 480, 320, &o, len, NULL);
+    free(px);
+    return t;
+}
+
+/* a drawing on its page of 120 x 80 at four times the size: the disc in it, in the page's units */
+static int cy_drawn(const char *svg, size_t len, double *cx, double *cy, double *lo, double *hi, double *wide) {
+    char err[256];
+    b1u_svg *s = svg ? b1u_svg_parse(svg, len, err, sizeof err) : NULL;
+    if (!s) return 0;
+    uint8_t *px = calloc(480 * 320, 4);
+    float m[6];
+    b1u_svg_fit(s, 480, 320, 0, m);
+    b1u_svg_render_rgba(s, px, 480, 320, m, 1);
+    b1u_svg_free(s);
+    int ok = cy_disc(px, 480, 320, cx, cy, lo, hi, wide);
+    free(px);
+    *cx /= 4, *cy /= 4, *lo /= 4, *hi /= 4, *wide /= 4;
+    return ok;
+}
+
+static void test_inbetween_carry(void) {
+    section("in-betweener: ink keys carried by the network's motion and traced again");
+    char err[256] = "", dir[] = "/tmp/b1ucyXXXXXX", p[3][64], q[64];
+    size_t la = 0, lb = 0, lc = 0, len = 0, n2 = 0;
+    char *a = cy_key(38, 45, &la), *b = cy_key(53, 36, &lb), *c = cy_key(53, 36, &lc);
+    double cx = 0, cy = 0, lo = 0, hi = 0, wide = 0;
+    b1u_ib_opts o;
+    b1u_ib_defaults(&o);
+    CHECK(o.by == B1U_IB_BY_AUTO && !o.size && !o.threads, "ink keys are carried unless it is said otherwise");
+    o.size = 480, o.ease = B1U_IB_EVEN;
+    b1u_ib_stats st;
+    char *t = a && b ? b1u_ib_pair(a, la, b, lb, &o, 0.4f, &len, &st, err, sizeof err) : NULL;
+    CHECK(t && st.carried == 1 && st.drawings == 1 && !st.paired, "an in-between of two ink keys is carried: %s", err);
+    CHECK(t && strstr(t, "40% of the way from the first key to the second: the nearer key, carried by the motion that RIFE 4.25 finds") && strstr(t, "ink tracer (no model)"),
+          "and says how it was made: %.400s", t ? t : "");
+    CHECK(t && !strncmp(t, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\">\n<!--", 90) && strstr(t, "<g id=\"lines\">"), "an ink drawing on the keys' page");
+    CHECK(cy_drawn(t, len, &cx, &cy, &lo, &hi, &wide) && hypot(cx - 44, cy - 41.4) < 0.5 && lo > 10.4 && hi < 11.6 && fabs(wide - 1.25) < 0.35,
+          "the disc is 0.4 of the way, round and in one whole line: %.2f, %.2f, %.2f to %.2f from its middle, %.2f wide", cx, cy, lo, hi, wide);
+    o.by = B1U_IB_BY_CARRY, o.threads = 1;
+    char *t1 = b1u_ib_pair(a, la, b, lb, &o, 0.4f, &n2, &st, err, sizeof err);
+    CHECK(t && t1 && len == n2 && !memcmp(t, t1, len), "the same bytes on one thread");
+    free(t), free(t1);
+    o.by = B1U_IB_BY_LINES;
+    t = b1u_ib_pair(a, la, b, lb, &o, 0.4f, &len, &st, err, sizeof err);
+    CHECK(t && !st.carried && st.paired > 0 && !strstr(t, "RIFE"), "by lines when that is asked: %d lines paired", st.paired);
+    free(t);
+    /* three keys and what is between them, with a wind-up and an overshoot; the last two keys are the same */
+    int ok = mkdtemp(dir) != NULL;
+    b1u_ib_key keys[3] = {{p[0], 0, 0}, {p[1], 4, 0}, {p[2], 6, 0}};
+    const char *text[3] = {a, b, c};
+    size_t tn[3] = {la, lb, lc};
+    for (int i = 0; i < 3; i++) snprintf(p[i], sizeof p[i], "%s/key%d.svg", dir, i + 1), b1u_write_file(p[i], text[i], tn[i]);
+    b1u_ib_defaults(&o);
+    o.size = 480, o.on = 1, o.anticipation = 0.15f;
+    ok = ok && !b1u_inbetween(keys, 3, &o, dir, &st, err, sizeof err);
+    CHECK(ok && st.drawings == 7 && st.carried == 4 && st.frames == 7, "three keys on ones: %d drawings, %d of them carried (%s)", st.drawings, st.carried, err);
+    double back = 0;
+    for (int i = 0; i < 7 && ok; i++) {
+        snprintf(q, sizeof q, "%s/ib_%05d.svg", dir, i);
+        t = ib_read(q, &len);
+        int k = i == 0 ? 0 : i == 4 ? 1 : i == 6 ? 2 : -1;
+        if (k >= 0) CHECK(t && len == tn[k] && !memcmp(t, text[k], len), "frame %d is key %d as it was", i, k + 1);
+        else {
+            int f = cy_drawn(t, len, &cx, &cy, &lo, &hi, &wide);
+            double u = (cx - 38) / 15, w = (45 - cy) / 9;
+            if (u < back) back = u;
+            CHECK(f && fabs(u - w) * 15 < 0.8 && lo > 10.4 && hi < 11.6, "frame %d: the disc whole and on its way, %.2f of it (%.2f)", i, u, w);
+            if (i == 5) CHECK(f && fabs(u - 1) * 15 < 0.15 && strstr(t, "50% of the way from key 2 to key 3"), "between two keys that are the same it stays: %.3f", u);
+        }
+        free(t);
+    }
+    CHECK(back < -0.05 && back > -0.2, "it goes back first: %.2f", back);
+    if (ok) {
+        snprintf(q, sizeof q, "%s/frames.txt", dir);
+        t = ib_read(q, &len);
+        CHECK(t && strstr(t, "3 keys, 7 drawings on ones") && strstr(t, "0.1250 ib_00003.svg"), "and the list of frames");
+        free(t);
+    }
+    rm_tree(dir);
+    /* line art: by lines unless it is said otherwise */
+    char *ka = ib_pendulum(0), *kb = ib_pendulum(12);
+    b1u_ib_defaults(&o);
+    o.size = 800;
+    t = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &o, 0.5f, &len, &st, err, sizeof err);
+    CHECK(t && !st.carried && st.paired > 0, "keys that are not the ink tracer's go by lines");
+    free(t);
+    o.by = B1U_IB_BY_CARRY;
+    t = b1u_ib_pair(ka, strlen(ka), kb, strlen(kb), &o, 0.5f, &len, &st, err, sizeof err);
+    CHECK(t && st.carried == 1 && strstr(t, "RIFE 4.25") && !strstr(t, "<g id=\"blacks\">"), "or are carried, and traced as line art: %s", err);
+    free(t), free(ka), free(kb), free(a), free(b), free(c);
+}
+
 /* the in-betweener's moves: which line goes where, and what is drawn on the way */
 static void test_inbetween_moves(void) {
     section("in-betweener: which line goes where, and what is drawn on the way");
@@ -6473,6 +6907,7 @@ static void test_inbetween_moves(void) {
     size_t len;
     static const double page[4] = {0, 0, 400, 300};
     b1u_ib_defaults(&so);
+    so.by = B1U_IB_BY_LINES;
     so.match = B1U_IB_MATCH_SHAPE;
     so.ease = B1U_IB_EVEN;
     /* a head that nods (ib_nod_key), and one that comes up again, further: the brows are then drawn
@@ -6701,53 +7136,68 @@ static void test_inbetween_moves(void) {
     }
 }
 
-int main(void) {
+/* with arguments, only the tests whose names have one of them in it: ./bin/b1u-test flow carry */
+static int wanted(const char *name, int argc, char **argv) {
+    for (int i = 1; i < argc; i++)
+        if (strstr(name, argv[i])) return 1;
+    return argc < 2;
+}
+#define RUN(f) \
+    do { \
+        if (wanted(#f, argc, argv)) f(); \
+    } while (0)
+
+int main(int argc, char **argv) {
     double t0 = b1u_now_ms();
     use_test_font();
-    test_core();
-    test_codecs();
-    test_asm();
-    test_ops();
-    test_memory_ops();
-    test_scene();
-    test_thread_invariance();
-    test_quantum();
-    test_audio();
-    test_choreo();
-    test_solo();
-    test_paint();
-    test_tensors();
-    test_params_snapshot();
-    test_trace();
-    test_finish();
-    test_smears();
-    test_worlds();
-    test_characters();
-    test_conversation();
-    test_robots();
-    test_weapons();
-    test_backview();
-    test_svg();
-    test_svg_groups();
-    test_svg_structure();
-    test_svg_hairlines();
-    test_svg_coverage();
-    test_svg_tiles();
-    test_svg_blend();
-    test_svg_hair_edges();
-    test_svg_layers();
-    test_svg_layer_bounds();
-    test_svg_text();
-    test_vscene();
-    test_ntrace();
-    test_enlarge();
-    test_ntrace_ink();
-    test_inbetween();
-    test_inbetween_moves();
-    test_game();
-    test_synth();
-    test_ffi();
-    test_concurrency();
+    RUN(test_core);
+    RUN(test_codecs);
+    RUN(test_asm);
+    RUN(test_ops);
+    RUN(test_memory_ops);
+    RUN(test_scene);
+    RUN(test_thread_invariance);
+    RUN(test_quantum);
+    RUN(test_audio);
+    RUN(test_choreo);
+    RUN(test_solo);
+    RUN(test_paint);
+    RUN(test_tensors);
+    RUN(test_params_snapshot);
+    RUN(test_trace);
+    RUN(test_finish);
+    RUN(test_smears);
+    RUN(test_worlds);
+    RUN(test_characters);
+    RUN(test_conversation);
+    RUN(test_robots);
+    RUN(test_weapons);
+    RUN(test_backview);
+    RUN(test_svg);
+    RUN(test_svg_groups);
+    RUN(test_svg_structure);
+    RUN(test_svg_hairlines);
+    RUN(test_svg_coverage);
+    RUN(test_svg_tiles);
+    RUN(test_svg_blend);
+    RUN(test_svg_hair_edges);
+    RUN(test_svg_layers);
+    RUN(test_svg_layer_bounds);
+    RUN(test_svg_text);
+    RUN(test_vscene);
+    RUN(test_ntrace);
+    RUN(test_enlarge);
+    RUN(test_flow);
+    RUN(test_cut);
+    RUN(test_carry);
+    RUN(test_ntrace_ink);
+    RUN(test_inbetween);
+    RUN(test_inbetween_moves);
+    RUN(test_inbetween_carry);
+    RUN(test_game);
+    RUN(test_synth);
+    RUN(test_ffi);
+    RUN(test_concurrency);
     drop_test_font();
     fprintf(stderr, "\n%d checks passed, %d failed (%.1f s)\n", g_pass, g_fail, (b1u_now_ms() - t0) / 1000.0);
     return g_fail ? 1 : 0;

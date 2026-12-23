@@ -10,8 +10,8 @@
  * A pack (.b1w) is an ordered set of tensors plus pack metadata, serialised little-endian
  * and sealed with a SHA-256 of every preceding byte; a single flipped bit is rejected.
  * The parameters of B1U's own engine are authored and procedurally derived, not trained, and a
- * pack says where its numbers came from. The one pack of trained weights is the enlarger's
- * (b1u/enlarge.h).
+ * pack says where its numbers came from. Two packs hold trained weights: the enlarger's
+ * (b1u/enlarge.h) and those of the network that finds the motion between two pictures (b1u/flow.h).
  */
 #ifndef B1U_TENSOR_H
 #define B1U_TENSOR_H
