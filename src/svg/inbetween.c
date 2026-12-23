@@ -719,6 +719,8 @@ typedef struct {
     unsigned char *bar; /* a sample pairs with none of the other key's that shares a bit of it (lid_split) */
     sides *sd; /* keys in ink: what is on each sample's two sides; else NULL */
     unsigned short *cov; /* with sd: the colours in each cell, a sample spacing wide, and those round it (as in sides) */
+    int *part;           /* with sd: the painted parts on each sample's left and right (parts), -1 none */
+    const int *psize;    /* and how large each is */
     int cw, ch;
     double ccs; /* a cell's size (the first is at the frame's corner) */
     int nsub;
@@ -728,7 +730,7 @@ typedef struct {
 static sides side_at(const sset *S, int i) { return S->sd ? S->sd[i] : SIDES_ANY; }
 
 static void sset_free(sset *s) {
-    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per), free(s->bar), free(s->sd), free(s->cov);
+    free(s->p), free(s->t), free(s->sub), free(s->s0), free(s->sn), free(s->closed), free(s->per), free(s->bar), free(s->sd), free(s->cov), free(s->part);
     memset(s, 0, sizeof *s);
 }
 
@@ -1451,12 +1453,15 @@ enum {
     JT_GRID = JT_NL * JT_NL,
     JT_PANS = 3, /* the moves much of the drawing shares, at most (shared_moves) */
     JT_OWN = 4,  /* the moves of its own a piece has, at most (jside_things) */
-    JT_PL = 3 + JT_OWN + JT_PANS, /* and the other placements, those among them */
+    JT_WHOLE = 6, /* and those things make as a whole (thing_moves) */
+    JT_ALL = JT_PANS + JT_WHOLE, /* those any piece may make */
+    JT_PL = 3 + JT_OWN + JT_ALL, /* and the other placements, those among them */
     JT_L = JT_GRID + JT_PL,
     JT_WAYS = 12,  /* the ways a line can run, 15 degrees apart */
     JT_PAD = 15,   /* room round a grid while a message is made: rows before and after it, cells after each row */
     JT_ROW = JT_NL + JT_PAD,
     JT_NEAR = 6,   /* the pieces of other lines a piece is tied to */
+    JT_ROUND = 48, /* and those round it that tell how it goes (jside_things) */
     JT_MOST = 3000 /* the pieces of a drawing, at most (some 45 kB of messages each) */
 };
 
@@ -1476,6 +1481,33 @@ typedef struct {
     int n;
 } layers;
 
+/* what a piece of line is the edge of, in keys in ink: the painted parts on its left and right (-1: none), and how
+ * far it is each one's own. An outline is the edge of what it goes round, not of what is seen past it: of the side known
+ * to cover the other (sides_owned), or else of the smaller of the two, and less of the other the larger that is */
+typedef struct {
+    int part[2];
+    float own[2];
+} jedge;
+
+/* the maps of b's lines for keys in ink, by which way a line runs (twice JT_WAYS: the way back is
+ * JT_WAYS on) and what is on its left as it does: for each such pair the squared distance from each cell
+ * to the nearest, in 255ths of the cut's. A line's right is the left of its way back. */
+typedef struct {
+    unsigned char *map;
+    int slot[17]; /* where in map the colours' maps are, a bit's each, and last every line's; -1: none */
+    int inks;    /* 2: each twice, the dark lines' and the pale ones' */
+} jmaps;
+
+/* and all there is to see in the other key's drawing, to look up how a piece would lie there: those maps and the colours in
+ * each cell (cover_map), cs wide from x0, y0 */
+typedef struct {
+    jmaps M;
+    unsigned short *cov;
+    pt way[JT_WAYS];
+    double x0, y0, cs;
+    int w, h;
+} jview;
+
 /* one drawing's side of it */
 typedef struct {
     const sset *S;
@@ -1483,9 +1515,13 @@ typedef struct {
     const unsigned char *fill; /* each line: the outline of a fill, not a stroke */
     int *cls;                  /* the same for each sample */
     int np, npan;
-    simil pan[JT_PANS];        /* the moves much of the drawing shares: its last npan placements */
+    simil pan[JT_ALL];         /* the moves much of the drawing shares, or a thing makes as a whole: its last npan placements */
+    jview see;                 /* (keys in ink) */
+    int *nb, *nn;              /* and the pieces round each, JT_ROUND at most: which, how many, and how much each weighs */
+    float *nw;
     simil *go;                 /* each piece's own moves, JT_OWN each: the placements from go0 on */
     int go0;
+    float *like_all;           /* and how well each move any piece may make (its last placements) does (jside_like) */
     float *like_round;         /* how well each shift of the grid suits what is round each piece: how much of what of it can be seen
                                 * there it lays on lines (keys in ink) */
     simil own;                 /* takes p back to where the samples are in their key */
@@ -1494,6 +1530,7 @@ typedef struct {
     int npc, ne;
     int *ps, *pn, *pid;        /* each piece's first sample and how many; each sample's piece */
     int *like;                 /* a sample whose move each sample takes: itself, but for a line too short to be a piece */
+    jedge *edge;               /* what each is the edge of (keys in ink) */
     jtie *ed;
     int *e0, *el;              /* each piece's ties */
     pt *at;                    /* each end of each tie: how far each placement moves the place where the two meet */
@@ -1509,7 +1546,8 @@ typedef struct {
 static void jside_free(jside *a) {
     for (int z = 0; z < JT_PL; z++) free(a->q[z]), free(a->u[z]);
     free(a->cls), free(a->in), free(a->ps), free(a->pn), free(a->pid), free(a->like), free(a->ed), free(a->e0), free(a->el), free(a->at);
-    free(a->w), free(a->U), free(a->V), free(a->M), free(a->lab), free(a->two), free(a->mv), free(a->tv), free(a->go), free(a->like_round);
+    free(a->w), free(a->U), free(a->V), free(a->M), free(a->lab), free(a->two), free(a->mv), free(a->tv), free(a->go), free(a->like_round), free(a->like_all), free(a->edge);
+    free(a->see.M.map), free(a->see.cov), free(a->nb), free(a->nn), free(a->nw);
     grid_free(&a->g);
     memset(a, 0, sizeof *a);
 }
@@ -1519,10 +1557,44 @@ static int jside_near(const grid *g, const pt *p, const pt *t, const jside *o, c
     return grid_nnb(g, p, t, o->cls, s->cls[i], NULL, 0, o->S->sd, side_at(s->S, i), q, tq, maxr, 0.8);
 }
 
+static jedge piece_edge(const sset *S, int s0, int n) {
+    jedge r = {{-1, -1}, {0, 0}};
+    int l = 0, o = 0;
+    for (int e = 0; e < 2; e++) {
+        int most = 0;
+        for (int i = s0; i < s0 + n; i++) {
+            int q = S->part[2 * i + e], c = 0;
+            if (q < 0 || q == r.part[e]) continue;
+            for (int j = i; j < s0 + n; j++) c += S->part[2 * j + e] == q;
+            if (c > most) most = c, r.part[e] = q;
+        }
+        r.own[e] = r.part[e] >= 0;
+    }
+    for (int i = s0; i < s0 + n; i++) l += S->sd[i].r == 0, o += S->sd[i].l == 0;
+    if (r.part[0] < 0 || r.part[1] < 0 || r.part[0] == r.part[1]) return r;
+    if (2 * l > n || 2 * o > n) r.own[2 * l > n] = 0;
+    else {
+        double f = sqrt((double)S->psize[r.part[0]] / S->psize[r.part[1]]);
+        r.own[0] = (float)fmin(1, 1 / f), r.own[1] = (float)fmin(1, f);
+    }
+    return r;
+}
+
+/* how far two pieces are of one thing: they are edges of one part, both of them its own (1), or only what is seen
+ * past them is the same (0) */
+static double same_thing(const jedge *a, const jedge *b) {
+    double w = 0;
+    for (int e = 0; e < 2; e++)
+        for (int f = 0; f < 2; f++)
+            if (a->part[e] >= 0 && a->part[e] == b->part[f]) w = fmax(w, a->own[e] * b->own[f]);
+    return w;
+}
+
 /* the pieces (four line spacings long, a shorter line whole), and their ties: each to the
  * JT_NEAR pieces of other lines that come nearest (within five spacings, half as strongly as
  * along a line and less the further off), and to the next along its line. A fill's outline counts
- * half: its edge is where a tone happens to end. */
+ * half: its edge is where a tone happens to end. In keys in ink, two that are not of one thing (same_thing) are
+ * tied a quarter as strongly, and along a line, where it goes from one thing's edge to another's, two fifths. */
 static int jside_init(jside *a, const sset *S, const pt *p, const pt *t, const unsigned char *fill, const jset *J) {
     int n = S->n, rc = -1, cape = 0, len = (int)floor(4 * J->h / J->step + 0.5), lo = 1, tot;
     double rho = 5 * J->h;
@@ -1557,6 +1629,8 @@ static int jside_init(jside *a, const sset *S, const pt *p, const pt *t, const u
         }
     }
     int npc = a->npc;
+    if (S->part && !(a->edge = malloc(sizeof(jedge) * (size_t)(npc + 1)))) goto done;
+    for (int k = 0; k < npc && S->part; k++) a->edge[k] = piece_edge(S, a->ps[k], a->pn[k]);
     near = malloc(sizeof(double) * (size_t)(npc + 1)), hit = malloc(sizeof(int) * (size_t)(npc + 1));
     ni = malloc(sizeof(int) * (size_t)(npc + 1)), nj = malloc(sizeof(int) * (size_t)(npc + 1)), cand = malloc(sizeof(jnear) * (size_t)(npc + 1));
     if (!near || !hit || !ni || !nj || !cand || grid_build(&a->g, p, n, 4 * J->step)) goto done;
@@ -1597,7 +1671,13 @@ static int jside_init(jside *a, const sset *S, const pt *p, const pt *t, const u
                         if (d < near[q]) near[q] = d, ni[q] = i, nj[q] = j;
                     }
         }
-        for (int z = 0; z < nh; z++) cand[z] = (jnear){near[hit[z]], hit[z], ni[hit[z]], nj[hit[z]]}, near[hit[z]] = 1e300;
+        /* (as if so much further off as makes a tie so much weaker) */
+        for (int z = 0; z < nh; z++) {
+            int o = hit[z];
+            double d = near[o], near4 = 4 * J->h * J->h;
+            if (a->edge) d = (near4 + d) / (0.25 + 0.75 * same_thing(&a->edge[k], &a->edge[o])) - near4;
+            cand[z] = (jnear){d, o, ni[o], nj[o]}, near[o] = 1e300;
+        }
         qsort(cand, (size_t)nh, sizeof(jnear), cmp_jnear);
         int m = nh < JT_NEAR ? nh : JT_NEAR, next = k + 1 < npc && S->sub[a->ps[k + 1]] == sk;
         jtie *ne = xgrow(a->ed, &cape, a->ne + m + 1, sizeof(jtie));
@@ -1607,6 +1687,7 @@ static int jside_init(jside *a, const sset *S, const pt *p, const pt *t, const u
             int al = z == m, o = al ? k + 1 : cand[z].k, i = al ? a->ps[k] + a->pn[k] - 1 : cand[z].ia, j = al ? a->ps[o] : cand[z].ib;
             double w = J->tie * (a->pn[k] < a->pn[o] ? a->pn[k] : a->pn[o]) * (al ? 1 : 0.5 / (1 + cand[z].d / (4 * J->h * J->h)));
             if (a->cls[i] || a->cls[j]) w *= 0.5;
+            if (al && a->edge) w *= 0.4 + 0.6 * same_thing(&a->edge[k], &a->edge[o]);
             a->ed[a->ne++] = k < o ? (jtie){k, o, i, j, (float)w} : (jtie){o, k, j, i, (float)w};
         }
     }
@@ -1725,15 +1806,6 @@ static int jt_way(pt t, const pt *way) {
     return q;
 }
 
-/* the maps of b's lines for keys in ink, by which way a line runs (twice JT_WAYS: the way back is
- * JT_WAYS on) and what is on its left as it does: for each such pair the squared distance from each cell
- * to the nearest, in 255ths of the cut's. A line's right is the left of its way back. */
-typedef struct {
-    unsigned char *map;
-    int slot[17]; /* where in map the colours' maps are, a bit's each, and last every line's; -1: none */
-    int inks;    /* 2: each twice, the dark lines' and the pale ones' */
-} jmaps;
-
 static int jmaps_build(jmaps *M, const jside *a, const jside *b, const unsigned char *taken, const jset *J, const pt *way, double x0, double y0, int W, int H) {
     const sides *sd = b->S->sd;
     int nb = b->S->n, rr = (int)ceil(J->cut / J->step), wide = 2 * rr + 1, used = 0, k = 0, some = 0;
@@ -1815,6 +1887,60 @@ static int own_colours(const jside *a, int i) {
     return s.l && s.r ? s.l | s.r : (s.l | s.r) & SIDE_SOLID ? SIDE_ANY : s.l | s.r;
 }
 
+/* the pieces round each (JT_ROUND at most; c: their middles), and how much each weighs: the nearest, going from one piece of
+ * a thing to the next. What is of another thing (same_thing) counts as four times as far off, so that a thing's own come
+ * first, however thin it is and whatever it is drawn over. None further than rho. */
+static int jside_round(jside *a, const pt *c, double rho) {
+    const int npc = a->npc;
+    int *at = malloc(sizeof(int) * (size_t)(npc + 2)), *to = NULL, cap = 0, n = 0, rc = -1;
+    float *len = NULL;
+    double *d = malloc(sizeof(double) * (size_t)(npc + 1));
+    int *open = malloc(sizeof(int) * (size_t)(npc + 1));
+    if (!at || !d || !open) goto done;
+    for (int k = 0; k < npc; k++) {
+        at[k] = n;
+        for (int o = 0; o < npc; o++) {
+            double l = pd2(c[o], c[k]);
+            if (o == k || l >= rho * rho) continue;
+            if (n == cap) {
+                cap = cap ? 2 * cap : 4096;
+                int *nt = realloc(to, sizeof(int) * (size_t)cap);
+                if (nt) to = nt;
+                float *nl = realloc(len, sizeof(float) * (size_t)cap);
+                if (nl) len = nl;
+                if (!nt || !nl) goto done;
+            }
+            to[n] = o, len[n++] = (float)(sqrt(l) / (a->edge ? 0.25 + 0.75 * same_thing(&a->edge[k], &a->edge[o]) : 1));
+        }
+    }
+    at[npc] = n;
+    for (int k = 0; k < npc; k++) d[k] = 1e300;
+    for (int k = 0; k < npc; k++) {
+        int no = 1, nd = 0;
+        open[0] = k, d[k] = 0;
+        while (nd < JT_ROUND && no > nd) { /* open[0..nd) are done; the rest are reached */
+            int b = nd;
+            for (int z = nd + 1; z < no; z++)
+                if (d[open[z]] < d[open[b]] || (d[open[z]] == d[open[b]] && open[z] < open[b])) b = z;
+            int q = open[b];
+            open[b] = open[nd], open[nd] = q;
+            a->nb[k * JT_ROUND + nd] = q, a->nw[k * JT_ROUND + nd] = (float)(1 - d[q] * d[q] / (rho * rho)), nd++;
+            for (int e = at[q]; e < at[q + 1]; e++) {
+                double l = d[q] + len[e];
+                if (l >= rho || l >= d[to[e]]) continue;
+                if (d[to[e]] > 1e299) open[no++] = to[e];
+                d[to[e]] = l;
+            }
+        }
+        a->nn[k] = nd;
+        for (int z = 0; z < no; z++) d[open[z]] = 1e300;
+    }
+    rc = 0;
+done:
+    free(at), free(to), free(len), free(d), free(open);
+    return rc;
+}
+
 /* the moves of its own each piece has in keys in ink (JT_OWN at most), as further placements: those that lay it and the
  * lines round it on lines of b's the best, wherever that is, up to reach off and turned by up to 40 degrees. A thing that
  * goes further than the grid reaches (a hand that comes in, shoes lifted off the floor), or turns, moves as no
@@ -1822,7 +1948,7 @@ static int own_colours(const jside *a, int i) {
  * lines when shifted, then for each piece the shifts that suit it and those near it (weighing less the further off). The
  * best few are fitted, as similarities, to the lines they lay it on. */
 static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
-    enum { TURNS = 9, PEAKS = 6, SOME = 3, ROUND = 48 };
+    enum { TURNS = 9, PEAKS = 6, SOME = 3, ROUND = JT_ROUND };
     typedef struct {
         float f;
         int turn, x, y;
@@ -1837,33 +1963,26 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
     x0 -= ext, y0 -= ext;
     int W = (int)((x1 + ext - x0) / cs) + 2, Hh = (int)((y1 + ext - y0) / cs) + 2, R = (int)ceil(reach / cs), N = 2 * R + 1;
     size_t cells = (size_t)W * Hh, shifts = (size_t)N * N;
-    jmaps M = {0};
-    pt way[JT_WAYS], *c = malloc(sizeof(pt) * (size_t)(npc + 1)), *px = malloc(sizeof(pt) * 2 * (size_t)(n + 1)), *py = px ? px + n + 1 : NULL;
+    jview *v = &a->see;
+    pt *way = v->way, *c = malloc(sizeof(pt) * (size_t)(npc + 1)), *px = malloc(sizeof(pt) * 2 * (size_t)(n + 1)), *py = px ? px + n + 1 : NULL;
     double *pw = malloc(sizeof(double) * (size_t)(n + 1));
     unsigned short *G = malloc(sizeof(unsigned short) * shifts * (size_t)(npc + 1));
     float *sum = malloc(sizeof(float) * shifts);
     peak *pk = calloc((size_t)npc * PEAKS + 1, sizeof(peak));
-    int *nb = malloc(sizeof(int) * (size_t)npc * ROUND + 1), *nn = calloc((size_t)npc + 1, sizeof(int));
-    jnear *cand = malloc(sizeof(jnear) * (size_t)(npc + 1));
-    unsigned short *cov = b->S->cov ? cover_map(b, x0, y0, cs, W, Hh) : NULL, *hid = calloc((size_t)npc * JT_GRID + 1, sizeof(unsigned short));
+    int *nb = a->nb = malloc(sizeof(int) * (size_t)npc * ROUND + 1), *nn = a->nn = calloc((size_t)npc + 1, sizeof(int));
+    float *nw = a->nw = malloc(sizeof(float) * (size_t)npc * ROUND + 1);
+    unsigned short *cov = v->cov = b->S->cov ? cover_map(b, x0, y0, cs, W, Hh) : NULL, *hid = calloc((size_t)npc * JT_GRID + 1, sizeof(unsigned short));
+    v->x0 = x0, v->y0 = y0, v->cs = cs, v->w = W, v->h = Hh;
     a->like_round = calloc((size_t)npc * JT_GRID + 1, sizeof(float));
     a->go = malloc(sizeof(simil) * JT_OWN * (size_t)(npc + 1));
     for (int q = 0; q < JT_WAYS; q++) ib_sincos((q + 0.5) * (IB_PI / JT_WAYS), &way[q].y, &way[q].x);
-    if (!c || !px || !pw || !G || !sum || !pk || !nb || !nn || !cand || !a->go || !cov || !hid || !a->like_round) goto done;
-    if (jmaps_build(&M, a, b, NULL, &H, way, x0, y0, W, Hh)) goto done;
+    if (!c || !px || !pw || !G || !sum || !pk || !nb || !nn || !nw || !a->go || !cov || !hid || !a->like_round) goto done;
+    if (jmaps_build(&v->M, a, b, NULL, &H, way, x0, y0, W, Hh)) goto done;
     for (int k = 0; k < npc; k++) {
         c[k] = P(0, 0);
         for (int i = a->ps[k]; i < a->ps[k] + a->pn[k]; i++) c[k] = padd(c[k], pmul(a->p[i], 1.0 / a->pn[k]));
     }
-    for (int k = 0; k < npc; k++) {
-        int m = 0;
-        for (int o = 0; o < npc; o++) {
-            double d = pd2(c[o], c[k]);
-            if (d < rho * rho) cand[m++] = (jnear){d, o, 0, 0};
-        }
-        qsort(cand, (size_t)m, sizeof(jnear), cmp_jnear);
-        for (nn[k] = 0; nn[k] < m && nn[k] < ROUND; nn[k]++) nb[k * ROUND + nn[k]] = cand[nn[k]].k;
-    }
+    if (jside_round(a, c, rho)) goto done;
     for (int t = 0; t < TURNS; t++) {
         double co, si;
         ib_sincos(tens[t] * (IB_PI / 18), &si, &co);
@@ -1872,7 +1991,7 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
             for (int i = a->ps[k] + 1; i < a->ps[k] + a->pn[k]; i += SOME) {
                 const unsigned char *in[68];
                 pt q = padd(c[k], prot(psub(a->p[i], c[k]), co, si));
-                int ni = jmaps_for(&M, a->S->sd[i], prot(a->t[i], co, si), way, cells, in), cx = (int)floor((q.x - x0) / cs), cy = (int)floor((q.y - y0) / cs);
+                int ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], co, si), way, cells, in), cx = (int)floor((q.x - x0) / cs), cy = (int)floor((q.y - y0) / cs);
                 int lo = cx - R < 0 ? 0 : cx - R, hi = cx + R >= W ? W - 1 : cx + R;
                 for (int y = cy - R < 0 ? 0 : cy - R; y <= cy + R && y < Hh && lo <= hi; y++) {
                     unsigned char least[4096];
@@ -1895,7 +2014,7 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
             for (int z = 0; z < nn[k]; z++) {
                 int o = nb[k * ROUND + z];
                 pt d = psub(c[o], c[k]), m = psub(prot(d, co, si), d);
-                float w = (float)(1 - pdot(d, d) / (rho * rho));
+                float w = nw[k * ROUND + z];
                 int dx = (int)floor(m.x / cs + 0.5), dy = (int)floor(m.y / cs + 0.5);
                 tot += 255.0 * w * ((a->pn[o] - 1 + SOME - 1) / SOME);
                 for (int y = dy < 0 ? -dy : 0; y < N && y + dy < N; y++) {
@@ -1911,7 +2030,7 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
                     double seen = tot;
                     for (int z = 0; z < nn[k]; z++) {
                         int o = nb[k * ROUND + z];
-                        seen -= 255 * (1 - pd2(c[o], c[k]) / (rho * rho)) * hid[(size_t)o * JT_GRID + (size_t)(y * JT_NL + x)];
+                        seen -= 255 * nw[k * ROUND + z] * hid[(size_t)o * JT_GRID + (size_t)(y * JT_NL + x)];
                     }
                     a->like_round[(size_t)k * JT_GRID + (size_t)(y * JT_NL + x)] =
                         seen > 0.2 * tot ? (float)(sum[(size_t)(y - JT_R + R) * N + (size_t)(x - JT_R + R)] / seen) : 0;
@@ -1962,7 +2081,7 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
                 int q = 0;
                 for (int z = 0; z < nn[k]; z++) {
                     int s = nb[k * ROUND + z];
-                    double w = 1 - pd2(c[s], c[k]) / (rho * rho);
+                    double w = nw[k * ROUND + z];
                     for (int i = a->ps[s] + 1; i < a->ps[s] + a->pn[s]; i += SOME) {
                         pt y = sim_apply(&T, a->p[i]);
                         int j = jside_near(&b->g, b->p, b->t, b, a, i, y, prot(a->t[i], T.lr / g, T.li / g), r);
@@ -1998,7 +2117,182 @@ static int jside_things(jside *a, const jside *b, const jset *J, double reach) {
     a->np += JT_OWN;
     rc = 0;
 done:
-    free(M.map), free(c), free(px), free(pw), free(G), free(sum), free(pk), free(nb), free(nn), free(cand), free(cov), free(hid);
+    free(c), free(px), free(pw), free(G), free(sum), free(pk), free(hid);
+    return rc;
+}
+
+static int jt_root(int *up, int k) {
+    while (up[k] != k) k = up[k] = up[up[k]];
+    return k;
+}
+
+static void jt_join(int *up, int a, int b) {
+    a = jt_root(up, a), b = jt_root(up, b);
+    if (a < b) up[b] = a;
+    else up[a] = b;
+}
+
+/* how much of piece k of a's lies on lines of b's when the move T takes it there (a sample right on one: 1, one r off or
+ * more: 0), and of how many samples that could be seen: what is out of the frame, or where nothing has the colours on its
+ * sides, could not. Every third sample tells. */
+static double jside_fit(const jside *a, const jside *b, const jset *J, int k, const simil *T, double r, double *seen) {
+    const jview *v = &a->see;
+    double m = sqrt(T->lr * T->lr + T->li * T->li), on = 0, most = 255 * r * r / (J->cut * J->cut);
+    size_t cells = (size_t)v->w * v->h;
+    for (int i = a->ps[k] + 1; i < a->ps[k] + a->pn[k]; i += 3) {
+        const unsigned char *in[68];
+        pt q = sim_apply(T, a->p[i]), o = sim_apply(&b->own, q);
+        double fx = floor((q.x - v->x0) / v->cs), fy = floor((q.y - v->y0) / v->cs);
+        if (o.x < b->S->box[0] || o.y < b->S->box[1] || o.x > b->S->box[2] || o.y > b->S->box[3] || !(fx >= 0 && fy >= 0 && fx < v->w && fy < v->h)) continue;
+        size_t at = (size_t)fy * v->w + (size_t)fx;
+        int ni = jmaps_for(&v->M, a->S->sd[i], prot(a->t[i], T->lr / m, T->li / m), v->way, cells, in), own = own_colours(a, i);
+        unsigned char least = 255;
+        for (int e = 0; e < ni; e++) least = in[e][at] < least ? in[e][at] : least;
+        if (least >= most && own != SIDE_ANY && !(v->cov[at] & own)) continue;
+        ++*seen;
+        if (least < most) on += 1 - least / most;
+    }
+    return on;
+}
+
+/* how much of what is round each piece the moves any piece may make lay on lines of b's, of what of it could be seen there */
+static int jside_like(jside *a, const jside *b, const jset *J) {
+    const int npc = a->npc;
+    double *f = malloc(sizeof(double) * 2 * (size_t)(npc + 1));
+    a->like_all = calloc((size_t)npc * JT_ALL + 1, sizeof(float));
+    if (!f || !a->like_all) {
+        free(f);
+        return -1;
+    }
+    for (int z = 0; z < a->npan; z++) {
+        for (int k = 0; k < npc; k++) f[2 * k + 1] = 0, f[2 * k] = jside_fit(a, b, J, k, &a->pan[z], J->cut, &f[2 * k + 1]);
+        for (int k = 0; k < npc; k++) {
+            double on = 0, seen = 0, all = 0;
+            for (int e = 0; e < a->nn[k]; e++) {
+                int o = a->nb[k * JT_ROUND + e];
+                double w = a->nw[k * JT_ROUND + e];
+                on += w * f[2 * o], seen += w * f[2 * o + 1], all += w * ((a->pn[o] + 1) / 3);
+            }
+            a->like_all[k * JT_ALL + z] = seen > 0.2 * all ? (float)(on / seen) : 0;
+        }
+    }
+    free(f);
+    return 0;
+}
+
+/* The moves things make as a whole, from a's key to b's, JT_WHOLE at most (how many; -1 when out of memory). Each piece's own
+ * moves (jside_things) come from what is round it, and so no two are quite the same, and some pieces have not the right one:
+ * here every one of them is tried on all of both drawings. What counts for it is the pieces it lays on lines that no move so
+ * far does, of those the most that hang together (tied to one another). The best one is fitted to those, and then the same
+ * again for the rest. */
+static int thing_moves(const jside *a, const jside *b, const jset *J, const simil *pan, int npan, simil *to) {
+    const int na = a->npc, n = na + b->npc;
+    const double r = 4 * J->step;
+    int nc = 0, nt = 0, rc = -1;
+    simil *T = malloc(sizeof(simil) * (size_t)(JT_OWN * n + 1));
+    float *fit = NULL, *best = malloc(sizeof(float) * (size_t)(n + 1)), *win = malloc(sizeof(float) * (size_t)(n + 1));
+    int *up = malloc(sizeof(int) * (size_t)(n + 1)), ns = a->S->n + b->S->n;
+    pt *px = malloc(sizeof(pt) * 2 * (size_t)(ns + 1)), *py = px ? px + ns + 1 : NULL;
+    double *pw = malloc(sizeof(double) * (size_t)(ns + 1));
+    if (!T || !best || !win || !up || !px || !pw) goto done;
+    for (int k = 0; k < n; k++) {
+        const jside *s = k < na ? a : b;
+        int q = k < na ? k : k - na, i = s->ps[q] + s->pn[q] / 2;
+        for (int z = 0; z < JT_OWN; z++) {
+            if (!(s->in[q] >> (s->go0 + z) & 1)) continue;
+            simil t = s->go[q * JT_OWN + z];
+            pt c = s->p[i];
+            if (k >= na) c = sim_apply(&t, c), t = sim_back(&t);
+            int new = 1;
+            for (int e = 0; e < nc && new; e++) new = pd2(sim_apply(&T[e], c), sim_apply(&t, c)) > 9 * J->step * J->step || fabs(T[e].li - t.li) > 0.06;
+            if (new) T[nc++] = t;
+        }
+    }
+    if (!(fit = malloc(sizeof(float) * ((size_t)nc + 1) * (size_t)(n + 1)))) goto done;
+#define LIES(x) clampd(((x) - 0.3) / 0.4, 0, 1)
+    for (int k = 0; k < n; k++) best[k] = 0;
+    for (int e = -npan; e <= nc; e++) { /* (the last row is for the one being fitted) */
+        if (e == nc) break;
+        const simil t = e < 0 ? pan[e + npan] : T[e], back = sim_back(&t);
+        for (int k = 0; k < n; k++) {
+            double seen = 0, on = k < na ? jside_fit(a, b, J, k, &t, r, &seen) : jside_fit(b, a, J, k - na, &back, r, &seen);
+            float f = (float)(seen > 0 && 6 * seen >= (k < na ? a->pn[k] : b->pn[k - na]) ? LIES(on / seen) : 0);
+            if (e < 0) best[k] = fmaxf(best[k], f);
+            else fit[(size_t)e * n + k] = f;
+        }
+    }
+    while (nt < JT_WHOLE) {
+        double most = 0;
+        int be = -1;
+        for (int e = 0; e <= nc; e++) {
+            const float *f = fit + (size_t)e * n;
+            double tot = 0;
+            if (e == nc) { /* the best is known: once more, for which pieces it is */
+                if (be < 0) break;
+                f = fit + (size_t)be * n;
+            }
+            for (int k = 0; k < n; k++) up[k] = f[k] > best[k] + 0.1f ? k : -1, win[k] = 0;
+            for (int s = 0; s < 2; s++) {
+                const jside *c = s ? b : a;
+                int o = s ? na : 0, at = -1;
+                for (int i = 0; i < c->ne; i++)
+                    if (up[o + c->ed[i].a] >= 0 && up[o + c->ed[i].b] >= 0) jt_join(up, o + c->ed[i].a, o + c->ed[i].b);
+                for (int k = 0; k < c->npc; k++)
+                    if (up[o + k] >= 0) win[jt_root(up, o + k)] += c->pn[k] * (f[o + k] - best[o + k]) * (c->cls[c->ps[k]] ? 0.5f : 1);
+                for (int k = o; k < o + c->npc; k++)
+                    if (win[k] > 0 && (at < 0 || win[k] > win[at])) at = k;
+                if (at >= 0) tot += win[at];
+                for (int k = o; k < o + c->npc && e == nc; k++)
+                    if (up[k] >= 0) up[k] = jt_root(up, k);
+                for (int k = o; k < o + c->npc && e == nc; k++)
+                    if (up[k] != at) up[k] = -1;
+            }
+            if (e < nc) { /* (things seldom get larger or smaller by much) */
+                double z = T[e].lr * T[e].lr + T[e].li * T[e].li, g = (z > 1 ? z : 1 / z) - 1;
+                tot *= fmax(0, 1 - 4 * g * g);
+            }
+            if (e < nc && tot > most) most = tot, be = e;
+        }
+        if (be < 0 || most < 200) break;
+        simil t = T[be];
+        for (int it = 0; it < 8; it++) {
+            int m = 0;
+            double g = sqrt(t.lr * t.lr + t.li * t.li), rr = J->step * (6 - it / 2.0);
+            simil back = sim_back(&t);
+            for (int k = 0; k < n; k++) {
+                const jside *s = k < na ? a : b, *o = k < na ? b : a;
+                int q = k < na ? k : k - na;
+                if (up[k] < 0) continue;
+                for (int i = s->ps[q] + 1; i < s->ps[q] + s->pn[q]; i += 3) {
+                    pt y = sim_apply(k < na ? &t : &back, s->p[i]), u = k < na ? prot(s->t[i], t.lr / g, t.li / g) : prot(s->t[i], t.lr / g, -t.li / g);
+                    int j = jside_near(&o->g, o->p, o->t, o, s, i, y, u, rr);
+                    if (j >= 0) px[m] = k < na ? s->p[i] : o->p[j], py[m] = k < na ? o->p[j] : s->p[i], pw[m++] = 1;
+                }
+            }
+            if (m < 20) break;
+            t = procrustes(px, py, pw, m, 0.8, 1.25);
+        }
+        if (getenv("B1U_IB_LID")) {
+            pt c = P(0, 0);
+            int m = 0;
+            for (int k = 0; k < na; k++)
+                if (up[k] >= 0) c = padd(c, a->p[a->ps[k] + a->pn[k] / 2]), m++;
+            c = pmul(c, 1.0 / (m ? m : 1));
+            pt d = psub(sim_apply(&t, c), c);
+            fprintf(stderr, "ib: a thing of %d pieces round %.0f %.0f moves %.1f %.1f, turned by %.1f, scale %.3f: %.0f samples better on lines (%d tried)\n", m, c.x, c.y, d.x, d.y, ib_atan2(t.li, t.lr) * 57.29578, sqrt(t.lr * t.lr + t.li * t.li), most, nc);
+        }
+        const simil back = sim_back(&t);
+        for (int k = 0; k < n; k++) {
+            double seen = 0, on = k < na ? jside_fit(a, b, J, k, &t, r, &seen) : jside_fit(b, a, J, k - na, &back, r, &seen);
+            float f = (float)(seen > 0 && 6 * seen >= (k < na ? a->pn[k] : b->pn[k - na]) ? LIES(on / seen) : 0);
+            best[k] = fmaxf(best[k], fmaxf(f, up[k] >= 0 ? fit[(size_t)be * n + k] : 0));
+        }
+        to[nt++] = t;
+    }
+#undef LIES
+    rc = nt;
+done:
+    free(T), free(fit), free(best), free(win), free(up), free(px), free(pw);
     return rc;
 }
 
@@ -2088,6 +2382,10 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
                     ni = out ? 0 : jmaps_for(&M, a->S->sd[i], a->u[z][i], way, cells, in);
                     for (int e = 0; e < ni; e++)
                         if (in[e][at] < least) least = in[e][at];
+                    if (!out && least > 0 && a->like_all && z >= a->np - a->npan && own != SIDE_ANY && !(cov[at] & own)) {
+                        unsigned char h = (unsigned char)(255 * (1 - H0 * clampd((a->like_all[k * JT_ALL + z - a->np + a->npan] - H1) / H2, 0, 1)));
+                        least = h < least ? h : least;
+                    }
                     double gx = floor((a->q[z][i].x - a->p[i].x) / J->st + 0.5), gy = floor((a->q[z][i].y - a->p[i].y) / J->st + 0.5);
                     if (!out && !mine && own != SIDE_ANY && !(cov[at] & own) && fabs(gx) <= JT_R && fabs(gy) <= JT_R) {
                         unsigned char h = hid[((int)gy + JT_R) * JT_NL + (int)gx + JT_R];
@@ -2102,7 +2400,7 @@ static int jside_data(jside *a, const jside *b, const unsigned char *taken, cons
             for (int i = 0; i < JT_L; i++) u[i] *= c2 / 255;
         float still = (float)(J->still * a->pn[k]), side = a->cls[a->ps[k]] ? 0.5f : 1;
         int mid = a->ps[k] + a->pn[k] / 2;
-        pt pan[JT_PANS];
+        pt pan[JT_ALL];
         for (int z = 0; z < a->npan; z++) pan[z] = psub(sim_apply(&a->pan[z], a->p[mid]), a->p[mid]);
         for (int y = 0; y < JT_NL; y++)
             for (int x = 0; x < JT_NL; x++) {
@@ -2367,17 +2665,6 @@ done:
     free(q);
     grid_free(&g);
     return rc;
-}
-
-static int jt_root(int *up, int k) {
-    while (up[k] != k) k = up[k] = up[up[k]];
-    return k;
-}
-
-static void jt_join(int *up, int a, int b) {
-    a = jt_root(up, a), b = jt_root(up, b);
-    if (a < b) up[b] = a;
-    else up[a] = b;
 }
 
 /* what the moves lab cost a, each region's in cost: reg has the region of each piece, or -1 */
@@ -2662,13 +2949,21 @@ static int joint_moves(const sset *A, const sset *B, const unsigned char *fa, co
     memset(&a, 0, sizeof a), memset(&b, 0, sizeof b);
     if (!ka || !kb || jside_init(&a, A, y0, t, fa, &J) || jside_init(&b, B, B->p, B->t, fb, &J)) goto done;
     a.own = sim_back(s), b.own = (simil){1, 0, 0, 0};
-    for (int z = 0; z < nplace && z < JT_PL - JT_PANS - JT_OWN; z++)
+    for (int z = 0; z < nplace && z < JT_PL - JT_ALL - JT_OWN; z++)
         if (jside_place(&a, place[z]) || jside_unplace(&b, &a, &J)) goto done;
     if (A->sd && B->sd && (jside_things(&a, &b, &J, 0.2 * diag) || jside_things(&b, &a, &J, 0.2 * diag))) goto done;
-    for (int z = 0; z < npan; z++) {
-        simil back = sim_back(&pan[z]);
-        if (jside_pan(&a, &pan[z]) || jside_pan(&b, &back)) goto done;
+    simil all[JT_ALL];
+    for (int z = 0; z < npan; z++) all[z] = pan[z];
+    if (a.go && b.go) {
+        int m = thing_moves(&a, &b, &J, pan, npan, all + npan);
+        if (m < 0) goto done;
+        npan += m;
     }
+    for (int z = 0; z < npan; z++) {
+        simil back = sim_back(&all[z]);
+        if (jside_pan(&a, &all[z]) || jside_pan(&b, &back)) goto done;
+    }
+    if (a.go && b.go && (jside_like(&a, &b, &J) || jside_like(&b, &a, &J))) goto done;
     jside_meet(&a), jside_meet(&b);
     if (jside_data(&a, &b, NULL, &J) || jside_data(&b, &a, NULL, &J) || jside_solve(&a, &J, 12) || jside_solve(&b, &J, 12)) goto done;
     if (joint_choose(&a, &b, &J)) goto done;
@@ -6922,11 +7217,12 @@ static const char *layer_of(const b1u_svg_shape *s) {
  * scrap of colour in the gap join them. The edge of a solid is as good as a line, but to what is drawn on it. */
 typedef struct {
     int *of, w, h, n; /* each cell's part (the cells of the ground), -1 where a line runs; how many parts there are */
+    int *size;        /* how many cells each has */
     int *in;          /* per shape of the key, the part most of it shows in (-1: it does not show) */
     double x0, y0, cs;
 } parts;
 
-static void parts_free(parts *pp) { free(pp->of), free(pp->in); }
+static void parts_free(parts *pp) { free(pp->of), free(pp->in), free(pp->size); }
 
 static int parts_root(int *up, int i) {
     while (up[i] != i) up[i] = up[up[i]], i = up[i];
@@ -7052,8 +7348,9 @@ static int parts_build(parts *pp, const ground *G) {
     for (int i = 0; i < n; i++) near[i] = up[i] == i ? pp->n++ : -1;
     for (int i = 0; i < n; i++)
         if (near[i] < 0) near[i] = near[parts_root(up, i)];
+    if (!(pp->size = calloc((size_t)pp->n + 1, sizeof(int)))) goto done;
     for (size_t c = 0; c < nc; c++)
-        if (pp->of[c] >= 0) pp->of[c] = near[pp->of[c]];
+        if (pp->of[c] >= 0) pp->of[c] = near[pp->of[c]], pp->size[pp->of[c]]++;
     for (int i = 0; i < n; i++) pc[i].b = near[pc[i].b];
     for (int s = 0; s < d->nsh; s++) pp->in[s] = -1;
     n = meets_sum(pc, n);
@@ -7334,7 +7631,7 @@ done:
  * the two keys have. A solid's outline has the solid on one side, and its other does not matter. Where the
  * two keys have not half of their sides' colours in common (a flash, night falling), their sides tell
  * nothing, and none are given. */
-static int sides_build(const ground *gr, sset *SA, sset *SB) {
+static int sides_build(const ground *gr, const parts *pp, sset *SA, sset *SB) {
     int na = SA->n, n = na + SB->n, np = 0, rc = -1;
     float *col = malloc(sizeof(float) * 6 * (size_t)(n + 1));
     unsigned char *known = malloc(2 * (size_t)(n + 1));
@@ -7422,6 +7719,16 @@ static int sides_build(const ground *gr, sset *SA, sset *SB) {
         }
         free(own[0]), free(own[1]);
         if (bad) goto done;
+        for (int key = 0; key < 2; key++) {
+            sset *S = key ? SB : SA;
+            const drawing *d = gr[key].d;
+            if (!(S->part = malloc(sizeof(int) * 2 * (size_t)(S->n + 1)))) goto done;
+            S->psize = pp[key].size;
+            for (int i = 0; i < S->n; i++) {
+                int sh = d->sp[S->sub[i]].shape;
+                part_sides(&pp[key], S->p[i], S->t[i], d->kind[sh] == K_LINE ? width_near(d, sh, S->p[i]) : 0, &S->part[2 * i], &S->part[2 * i + 1]);
+            }
+        }
     }
     if (both < 0.5) free(SA->sd), free(SB->sd), SA->sd = SB->sd = NULL;
     /* (and nor does the ink where few lines are pale, those being dark ones drawn thin, or the lines of one key are much
@@ -7434,7 +7741,7 @@ done:
     return rc;
 }
 
-static int match_geometry(const drawing *A, const drawing *B, const ground *gr, const unsigned char *useA, const unsigned char *useB, double step,
+static int match_geometry(const drawing *A, const drawing *B, const ground *gr, const parts *pp, const unsigned char *useA, const unsigned char *useB, double step,
                           double h, solids *so, layers *ly, trackv *tv) {
     sset SA, SB;
     memset(&SA, 0, sizeof SA);
@@ -7456,7 +7763,7 @@ static int match_geometry(const drawing *A, const drawing *B, const ground *gr, 
         rc = 0;
         goto done;
     }
-    if (gr[0].m && sides_build(gr, &SA, &SB)) goto done;
+    if (gr[0].m && sides_build(gr, pp, &SA, &SB)) goto done;
     double diag = A->diag;
     y = malloc(sizeof(pt) * (size_t)(SA.n + 1));
     rot = malloc(sizeof(pt) * (size_t)(SA.n + 1));
@@ -9921,7 +10228,7 @@ static int gap_build(gap *g, drawing *A, drawing *B, const b1u_ib_opts *o, char 
                         break;
                     }
             }
-        if (match_geometry(A, B, g->gr, useA, useB, g->step, g->h, &g->so, &g->ly, &g->tv)) goto done;
+        if (match_geometry(A, B, g->gr, g->pp, useA, useB, g->step, g->h, &g->so, &g->ly, &g->tv)) goto done;
     } else if (A->kind && solids_as_paired(g)) goto done;
     for (int i = 0; i < g->tv.n; i++) {
         int k = g->tv.t[i].kind;
