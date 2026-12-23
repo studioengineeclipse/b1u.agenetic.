@@ -7420,25 +7420,26 @@ static int few_colours(const float *col, const unsigned char *known, int n, doub
     nc = k;
     for (int i = 0; i < nc; i++)
         for (int z = 0; z < 3; z++) c[i].c[z] /= c[i].n;
-    while (np < FEW) {
-        int bi = -1, bn = 0;
+    while (np < FEW) { /* (what is near counts the more the nearer it is, or two colours a little apart would make one between them) */
+        int bi = -1, m = 0;
+        double most = 0, at[3] = {0, 0, 0};
         for (int i = 0; i < nc; i++) {
-            int m = 0;
+            double w = 0;
             float q[3] = {(float)c[i].c[0], (float)c[i].c[1], (float)c[i].c[2]};
             if (!c[i].n) continue;
-            for (int j = 0; j < nc; j++)
-                if (c[j].n && col_d2(c[j].c, q) <= FEW_R * FEW_R) m += c[j].n;
-            if (m > bn) bn = m, bi = i;
+            for (int j = 0; j < nc; j++) w += c[j].n ? c[j].n * fmax(0, 1 - col_d2(c[j].c, q) / (FEW_R * FEW_R)) : 0;
+            if (w > most) most = w, bi = i;
         }
-        if (bi < 0 || bn < 0.0025 * n) break;
-        double at[3] = {0, 0, 0};
+        if (bi < 0) break;
         float q[3] = {(float)c[bi].c[0], (float)c[bi].c[1], (float)c[bi].c[2]};
         for (int j = 0; j < nc; j++) {
-            if (!c[j].n || col_d2(c[j].c, q) > FEW_R * FEW_R) continue;
-            for (int z = 0; z < 3; z++) at[z] += c[j].c[z] * c[j].n / bn;
-            c[j].n = 0;
+            double d = c[j].n ? col_d2(c[j].c, q) : 1e300;
+            if (d > FEW_R * FEW_R) continue;
+            for (int z = 0; z < 3; z++) at[z] += c[j].c[z] * c[j].n * (1 - d / (FEW_R * FEW_R));
+            m += c[j].n, c[j].n = 0;
         }
-        for (int z = 0; z < 3; z++) pal[np][z] = at[z];
+        if (m < 0.0025 * n) break;
+        for (int z = 0; z < 3; z++) pal[np][z] = at[z] / most;
         np++;
     }
     free(c);
@@ -12256,6 +12257,7 @@ enum { AT_LINE, AT_EDGE, AT_ALONE }; /* what is on a border: a line (or a solid'
 typedef struct {
     int a, b;         /* the regions on its two sides */
     float e[JT_PANS]; /* how near each move takes it to where the other key has it: 1 there, 0 two sample spacings off */
+    pt p, t;          /* where it is, and which way it runs */
     unsigned char is;
 } border;
 
@@ -12285,7 +12287,7 @@ static border *border_add(regions *R, const parts *pp, pt p, pt t, double w, int
     if (!b) return NULL;
     R->b = b, b += R->n;
     memset(b, 0, sizeof *b);
-    part_sides(pp, p, t, w, &b->a, &b->b), b->is = (unsigned char)is;
+    part_sides(pp, p, t, w, &b->a, &b->b), b->is = (unsigned char)is, b->p = p, b->t = t;
     if (b->a >= 0 && b->b >= 0) R->n++;
     return b;
 }
@@ -12464,28 +12466,52 @@ static void regions_label(const regions *R, int ns, int nl, double some, double 
  * is the outline of one of the two, and that is in front: a sheet of hair that swings out over the sky, though most of what
  * is round it holds still. The one that has the more such lines round it for all that does go with what lies behind, round it
  * and on it; and a tenth of that at least, or it is a line or two paired wrongly. A line with one colour on both sides is most
- * often drawn on a thing, and no outline. */
-static int outlines_go(const regions *R, int ns, int z, int some, signed char *lab) {
-    int *off = malloc(sizeof(int) * (size_t)(ns + 1));
-    double *on = malloc(sizeof(double) * (size_t)(ns + 1));
-    for (int in = off && on ? 0 : -1; in >= 0;) {
-        double most = 0;
-        for (int s = 0; s <= ns; s++) off[s] = 0, on[s] = 0;
-        for (int i = 0; i < R->n; i++) {
-            const border *b = &R->b[i];
-            if (b->is == AT_ALONE) continue;
-            on[b->a] += fmaxf(b->e[z], 0), on[b->b] += b->a == b->b ? 0 : fmaxf(b->e[z], 0);
-            if (b->a != b->b && R->of[b->a] != R->of[b->b] && b->is == AT_LINE && lab[b->a] == z && lab[b->b] == z && b->e[z] < 0.25f) off[b->a]++, off[b->b]++;
+ * often drawn on a thing, and no outline. Nor does a line tell that would be under something in front in the other key, of
+ * neither of its two colours: it is hidden there (the edge of a cloth, with an arm now before it), and was paired with the
+ * nearest like it. So the surest first, in either key, as each that is known to be in front may account for others. */
+static int outlines_go(gap *g, const regions *R, int z, int some) {
+    int *off = NULL, *under[2] = {NULL, NULL}, most_n = g->pp[0].n > g->pp[1].n ? g->pp[0].n : g->pp[1].n, rc = -1;
+    double *on = malloc(sizeof(double) * (size_t)(most_n + 1));
+    if (!on || !(off = malloc(sizeof(int) * (size_t)(most_n + 1)))) goto done;
+    for (int key = 0; key < 2; key++) { /* the other key's parts where each would be, if it went as what lies behind does */
+        const simil to = key ? sim_back(&g->ly.s[z]) : g->ly.s[z];
+        const double m = sqrt(to.lr * to.lr + to.li * to.li);
+        if (!(under[key] = malloc(sizeof(int) * 2 * (size_t)(R[key].n + 1)))) goto done;
+        for (int i = 0; i < R[key].n; i++) {
+            const border *b = &R[key].b[i];
+            part_sides(&g->pp[!key], sim_apply(&to, b->p), prot(b->t, to.lr / m, to.li / m), 0, &under[key][2 * i], &under[key][2 * i + 1]);
         }
-        in = -1;
-        for (int s = 0; s < ns; s++)
-            if (lab[s] == z && off[s] >= some && 9 * off[s] >= on[s] && off[s] / (on[s] + 2 * some) > most) most = off[s] / (on[s] + 2 * some), in = s;
-        if (in < 0) break;
-        if (getenv("B1U_IB_LID")) fprintf(stderr, "ib: part %d is in front: %d border samples do not go with what lies behind, %.0f do\n", in, off[in], on[in]);
-        lab[in] = OWN;
     }
-    int rc = off && on ? 0 : -1;
-    free(off), free(on);
+    for (;;) {
+        double most = 0;
+        int of = 0, in = -1, no = 0;
+        for (int key = 0; key < 2; key++) {
+            const regions *r = &R[key], *o = &R[!key];
+            const signed char *lab = g->pl[key], *there = g->pl[!key];
+            const int ns = g->pp[key].n;
+            for (int s = 0; s <= ns; s++) off[s] = 0, on[s] = 0;
+            for (int i = 0; i < r->n; i++) {
+                const border *b = &r->b[i];
+                int hid = 0;
+                if (b->is == AT_ALONE) continue;
+                on[b->a] += fmaxf(b->e[z], 0), on[b->b] += b->a == b->b ? 0 : fmaxf(b->e[z], 0);
+                if (b->a == b->b || r->of[b->a] == r->of[b->b] || b->is != AT_LINE || lab[b->a] != z || lab[b->b] != z || b->e[z] >= 0.25f) continue;
+                for (int e = 0; e < 2 && !hid; e++) {
+                    int q = under[key][2 * i + e];
+                    hid = q >= 0 && there[q] != z && o->of[q] != r->of[b->a] && o->of[q] != r->of[b->b];
+                }
+                if (!hid) off[b->a]++, off[b->b]++;
+            }
+            for (int s = 0; s < ns; s++)
+                if (lab[s] == z && off[s] >= some && 9 * off[s] >= on[s] && off[s] / (on[s] + 2 * some) > most) most = off[s] / (on[s] + 2 * some), of = key, in = s, no = off[s];
+        }
+        if (in < 0) break;
+        if (getenv("B1U_IB_LID")) fprintf(stderr, "ib: key %d part %d is in front: %d border samples do not go with what lies behind\n", of + 1, in, no);
+        g->pl[of][in] = OWN;
+    }
+    rc = 0;
+done:
+    free(off), free(on), free(under[0]), free(under[1]);
     return rc;
 }
 
@@ -12642,8 +12668,7 @@ static int regions_behind(gap *g, const edgepts *E, float *const *ev, double pal
     }
     if (g->back) { /* the fills in their new order; the lines */
         const int z = g->back - 1;
-        for (int key = 0; key < 2; key++)
-            if (outlines_go(&R[key], g->pp[key].n, z, (int)ceil(2 * g->h / g->step), g->pl[key])) goto done;
+        if (outlines_go(g, R, z, (int)ceil(2 * g->h / g->step))) goto done;
         for (int key = 0; key < 2; key++)
             for (int s = 0; s < (key ? g->B : g->A)->nsh; s++) g->rl[key][s] = g->pp[key].in[s] < 0 ? OWN : g->pl[key][g->pp[key].in[s]];
         if (!(g->bl = calloc((size_t)g->tv.n + 1, 1)) || over_front(g, 0, z) || over_front(g, 1, z)) goto done;
@@ -13197,10 +13222,58 @@ done:
     return rc;
 }
 
+/* whether something in front is at q in a key, or on either side of a line there that runs t */
+static int under_front(const gap *g, int key, pt q, pt t) {
+    int s[2];
+    part_sides(&g->pp[key], q, t, 0, &s[0], &s[1]);
+    return (s[0] >= 0 && g->pl[key][s[0]] != g->back - 1) || (s[1] >= 0 && g->pl[key][s[1]] != g->back - 1);
+}
+
+/* A line behind that is hidden in the other key by something in front (an arm, before the edge of a door) has none there, though it
+ * was paired with the edge of what hides it: those points go as what lies behind does, and no track carries them. So do the few
+ * between two such stretches (where the two edges cross), and what the key alone has next to them, or next to points that go as
+ * what lies behind does */
+static int strand_hidden(const gap *g, strand *z, int key) {
+    enum { NONE, AWAY, THERE, ALONE, HID };
+    const simil *T = &g->ly.s[g->back - 1], back = sim_back(T), *to = key ? &back : T;
+    const double x = sqrt(to->lr * to->lr + to->li * to->li);
+    const int n = z->n, some = (int)(2 * g->h / g->step);
+    unsigned char *is = calloc((size_t)n + 1, 1);
+    int any = 0;
+    if (!is) return -1;
+    for (int i = 0; i < n; i++) {
+        pt v, q = sim_apply(to, z->p[i]), w = track_way(z->p, n, z->closed, i);
+        if (z->how[i] != GO_BEHIND || z->tk[i] < 0) continue;
+        w = prot(w, to->lr / x, to->li / x);
+        if (!strand_goes(g, z, key, i, &v)) {
+            is[i] = ALONE;
+            continue;
+        }
+        is[i] = pd2(psub(q, z->p[i]), v) <= 9 * g->step * g->step ? THERE : AWAY;
+        if (is[i] == AWAY && under_front(g, !key, q, w) && under_front(g, !key, padd(z->p[i], v), w)) is[i] = HID, any = 1;
+    }
+    for (int i = 0, e; i < n && any; i = e) { /* the few between two */
+        for (e = i + 1; e < n && is[e] == is[i]; e++) {}
+        if (is[i] == THERE && i > 0 && e < n && e - i < some && is[i - 1] == HID && is[e] == HID) memset(is + i, HID, (size_t)(e - i));
+    }
+    for (int i = 0, e; i < n; i = e) { /* (a line that comes round: its first and last run are taken each for itself) */
+        for (e = i + 1; e < n && is[e] == is[i]; e++) {}
+        if (is[i] != ALONE) continue;
+        int a = i > 0 ? is[i - 1] : z->closed && e < n ? is[n - 1] : NONE, b = e < n ? is[e] : z->closed && i > 0 ? is[0] : NONE;
+        if ((a == HID || a == THERE || a == NONE) && (b == HID || b == THERE || b == NONE)) memset(is + i, HID, (size_t)(e - i));
+    }
+    for (int i = 0; i < n; i++)
+        if (is[i] == HID) z->tk[i] = -1, z->w[2 * i + 1] = z->w[2 * i];
+    free(is);
+    return 0;
+}
+
 /* which points of a key's lines are on what lies behind: all those of a line whose tracks are, for the most part, and of one that
  * lies there in its key and has the ink for it, whatever it was taken for in the other. And of the others, those stretches
- * with what lies behind on both sides that go with it, or that the key alone has: a line is drawn from the edge of an arm on
- * down the edge of the door behind it */
+ * with what lies behind on both sides that go with it (a line is drawn from the edge of an arm on down the edge of the door
+ * behind it), or that are the edge of one thing there against another: where something in front is there in the other key,
+ * they are hidden, whatever they were taken for; or the key alone has them. One it alone has with the same on both sides
+ * needs the ink for it, or to be the lesser part of a line that lies behind */
 static int strands_behind(gap *g, int key) {
     const drawing *d = key ? g->B : g->A;
     const simil *T = &g->ly.s[g->back - 1], back = sim_back(T);
@@ -13226,17 +13299,30 @@ static int strands_behind(gap *g, int key) {
                     if (z->tk[i] >= 0 && !g->bl[z->tk[i]]) z->w[2 * i + 1] = z->w[2 * i];
                 for (int k = 0; k < 4; k++) z->oc[k] = sh->stroke_rgba[k];
             }
+            int sure = 0, doubt = 0;
             for (int i = 0; i < n && !z->bl; i++) {
                 const simil *to = key ? &back : T;
                 const double x = sqrt(to->lr * to->lr + to->li * to->li);
                 float c[6];
                 unsigned char known[2];
-                if (z->how[i] != GO_BEHIND || (z->tk[i] >= 0 && g->bl[z->tk[i]])) continue;
-                pt v, q = sim_apply(to, z->p[i]), w = track_way(z->p, n, z->closed, i);
+                if (z->how[i] != GO_BEHIND) continue;
+                sure++;
+                if (z->tk[i] >= 0 && g->bl[z->tk[i]]) continue;
+                pt v, q = sim_apply(to, z->p[i]), w = track_way(z->p, n, z->closed, i), y = prot(w, to->lr / x, to->li / x);
                 ground_sides(&g->gr[key], z->shape, z->p[i], w, c, known);
-                if (line_there(g, !key, q, prot(w, to->lr / x, to->li / x), c, known) >= 0.5f) continue;
-                if (strand_goes(g, z, key, i, &v) ? pd2(psub(q, z->p[i]), v) > 4 * g->step * g->step : !inked) z->how[i] = GO_TRACK;
+                if (line_there(g, !key, q, y, c, known) >= 0.5f) continue;
+                double f = 0;
+                int a, b;
+                for (int e = 0; e < 3; e++) f += (c[e] - c[3 + e]) * (c[e] - c[3 + e]);
+                part_sides(&g->pp[key], z->p[i], w, z->w[2 * i], &a, &b);
+                const int edge = a != b && (known[0] != known[1] || (known[0] == 1 && f > 0.25 * FEW_R * FEW_R));
+                if (edge && under_front(g, !key, q, y)) continue;
+                if (strand_goes(g, z, key, i, &v)) z->how[i] = pd2(psub(q, z->p[i]), v) > 4 * g->step * g->step ? GO_TRACK : GO_BEHIND;
+                else if (!inked && !edge) z->how[i] = GO_PART, doubt++;
+                sure -= z->how[i] != GO_BEHIND;
             }
+            for (int i = 0; i < n; i++)
+                if (z->how[i] == GO_PART) z->how[i] = sure >= doubt ? GO_BEHIND : GO_TRACK;
             for (int pass = 0; pass < 2 && !z->bl; pass++) /* (a gap of a few points is none, nor is a stretch of so few) */
                 for (int i = 0, e; i < n; i = e) {
                     for (e = i + 1; e < n && z->how[e] == z->how[i]; e++) {}
@@ -13245,6 +13331,7 @@ static int strands_behind(gap *g, int key) {
                 }
         }
         for (int i = 0; i < n; i++) z->how[i] = z->bl & 1 ? GO_BEHIND : z->how[i], m |= z->how[i] == GO_BEHIND;
+        if (m && strand_hidden(g, z, key)) return -1;
         z->bl = m != 0;
         if (z->bl && strand_up(g, z, key)) return -1;
     }
