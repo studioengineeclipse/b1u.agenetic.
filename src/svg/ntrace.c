@@ -1600,8 +1600,9 @@ static int cmp_dbl(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
-/* how far along (gx, gy) from (mx, my) region r shows a colour of its own */
-static void seen_extent(const rinfo *q, const int *lbl, const uint8_t *none, int w, int r, double gx, double gy, double mx, double my, double *t0, double *t1) {
+/* how far along (gx, gy) from (mx, my) region r shows a colour of its own, and between which values (lo, hi: r, g, b) */
+static void seen_extent(const rinfo *q, const uint8_t *rgb, const int *lbl, const uint8_t *none, int w, int r, double gx, double gy, double mx, double my,
+                        double *t0, double *t1, double *lo, double *hi) {
     int n = 0;
     for (int y = q->y0; y <= q->y1; y++)
         for (int x = q->x0; x <= q->x1; x++) {
@@ -1610,20 +1611,24 @@ static void seen_extent(const rinfo *q, const int *lbl, const uint8_t *none, int
             double t = gx * (x - mx) + gy * (y - my);
             if (!n || t < *t0) *t0 = t;
             if (!n || t > *t1) *t1 = t;
+            for (int c = 0; c < 3; c++) {
+                if (!n || rgb[3 * i + c] < lo[c]) lo[c] = rgb[3 * i + c];
+                if (!n || rgb[3 * i + c] > hi[c]) hi[c] = rgb[3 * i + c];
+            }
             n = 1;
         }
 }
 
 /* writes the gradient element (if any), k units to a pixel, and the fill attribute value into fill[].
- * With none, the shading runs no further than the pixels it was seen on. */
-static int region_paint(sbuf *sb, const rinfo *q, double k, int X0, int Y0, int X1, int Y1, double nlin, const int *lbl, const uint8_t *none, int w, int r,
-                        int gid, char *fill, size_t fn) {
+ * With none, the shading runs no further than the pixels (rgb) it was seen on, nor past their colours. */
+static int region_paint(sbuf *sb, const rinfo *q, double k, int X0, int Y0, int X1, int Y1, double nlin, const uint8_t *rgb, const int *lbl, const uint8_t *none,
+                        int w, int r, int gid, char *fill, size_t fn) {
     const moments *m = q->in.n >= 12 ? &q->in : &q->all;
     double n = m->n, mean[3], bg[3][2];
     for (int c = 0; c < 3; c++) mean[c] = m->s[c] / n;
     sbuf hx = {0};
     int lin = mom_plane(m, nlin, bg);
-    double gx = 0, gy = 0, sl[3] = {0, 0, 0}, t0 = 0, t1 = 0;
+    double gx = 0, gy = 0, sl[3] = {0, 0, 0}, t0 = 0, t1 = 0, lo[3] = {0, 0, 0}, hi[3] = {255, 255, 255};
     if (lin) {
         /* the main direction of the shading: the top eigenvector of G'G */
         double A = 0, B = 0, C = 0;
@@ -1651,7 +1656,7 @@ static int region_paint(sbuf *sb, const rinfo *q, double k, int X0, int Y0, int 
                     if (!c || t < t0) t0 = t;
                     if (!c || t > t1) t1 = t;
                 }
-                if (none) seen_extent(q, lbl, none, w, r, gx, gy, mx, my, &t0, &t1);
+                if (none) seen_extent(q, rgb, lbl, none, w, r, gx, gy, mx, my, &t0, &t1, lo, hi);
                 /* the change across the region's own pixels (its spread along g) */
                 double sd = sqrt(vt / n);
                 for (int c = 0; c < 3; c++) {
@@ -1689,7 +1694,10 @@ static int region_paint(sbuf *sb, const rinfo *q, double k, int X0, int Y0, int 
                     if (off <= prev) continue;
                     prev = off;
                     double col[3];
-                    for (int c = 0; c < 3; c++) col[c] = mean[c] + sl[c] * ts[e];
+                    for (int c = 0; c < 3; c++) {
+                        col[c] = mean[c] + sl[c] * ts[e];
+                        if (none) col[c] = col[c] < lo[c] ? lo[c] : col[c] > hi[c] ? hi[c] : col[c];
+                    }
                     sb_printf(&hx, "<stop offset=\"%.4g\" stop-color=\"", off);
                     put_hex(&hx, col);
                     sb_str(&hx, "\"/>");
@@ -1859,7 +1867,7 @@ int put_regions(sbuf *sb, const uint8_t *rgb, const int *lbl, int nreg, int w, i
         fit_outline(&v, w, h, o->passes, o->tol, &bv);
         if (!bv.n) continue;
         char fill[32];
-        *gid += region_paint(sb, q, o->k, X0, Y0, X1, Y1, o->nlin, lbl, o->none, w, r, *gid, fill, sizeof fill);
+        *gid += region_paint(sb, q, o->k, X0, Y0, X1, Y1, o->nlin, rgb, lbl, o->none, w, r, *gid, fill, sizeof fill);
         sb_printf(sb, "<path fill=\"%s\" d=\"", fill);
         put_move(sb, bv.b[0].p[0], o->k), put_run(sb, &bv, o->k, 1, segs);
         sb_str(sb, "Z\"/>\n");

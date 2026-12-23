@@ -1396,6 +1396,63 @@ static int part(int *lbl, int w, int h, double least) {
     return nreg;
 }
 
+/* The areas cut along the lines. The places clear of the ink that hang together are one part of the picture, as the
+ * one who paints it sees it, and an area is of one part alone, whatever has its colour on a line's other side: that may be
+ * something else, and go its own way (src/svg/inbetween.c). What is under the ink goes with the clear place nearest it (near:
+ * itself where it is clear). Pieces of fewer than least cells go to what is beside them in their part. Returns how many
+ * areas there are now, each in one piece; some may have nothing. */
+static int cut_areas(int *lbl, const int *near, int w, int h, int nreg, int least) {
+    enum { PART = -2, LITTLE = -3 };
+    size_t np = (size_t)w * h, m = 0;
+    int *to = malloc(sizeof(int) * np), *q = malloc(sizeof(int) * np), *q2 = malloc(sizeof(int) * np), *num = malloc(sizeof(int) * (np + 1)), n1 = 0;
+    for (size_t i = 0; i < np; i++) to[i] = -1;
+    for (size_t s0 = 0; s0 < np; s0++) {
+        int n = 0, first = n1, most = n1, k2 = 0;
+        if (near[s0] != (int)s0 || to[s0] != -1) continue;
+        q[n++] = (int)s0, to[s0] = PART;
+        for (int j = 0; j < n; j++)
+            for (int k = 0; k < 8; k += 2) {
+                int x = q[j] % w + NX[k], y = q[j] / w + NY[k], t = y * w + x;
+                if (x >= 0 && y >= 0 && x < w && y < h && near[t] == t && to[t] == -1) to[t] = PART, q[n++] = t;
+            }
+        for (int i = 0; i < n; i++) { /* its pieces */
+            int c = 0;
+            if (to[q[i]] != PART) continue;
+            q2[c++] = q[i], to[q[i]] = n1;
+            for (int j = 0; j < c; j++)
+                for (int k = 0; k < 8; k += 2) {
+                    int x = q2[j] % w + NX[k], y = q2[j] / w + NY[k], t = y * w + x;
+                    if (x >= 0 && y >= 0 && x < w && y < h && to[t] == PART && lbl[t] == lbl[q[i]]) to[t] = n1, q2[c++] = t;
+                }
+            num[n1] = c;
+            if (c > num[most]) most = n1;
+            n1++;
+        }
+        for (int i = 0; i < n; i++) /* the little ones, from what is beside them */
+            if (num[to[q[i]]] < least && to[q[i]] != most) to[q[i]] = LITTLE;
+            else q2[k2++] = q[i];
+        for (int j = 0; j < k2 && n1 - first > 1; j++)
+            for (int k = 0; k < 8; k += 2) {
+                int x = q2[j] % w + NX[k], y = q2[j] / w + NY[k], t = y * w + x;
+                if (x >= 0 && y >= 0 && x < w && y < h && to[t] == LITTLE) to[t] = to[q2[j]], q2[k2++] = t;
+            }
+    }
+    /* under the ink: where that is beside its own area already; then what is left */
+    for (int pass = 0; pass < 2; pass++) {
+        m = 0;
+        for (size_t i = 0; i < np; i++)
+            if (to[i] >= 0) q[m++] = (int)i;
+        for (size_t j = 0; j < m; j++)
+            for (int k = 0; k < 8; k += 2) {
+                int x = q[j] % w + NX[k], y = q[j] / w + NY[k], t = y * w + x;
+                if (x >= 0 && y >= 0 && x < w && y < h && to[t] < 0 && (pass || to[near[t]] == to[q[j]])) to[t] = to[q[j]], q[m++] = t;
+            }
+    }
+    for (size_t i = 0; i < np && n1; i++) lbl[i] = to[i];
+    free(to), free(q), free(q2), free(num);
+    return n1 ? n1 : nreg;
+}
+
 /* The colour areas of the picture where out is off. Where it is on, and in a rim round that, each
  * place takes the colour nearest it that is clear of it, so two areas that a line parts meet under
  * its middle. Worked on a grid half as fine. base NULL: the areas under the ink, over the whole sheet,
@@ -1407,7 +1464,7 @@ static int put_areas(sbuf *sb, const sheet *S, const uint8_t *out, const uint8_t
     size_t np = (size_t)w * h;
     uint8_t *ok = malloc(S->n), *none = calloc(np, 1), *rgb = malloc(3 * np), *ln = calloc(np, 1);
     float *d2 = malloc(sizeof(float) * S->n), *lab = malloc(sizeof(float) * 3 * np), *tmp = malloc(sizeof(float) * 3 * np);
-    int *lbl = malloc(sizeof(int) * np);
+    int *lbl = malloc(sizeof(int) * np), *near = malloc(sizeof(int) * np);
     distances(out, 0, W, S->H, d2);
     clear_of(out, d2, W, S->H, 0.6 * S->u, ok);
     free(d2);
@@ -1425,17 +1482,18 @@ static int put_areas(sbuf *sb, const sheet *S, const uint8_t *out, const uint8_t
             ln[i] = n > 0;
             for (int z = 0; z < 3; z++) rgb[3 * i + z] = n ? (uint8_t)((a[z] + n / 2) / n) : 0;
         }
-    nearest(ln, w, h, lbl);
+    nearest(ln, w, h, near);
     for (size_t i = 0; i < np; i++) {
         none[i] = !ln[i], ln[i] = 0;
-        for (int z = 0; z < 3 && none[i]; z++) rgb[3 * i + z] = lbl[i] < 0 ? 255 : rgb[3 * (size_t)lbl[i] + z];
+        for (int z = 0; z < 3 && none[i]; z++) rgb[3 * i + z] = near[i] < 0 ? 255 : rgb[3 * (size_t)near[i] + z];
         to_lab(S->T, rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2], lab + 3 * i);
     }
     bilateral(lab, tmp, w, h, 14.0f, ln);
     bilateral(tmp, lab, w, h, 10.0f, ln);
     double area = (double)np, f = (1.6 - det) * (1.6 - det) / 1.21;
     flat_zones(lab, w, h, 4.0f, ln, lbl);
-    int top = 0, nreg = merge_regions(lab, ln, w, h, lbl, (int)(area / 20000.0 * (1.6 - det) + 6 * c), 6, area / 200.0 * f, 22.0f, 24);
+    int top = 0, least = (int)(area / 20000.0 * (1.6 - det) + 6 * c), nreg = merge_regions(lab, ln, w, h, lbl, least, 6, area / 200.0 * f, 22.0f, 24);
+    if (!base) nreg = cut_areas(lbl, near, w, h, nreg, least);
     if (base) { /* what of them is on the solids */
         for (size_t i = 0; i < np; i++) {
             size_t j = (i / (size_t)w * (size_t)g) * (size_t)W + i % (size_t)w * (size_t)g;
@@ -1475,7 +1533,7 @@ static int put_areas(sbuf *sb, const sheet *S, const uint8_t *out, const uint8_t
     regions_opts ro = {none, skip, g / S->s, 0.6 * c, 24, 4};
     int n = put_regions(sb, rgb, lbl, nreg, w, h, &ro, segs, ngrad);
     sb_str(sb, "</g>\n");
-    free(ok), free(none), free(rgb), free(ln), free(lab), free(tmp), free(lbl), free(skip), free(a);
+    free(ok), free(none), free(rgb), free(ln), free(lab), free(tmp), free(lbl), free(near), free(skip), free(a);
     return n;
 }
 
