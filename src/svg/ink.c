@@ -39,6 +39,7 @@ typedef struct {
     uint8_t *m;   /* ink */
     uint8_t *sol; /* solid blacks */
     int *lab;     /* whose ink: -1 none, 0 the solids', i + 1 stroke i's */
+    int *soft;    /* how many groups of areas with soft borders there are so far, and how many blurs in them; NULL: they are drawn as edges */
 } sheet;
 
 /* ---------------------------------------------------------------- the fine grid */
@@ -128,7 +129,7 @@ static int enlarge_to(sheet *S, const uint8_t *rgb, int w, int h, const b1u_ntra
 }
 
 /* Gaussian blur of scale sg samples, in place; edges repeat */
-static void blur(float *a, int W, int H, double sg, float *tmp) {
+void blur(float *a, int W, int H, double sg, float *tmp) {
     int R = (int)(3 * sg + 0.999);
     if (R < 1) return;
     float *k = malloc(sizeof(float) * (size_t)(R + 1)), *pad = malloc(sizeof(float) * (size_t)(W + 2 * R));
@@ -196,7 +197,7 @@ static int envelope(const double *f, int *v, double *z, int k, int q) {
 }
 
 /* squared distances (exact) to the nearest sample where m is not on */
-static void distances(const uint8_t *m, int on, int W, int H, float *d2) {
+void distances(const uint8_t *m, int on, int W, int H, float *d2) {
     const float FAR = 1e12f;
     double *f = malloc(sizeof(double) * (size_t)W), *z = malloc(sizeof(double) * (size_t)(W + 1));
     int *v = malloc(sizeof(int) * (size_t)W);
@@ -224,7 +225,7 @@ static void distances(const uint8_t *m, int on, int W, int H, float *d2) {
 }
 
 /* for each sample the nearest one where has is on (exact; of two in a column the upper), or -1 */
-static void nearest(const uint8_t *has, int W, int H, int *at) {
+void nearest(const uint8_t *has, int W, int H, int *at) {
     double *f = malloc(sizeof(double) * (size_t)W), *z = malloc(sizeof(double) * (size_t)(W + 1));
     int *v = malloc(sizeof(int) * (size_t)W), *ry = malloc(sizeof(int) * (size_t)W);
     for (int y = 0; y < H; y++)
@@ -1596,7 +1597,7 @@ static int put_areas(sbuf *sb, const sheet *S, const uint8_t *out, const uint8_t
         sb_str(sb, "<rect width=\"100%\" height=\"100%\" fill=\""), put_hex(sb, ground), sb_str(sb, "\"/>\n");
     }
     sb_str(sb, base ? "<g id=\"on-black\">\n" : "<g id=\"areas\">\n");
-    regions_opts ro = {none, skip, g / S->s, 0.6 * c, 24, 4};
+    regions_opts ro = {.none = none, .skip = skip, .k = g / S->s, .tol = 0.6 * c, .nlin = 24, .passes = 4, .open = base != NULL, .unit = c, .soft = S->soft};
     int n = put_regions(sb, rgb, lbl, nreg, w, h, &ro, segs, ngrad);
     sb_str(sb, "</g>\n");
     free(ok), free(none), free(rgb), free(ln), free(lab), free(tmp), free(lbl), free(near), free(skip), free(a);
@@ -1671,7 +1672,8 @@ char *trace_ink(const labtab *T, const uint8_t *rgb, int w, int h, const b1u_ntr
     for (int i = 0; i < nw; i++) way_fit(&wy[i], &S);
     /* out, from the back */
     sbuf sb = {0};
-    int segs = 0, ngrad = 0, blacks = 0;
+    int segs = 0, ngrad = 0, blacks = 0, soft[2] = {0, 0};
+    S.soft = o->soft ? soft : NULL;
     double zoom = o->zoom > 0 ? o->zoom : 1;
     S.s *= zoom; /* from here on it only turns samples into the drawing's units */
     sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"0 0 %g %g\">\n", w / zoom, h / zoom, w / zoom, h / zoom);
@@ -1696,7 +1698,7 @@ char *trace_ink(const labtab *T, const uint8_t *rgb, int w, int h, const b1u_ntr
     sb_str(&sb, "</g>\n</svg>\n");
     if (st) {
         st->mode = B1U_NTRACE_INK, st->regions = areas, st->paths = areas + blacks + strokes, st->segments = segs, st->gradients = ngrad;
-        st->strokes = strokes, st->blacks = blacks, st->enlarged = enlarged;
+        st->strokes = strokes, st->blacks = blacks, st->enlarged = enlarged, st->soft = soft[1];
     }
     for (int i = 0; i < nw; i++) free(wy[i].p), free(wy[i].hw), free(wy[i].at);
     free(wy), free(S.F), free(S.V), free(S.E), free(S.r), free(S.m), free(S.sol), free(S.lab);

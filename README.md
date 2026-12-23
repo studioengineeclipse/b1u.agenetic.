@@ -37,7 +37,7 @@ seed ─────────────────────────
 ```sh
 make                 # bin/b1u, bin/b1u-test, bin/b1u-game-demo (native vector width)
 make PORTABLE=1      # baseline-ISA build: same pixels, bit for bit
-make test            # 1198 unit/property + 113 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
+make test            # 1358 unit/property + 113 end-to-end + 9 vectorize-sidecar + 16 C++ SDK + 14 Java
                      # checks, then 16 C# + 16 Dart + 16 Swift + 7 Kotlin where those toolchains exist
 make eval            # evaluation gate: renders vs the blessed baseline (docs/EVAL.md)
 ```
@@ -240,7 +240,7 @@ different world. The world can be painted, drawn, or printed with the STROKE fin
 ```sh
 ./bin/b1u vectorize ref.png -o ref.svg --png        # the picture as SVG: Unlimited-SVG if installed, else the native tracer
 ./bin/b1u vectorize key.png --engine native -o key.svg   # the native tracer: same bytes on every machine
-./bin/b1u vectorize frame.png --mode ink -o frame.svg    # an inked or painted anime frame: tapering lines, solid blacks, colour
+./bin/b1u vectorize frame.png --mode ink -o frame.svg    # an inked or painted anime frame: tapering lines, solid blacks, colour, soft shading
 ./bin/b1u enlarge frame.png -o frame-4x.png         # four times the size, with sharp lines (Real-ESRGAN's anime network)
 ./bin/b1u vectorize clip.mp4 --every 0.5 -o shots/  # frames of a video, with frames.txt timing
 ./bin/b1u svg ref.svg -w 3840 -o ref-4k.png         # B1U's own rasterizer, any size
@@ -471,7 +471,7 @@ Live streaming adapts resolution to hold the requested frame rate.
 - **"No CPU, no GPU":** B1U targets its own machine, the Atom Fabric, and uses no GPU API, no SIMD intrinsics, no ML runtime, and no external library (the two built-in networks run in B1U's own C code). Software still has to execute on physical hardware. Today the fabric is emulated by worker threads on whatever processor runs B1U. The ISA is specified so it could be implemented directly in silicon as a pixel-processor array, but that chip does not exist yet.
 - **Quantum:** this is exact mathematical simulation. Memory and time grow as 2ⁿ (limit 22 qubits), so it reproduces what an ideal quantum computer would output without providing physical quantum speed-up.
 - **Learning:** `b1u learn` decodes PNG itself. For video containers and JPEG, which B1U has no decoder for, it uses an installed `ffmpeg` only to get raw RGB frames. Rendering, synthesis, and every output codec remain B1U's own. SYNTH reproduces what its corpus contains and does not invent material the corpus lacks.
-- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer posterizes soft film frames into bands of flat or shaded regions, and its line-art mode gives each stroke one width. Its ink mode keeps tapering lines and solid blacks; it first enlarges the frame with a network from Real-ESRGAN, which guesses fine detail, and the SVG says so. Drawing, animating and encoding the SVGs are B1U's own code.
+- **Vector tracing:** `b1u vectorize` runs a neural network (Unlimited-SVG, through PyTorch in a separate Python process) when it is installed. Its weights (6.7 GB) are not part of this repository. Otherwise it uses the native tracer, which is plain C. Either way it redraws pictures it is given; it does not generate pictures from prompts. The native tracer's colour mode posterizes soft film frames into bands of flat or shaded regions, and its line-art mode gives each stroke one width. Its ink mode keeps tapering lines, solid blacks and soft shading; it first enlarges the frame with a network from Real-ESRGAN, which guesses fine detail, and the SVG says so. Drawing, animating and encoding the SVGs are B1U's own code.
 - **Generation:** prompts compile to procedural scenes within the vocabulary above. That covers a wide, growing space, but it is not open-ended photoreal generation of arbitrary concepts; unbound words are reported as such.
 
 ## Layout

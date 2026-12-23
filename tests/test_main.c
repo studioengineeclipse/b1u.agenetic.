@@ -4606,6 +4606,129 @@ static uint8_t *nt_sized(double k, int *w, int *h) {
     return px;
 }
 
+/* a wall with a round light on it that fades slowly, 576 x 240, a cast shadow with an edge from x = 470 on, and a red disc in
+ * an ink line in front of it, its middle at cx, 150 */
+static uint8_t *nt_lamp(int w, int h, double cx) {
+    uint8_t *px = malloc((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double d2 = (x + 0.5 - 190) * (x + 0.5 - 190) + (y + 0.5 - 110) * (y + 0.5 - 110), g = 1 / ((1 + d2 / 14400) * (1 + d2 / 14400));
+            double d = sqrt((x + 0.5 - cx) * (x + 0.5 - cx) + (y + 0.5 - 150) * (y + 0.5 - 150)) - 34, in = 0.5 - d, ink = 2 - fabs(d);
+            static const double dark[3] = {120, 104, 116}, light[3] = {246, 230, 196}, red[3] = {214, 70, 60};
+            in = in < 0 ? 0 : in > 1 ? 1 : in, ink = ink < 0 ? 0 : ink > 1 ? 1 : ink;
+            uint8_t *p = px + 4 * ((size_t)y * w + x);
+            for (int c = 0; c < 3; c++) {
+                double v = (dark[c] + (light[c] - dark[c]) * g) * (x >= 470 ? 0.7 : 1);
+                v += (red[c] - v) * in, v += (18 - v) * ink, p[c] = (uint8_t)(v + 0.5);
+            }
+            p[3] = 255;
+        }
+    return px;
+}
+
+/* px (3 to a pixel) against the lamp's picture: how far off on the average, on the lit wall clear of the disc, and how many
+ * places there step by more than 3 levels from a pixel to the next; the picture's own steps are of 2 at most */
+static double nt_lamp_off(const uint8_t *px, const uint8_t *img, int w, int h, double cx, int *steps) {
+    double sum = 0;
+    int n = 0;
+    *steps = 0;
+    for (int y = 6; y < h - 6; y++)
+        for (int x = 6; x < 460; x++) {
+            if (hypot(x + 0.5 - cx, y + 0.5 - 150) < 44) continue;
+            int big = 0;
+            for (int c = 0; c < 3; c++) {
+                int i = 3 * (y * w + x) + c;
+                sum += abs(px[i] - img[4 * (y * w + x) + c]) / 3.0, big |= abs(px[i] - px[i + 3]) > 3 || abs(px[i] - px[i + 3 * w]) > 3;
+            }
+            n++, *steps += big;
+        }
+    return sum / n;
+}
+
+static int nt_times(const char *s, const char *what) {
+    int n = 0;
+    for (; s && (s = strstr(s, what)); s += strlen(what)) n++;
+    return n;
+}
+
+static void test_ntrace_soft(void) {
+    section("ink tracer: what is shaded softly has no contours, what has an edge keeps it");
+    enum { W = 576, H = 240 };
+    char err[256] = "";
+    uint8_t *img = nt_lamp(W, H, 330), *to = nt_lamp(W, H, 370), *px[2] = {malloc(W * H * 3), malloc(W * H * 3)}, *mid = malloc(W * H * 3);
+    b1u_ntrace_opts o;
+    b1u_ntrace_defaults(&o);
+    CHECK(o.soft == 1, "soft borders are drawn soft unless that is turned off");
+    o.mode = B1U_NTRACE_INK, o.enlarge = 0;
+    b1u_ntrace_stats st[2];
+    size_t len[2] = {0, 0}, n = 0;
+    char *svg[2] = {NULL, NULL};
+    double off[2] = {-1, -1};
+    int steps[2] = {-1, -1};
+    for (int k = 0; k < 2; k++) {
+        o.soft = k, svg[k] = b1u_ntrace(img, W, H, &o, &len[k], &st[k]);
+        double psnr = svg[k] ? nt_back(svg[k], len[k], img, W, H, px[k]) : -1;
+        CHECK(psnr > 28, "%s: drawn back within 28 dB of the picture: %.2f dB", k ? "soft" : "flat", psnr);
+        off[k] = nt_lamp_off(px[k], img, W, H, 330, &steps[k]);
+        /* the shadow's edge and the disc's */
+        int out = 0, line = 0;
+        for (int y = 20; y < 230; y += 10)
+            for (int x = 466; x < 474; x++)
+                for (int c = 0; c < 3 && (x < 469 || x > 470); c++) out += abs(px[k][3 * (y * W + x) + c] - img[4 * (y * W + x) + c]) > 12;
+        for (int i = 0; i < 60; i++) {
+            double a = i * M_PI / 30;
+            const uint8_t *in = px[k] + 3 * ((int)(150 + 30 * sin(a)) * W + (int)(330 + 30 * cos(a))), *on = px[k] + 3 * ((int)(150 + 34 * sin(a)) * W + (int)(330 + 34 * cos(a)));
+            line += abs(in[0] - 214) > 8 || abs(in[1] - 70) > 8 || on[0] > 90;
+        }
+        CHECK(!out && !line, "the shadow's edge and the disc's are as sharp as they were: %d and %d places are not", out, line);
+    }
+    int areas = nt_times(svg[1], "<path fill="), blurs = nt_times(svg[1], "<filter id=\"blur-");
+    CHECK(st[0].soft == 0 && nt_times(svg[0], "<filter") == 0 && nt_times(svg[0], "class=\"soft\"") == 0, "without softness every area has an edge");
+    CHECK(st[1].soft > 1 && st[1].soft == blurs && nt_times(svg[1], "filter=\"url(#blur-") == blurs, "%d areas with a soft border, a blur for each: %d", st[1].soft, blurs);
+    CHECK(nt_times(svg[1], "<g class=\"soft\">") == nt_times(svg[1], "<g class=\"flat\" display=\"none\">") && areas > st[1].regions, "the flat areas are kept beside them, not shown");
+    CHECK(off[1] > 0 && off[1] < 0.9 * off[0], "the wall comes nearer to the picture: %.2f levels off, %.2f with edges", off[1], off[0]);
+    CHECK(steps[1] >= 0 && steps[1] < 20 && steps[0] > 2000, "and no contour is left on it: %d places step by more than the picture does, %d with edges", steps[1], steps[0]);
+    char *again = b1u_ntrace(img, W, H, &o, &n, NULL), hx[65] = "";
+    uint8_t dg[32];
+    CHECK(again && n == len[1] && !memcmp(again, svg[1], n), "the same bytes again");
+    if (svg[1]) b1u_sha256_oneshot(svg[1], len[1], dg), b1u_hex(dg, 32, hx);
+    CHECK(!strcmp(hx, "42b09b6b6d0c7707dfe5359fcb35db6b17946cf68983cf6fae16fc76b2647b41"), "the bytes every build gives: %s", hx);
+    free(again);
+    /* The in-between by lines reads the flat areas: the soft ones would go another way there. */
+    size_t bn[2] = {0, 0}, in = 0;
+    char *b[2] = {NULL, NULL};
+    double lamp[2] = {-1, -1};
+    b1u_ib_opts io;
+    b1u_ib_defaults(&io);
+    io.by = B1U_IB_BY_LINES;
+    for (int k = 0; k < 2; k++) {
+        o.soft = k, b[k] = b1u_ntrace(to, W, H, &o, &bn[k], NULL);
+        char *m = svg[k] && b[k] ? b1u_ib_pair(svg[k], len[k], b[k], bn[k], &io, 0.5f, &in, NULL, err, sizeof err) : NULL;
+        CHECK(m && !strstr(m, "<filter") && !strstr(m, "class=\"soft\""), "half-way to a second key, by lines, nothing is blurred %s", err);
+        uint8_t *half = nt_lamp(W, H, 350);
+        int most;
+        if (m && nt_back(m, in, half, W, H, mid) > 0) lamp[k] = nt_lamp_off(mid, half, W, H, 350, &most);
+        free(m), free(half);
+    }
+    CHECK(lamp[0] >= 0 && lamp[1] >= 0 && fabs(lamp[1] - lamp[0]) < 0.5, "from soft keys it is the same wall as from flat ones: %.2f and %.2f levels off", lamp[1], lamp[0]);
+    for (int k = 0; k < 2; k++) free(svg[k]), free(b[k]), free(px[k]);
+    /* a dark red ring on a black disc: the black in its middle is of the disc's colour, and not covered by the ring */
+    for (int i = 0; i < W * H; i++) {
+        double d = hypot(i % W + 0.5 - 200, i / W + 0.5 - 120);
+        int c = d < 10 ? 0 : d < 30 ? 1 : d < 80 ? 0 : 2;
+        static const uint8_t C[3][3] = {{16, 14, 18}, {80, 30, 40}, {236, 226, 214}};
+        memcpy(img + 4 * i, C[c], 3);
+    }
+    for (int k = 0; k < 2; k++) {
+        o.soft = k, svg[k] = b1u_ntrace(img, W, H, &o, &len[k], &st[k]), px[k] = malloc(W * H * 3);
+        double psnr = svg[k] ? nt_back(svg[k], len[k], img, W, H, px[k]) : -1;
+        const uint8_t *c = px[k] + 3 * (120 * W + 200), *r = px[k] + 3 * (120 * W + 220);
+        CHECK(psnr > 26 && c[0] < 34 && abs(r[0] - 80) < 6 && abs(r[1] - 30) < 6, "%s: a ring drawn on a solid black leaves its middle black: %d,%d,%d, the ring %d,%d,%d, %.2f dB", k ? "soft" : "flat", c[0], c[1], c[2], r[0], r[1], r[2], psnr);
+        free(svg[k]), free(px[k]);
+    }
+    free(img), free(to), free(mid);
+}
+
 static void test_ntrace_ink(void) {
     section("ink tracer: strokes that taper, solid blacks, colour areas under them");
     int w = 200, h = 140;
@@ -7516,6 +7639,7 @@ int main(int argc, char **argv) {
     RUN(test_ground);
     RUN(test_carry);
     RUN(test_ntrace_ink);
+    RUN(test_ntrace_soft);
     RUN(test_inbetween);
     RUN(test_inbetween_moves);
     RUN(test_inbetween_carry);

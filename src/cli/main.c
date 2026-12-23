@@ -1063,6 +1063,7 @@ static int cmd_vectorize(int argc, char **argv) {
             }
             moded = 1;
         } else if (!strcmp(a, "--no-enlarge")) no.enlarge = 0;
+        else if (!strcmp(a, "--no-soft")) no.soft = 0;
         else if (!strcmp(a, "--detail") && i + 1 < argc) no.detail = num("--detail", argv[++i], 0, 1);
         else if (!strcmp(a, "--tolerance") && i + 1 < argc) no.tolerance = num("--tolerance", argv[++i], 0.05f, 10);
         else if (!strcmp(a, "--every") && i + 1 < argc) every = num("--every", argv[++i], 0.01f, 3600);
@@ -1092,8 +1093,9 @@ static int cmd_vectorize(int argc, char **argv) {
     }
     if (!nin) {
         fprintf(stderr, "b1u vectorize <image|video|dir>... -o out.svg|dir [--engine auto|native|model] [--every s] [--max n] [--png]\n"
-                        "  native: [--mode auto|color|line|ink] [--detail 0..1] [--tolerance px] [--no-enlarge] [--threads n]\n"
-                        "          ink: inked and cel-painted anime; enlarged by a trained network first (b1u enlarge)\n"
+                        "  native: [--mode auto|color|line|ink] [--detail 0..1] [--tolerance px] [--no-enlarge] [--no-soft] [--threads n]\n"
+                        "          ink: inked and cel-painted anime; enlarged by a trained network first (b1u enlarge),\n"
+                        "          and what is shaded softly drawn so (--no-soft: every colour area with an edge)\n"
                         "  model:  [--max-tokens n] [--device auto|cpu|cuda] [--threads n] [--model dir] [--keep-pad] [--no-cache] [--check]\n"
                         "  auto (the default) uses the model when --check passes and no --mode is given, else the native\n"
                         "  tracer, and says so\n");
@@ -1193,7 +1195,7 @@ static int cmd_vectorize(int argc, char **argv) {
             if (ns.mode == 2) fprintf(stderr, "  %s -> %s: line art, %d strokes over %d tone region%s", in[i], op[i], ns.paths - ns.regions, ns.regions,
                                     ns.regions == 1 ? "" : "s");
             else if (ns.mode == B1U_NTRACE_INK)
-                fprintf(stderr, "  %s -> %s: %d strokes, %d solid blacks, %d colour areas (%d shaded)%s", in[i], op[i], ns.strokes, ns.blacks, ns.regions, ns.gradients,
+                fprintf(stderr, "  %s -> %s: %d strokes, %d solid blacks, %d colour areas (%d shaded, %d with soft borders)%s", in[i], op[i], ns.strokes, ns.blacks, ns.regions, ns.gradients, ns.soft,
                         ns.enlarged ? ", enlarged first" : "");
             else fprintf(stderr, "  %s -> %s: %d colour regions (%d shaded)", in[i], op[i], ns.regions, ns.gradients);
             fprintf(stderr, ", %d segments in %.0f ms\n", ns.segments, b1u_now_ms() - t1);
@@ -1585,6 +1587,7 @@ static int cmd_inbetween(int argc, char **argv) {
                 return 2;
             }
         } else if (!strcmp(a, "--no-enlarge")) no.enlarge = 0;
+        else if (!strcmp(a, "--no-soft")) no.soft = 0;
         else if (!strcmp(a, "--png")) png = 1;
         else if (!strcmp(a, "--video") && i + 1 < argc) video = argv[++i];
         else if (a[0] == '-' && a[1]) {

@@ -161,12 +161,51 @@ right up to a line.
 7. **Output,** from the back, in groups:
    - `areas`: the colour areas, cut as colour mode cuts them, from the picture with its ink
      taken out. Each place under a line, and in a rim of 0.6 beside it, takes the colour
-     nearest it, so two areas meet under the middle of the line between them.
+     nearest it, so two areas meet under the middle of the line between them. Areas that meet
+     softly in the picture are drawn soft (below).
    - `blacks`: the solids, each in its own colour, and `on-black`, what is drawn on them: areas
      that differ from the solid, the smaller the more.
    - `lines`: the strokes, lightest first. Each is a filled path, the outline of its own ink,
      in the colour of the darkest third of its middle. Its middle line is kept as `data-mid`
      and its widths at even steps along that as `data-width`, for the in-betweener.
+
+**Soft shading** (`src/svg/soft.c`). A wall that goes slowly from light to dark is cut into bands,
+each of one colour or one even slope, and drawn with edges those bands show as contours that
+nobody painted. So ink mode measures the borders between its areas in the picture, and draws
+the soft ones soft. Lengths are in units, as above.
+
+1. **How soft a border is.** At each place along it, clear of the ink, the step between the two
+   areas' colours is divided by how fast the picture changes there. That gives how far the
+   change is spread (as the sigma of a blur). Drawn edges come out at 0.4 to 0.8, even where
+   the frame is a little blurred. A border is soft from 1.0 on, if less than 40% of its step is
+   at places sharper than 0.9.
+2. **Groups.** Areas that meet softly become one group, the borders that show most first. Two
+   groups are not joined across what is an edge between them.
+3. **Drawing one.** A group is drawn as one thing, cut out along its own outline, so its rim is
+   as sharp as any other. Its largest area fills it. The others lie on that, each blurred by as
+   much as its borders with those under it are spread. Each reaches beyond the outline, and under
+   the ones that lie on it, so it fades only where two of them meet.
+4. **The check.** The engine composes the group and compares it with the picture, in its colours
+   and in how they change from one pixel to the next. An area that comes no nearer to the
+   picture for being soft is made less soft, or gets its edge back. A group that comes no nearer is
+   drawn flat. Small sharp things, such as lettering on a glass, keep their edges that way.
+
+In the SVG a group is a `<g class="soft">` of paths with `feGaussianBlur` filters. The flat areas
+follow it in a `<g class="flat" display="none">`, for anyone who wants to work on them, and the
+in-betweener by lines reads those. `--no-soft` draws every area with an edge.
+
+Measured on seven colour frames, 576 × 324, drawn at twice that and compared with the enlarged
+frame:
+
+| | with edges | soft |
+|---|---|---|
+| contours the frame does not have, per 1,000 places | 1.48 | 0.30 |
+| the same, in the frame with the most of them (window panes) | 3.34 | 0.24 |
+| mean colour error, in levels of 255 | 3.03 | 2.95 |
+
+A contour counts where the drawing steps by more than 4 levels from a pixel to the next, and the frame
+by less than 2 anywhere beside it. The files are about a third larger, and take about three times as
+long to draw (0.3 s for a 1152 × 648 picture on this machine).
 
 The widths were checked on straight lines at four angles, drawn black with round ends on skin
 colour. From 1.6 to 6 units wide they come out within 0.1 of what was drawn. Thinner ones come
@@ -205,16 +244,18 @@ The 1080p run peaked at 169 MB. Frames of a 576 × 1024 clip took 0.32–0.42 s 
 
 **Limits:**
 
-- Soft film frames come out posterized. Glows and blur become bands of flat or linearly
-  shaded regions, and regions in low-contrast areas have lumpy outlines.
+- In colour mode soft film frames come out posterized. Glows and blur become bands of flat or
+  linearly shaded regions, and regions in low-contrast areas have lumpy outlines. Ink mode
+  draws them soft.
 - Faint lines go. Ink lines fainter than 8 in L\* merge into their surroundings, and
   sketchy construction lines drop out of line art at the default detail (`--detail 1`
   keeps more).
 - Line-art strokes have one width each, so tapering is not kept (ink mode keeps it). Dense
   hatching (an iris drawn with many lines) thins to its outline.
 - Ink mode redraws what the enlarger made of the frame, and the enlarger guesses fine detail. In
-  a blurred frame it draws edges round the soft parts, which are then traced as bands. Soft
-  shading becomes flat or evenly shaded steps, and small white lettering breaks up.
+  a blurred frame it draws edges round the soft parts, which are then traced as edges, and
+  small white lettering breaks up. A round glow comes out a little square, since the areas under
+  the blur are.
 - In ink mode, a line wider than about two units is a colour area, not a stroke, where the
   picture has other dark colours near its own lightness (a brown line in a dim scene).
 - A line broken where the pencil skipped, or crossed by hair, is traced as several short
@@ -331,6 +372,8 @@ b1u video scene.b1v -w 1920 -h 1080 -o scene.avi
   (`--tolerance` not in ink mode). A `--mode` alone picks it. Images other than PNG (JPEG, WebP,
   BMP) reach it through ffmpeg.
 - `--no-enlarge` leaves the network out of ink mode.
+- `--no-soft` draws every colour area of ink mode with an edge, also where the picture is shaded
+  softly.
 - `--max-tokens N` sets the decoding limit (30000, as upstream). An SVG cut off by the
   limit keeps its complete elements and is closed. The run reports this as "cut off at
   the token limit and closed".
@@ -2259,6 +2302,12 @@ job's JSON.
     off it; drawn back within 24 dB; colour mode when forced;
   - a one-pixel picture, a transparent one, an empty one (refused), and a PNG file in and
     an SVG file out, at the picture's size, with a missing file named.
+  - a wall with a round light that fades slowly, a cast shadow with an edge and a disc in an
+    ink line, in ink mode: with soft shading fewer than 20 places on the wall step by more than
+    the picture does (more than 2,000 with edges), the shadow and the disc stay as sharp, the
+    flat areas are kept beside the soft ones, the in-between by lines is the same as from flat
+    keys, and the bytes are those every build gives;
+  - a dark ring drawn on a solid black: its middle stays black.
 - `bin/b1u-test` covers the in-betweener:
   - a pendulum swung from 0° to 80°:
     - the bob keeps its distance from the pivot (an arc) and turns evenly with u;

@@ -163,6 +163,8 @@ typedef struct {
 typedef struct {
     char *text;
     size_t textn;
+    char *flat; /* the same without its soft shading; NULL when it has none */
+    size_t flatn;
     b1u_svg_shape *sh;
     int nsh;
     subp *sp;
@@ -277,7 +279,7 @@ static void flatten_shape(drawing *d, int si) {
 
 static void drawing_free(drawing *d) {
     if (!d) return;
-    free(d->text);
+    free(d->text), free(d->flat);
     b1u_svg_shapes_free(d->sh, d->nsh);
     for (int i = 0; i < d->nsp; i++) free(d->sp[i].p), free(d->sp[i].seg), free(d->sp[i].op);
     free(d->sp);
@@ -383,16 +385,18 @@ static int keys_ready(drawing *d, int n) {
 static int drawing_load(drawing *d, const char *text, size_t n, const char *name, char *err, size_t errn) {
     memset(d, 0, sizeof *d);
     d->bg = -1;
-    b1u_svg *s = b1u_svg_parse(text, n, err, errn);
-    if (!s) return -1;
-    b1u_svg_stats(s, &d->info);
-    d->sh = b1u_svg_shapes(s, &d->nsh);
-    b1u_svg_free(s);
     d->text = malloc(n + 1);
     if (!d->text) return -1;
     memcpy(d->text, text, n);
     d->text[n] = 0;
     d->textn = n;
+    /* soft shading (vgeom.h) is not in-betweened by lines: its areas are taken as they lie side by side */
+    d->flat = soft_off(d->text, n, &d->flatn);
+    b1u_svg *s = d->flat ? b1u_svg_parse(d->flat, d->flatn, err, errn) : b1u_svg_parse(d->text, n, err, errn);
+    if (!s) return -1;
+    b1u_svg_stats(s, &d->info);
+    d->sh = b1u_svg_shapes(s, &d->nsh);
+    b1u_svg_free(s);
     if (drawing_flatten(d)) return -1;
     double vw = d->info.viewbox[2], vh = d->info.viewbox[3];
     d->diag = sqrt(vw * vw + vh * vh);
@@ -15915,6 +15919,8 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
         for (int i = 0; i < n; i++) text[i] = D[i].text, textn[i] = D[i].textn;
         carried_shot_open(&shot, text, textn, n, D[0].kind != NULL, o->size);
     }
+    for (int i = 0; !net && i < n; i++) /* by lines the keys are drawn as what is between them */
+        if (D[i].flat) free(D[i].text), D[i].text = D[i].flat, D[i].textn = D[i].flatn, D[i].flat = NULL;
     out.keep = net && o->ground && n >= 3;
     for (int k = 0; k + 1 < n; k++) {
         int f0 = keys[k].frame, f1 = keys[k + 1].frame;

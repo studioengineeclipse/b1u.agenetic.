@@ -158,6 +158,7 @@ typedef struct {
     int enlarge;     /* ink mode: 1 (the default) enlarges with the network first, 0 smoothly */
     int threads;     /* for the network: 0 (the default) one per processor; the result is the same */
     float zoom;      /* ink mode: pixels of the picture to one unit of the drawing (1): what is drawn larger than it is */
+    int soft;        /* ink mode: borders between colour areas that are soft in the picture are drawn soft (1); 0: all as edges */
 } b1u_ntrace_opts;
 
 typedef struct {
@@ -169,6 +170,7 @@ typedef struct {
     int strokes;   /* ink: lines */
     int blacks;    /* ink: solid blacks */
     int enlarged;  /* ink: 1 when the network enlarged the picture first */
+    int soft;      /* ink: colour areas with a soft border */
 } b1u_ntrace_stats;
 
 void b1u_ntrace_defaults(b1u_ntrace_opts *o);

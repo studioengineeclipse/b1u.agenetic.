@@ -22,6 +22,7 @@
 #define bv_push b1u_vg_bv_push
 #define bez_at b1u_vg_bez_at
 #define fit_points b1u_vg_fit_points
+#define soft_off b1u_vg_soft_off
 
 /* ---- text out */
 
@@ -38,6 +39,10 @@ void sb_str(sbuf *b, const char *s);
 void sb_num(sbuf *b, double v);
 /* a colour (0..255 per channel) as #rrggbb, each channel rounded and clamped */
 void put_hex(sbuf *b, const double *c);
+
+/* a drawing of the tracer's (SVG text, n bytes and a 0) with its soft shading taken out (src/svg/soft.c): the flat areas are
+ * shown instead. NULL when it has none; else the caller frees it. */
+char *soft_off(const char *text, size_t n, size_t *len);
 
 /* ---- points and curves */
 

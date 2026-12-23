@@ -1591,133 +1591,125 @@ typedef struct {
     int rank;
 } rinfo;
 
-/* a region's paint: its mean colour, or a linear gradient along the main direction of its
- * shading when the plane fitted to its sRGB pixels changes by more than a few levels across
- * it. SVG interpolates gradients in sRGB, so the straight line in sRGB is drawn as fitted. */
-
 static int cmp_dbl(const void *x, const void *y) {
     double a = *(const double *)x, b = *(const double *)y;
     return a < b ? -1 : a > b;
 }
 
 /* how far along (gx, gy) from (mx, my) region r shows a colour of its own, and between which values (lo, hi: r, g, b) */
-static void seen_extent(const rinfo *q, const uint8_t *rgb, const int *lbl, const uint8_t *none, int w, int r, double gx, double gy, double mx, double my,
-                        double *t0, double *t1, double *lo, double *hi) {
+static void seen_extent(const rinfo *q, const uint8_t *rgb, const int *lbl, const uint8_t *none, int w, int r, area_paint *p) {
     int n = 0;
     for (int y = q->y0; y <= q->y1; y++)
         for (int x = q->x0; x <= q->x1; x++) {
             size_t i = (size_t)y * w + x;
             if (lbl[i] != r || none[i]) continue;
-            double t = gx * (x - mx) + gy * (y - my);
-            if (!n || t < *t0) *t0 = t;
-            if (!n || t > *t1) *t1 = t;
+            double t = p->gx * (x - p->mx) + p->gy * (y - p->my);
+            if (!n || t < p->t0) p->t0 = t;
+            if (!n || t > p->t1) p->t1 = t;
             for (int c = 0; c < 3; c++) {
-                if (!n || rgb[3 * i + c] < lo[c]) lo[c] = rgb[3 * i + c];
-                if (!n || rgb[3 * i + c] > hi[c]) hi[c] = rgb[3 * i + c];
+                if (!n || rgb[3 * i + c] < p->lo[c]) p->lo[c] = rgb[3 * i + c];
+                if (!n || rgb[3 * i + c] > p->hi[c]) p->hi[c] = rgb[3 * i + c];
             }
             n = 1;
         }
 }
 
-/* writes the gradient element (if any), k units to a pixel, and the fill attribute value into fill[].
- * With none, the shading runs no further than the pixels (rgb) it was seen on, nor past their colours. */
-static int region_paint(sbuf *sb, const rinfo *q, double k, int X0, int Y0, int X1, int Y1, double nlin, const uint8_t *rgb, const int *lbl, const uint8_t *none,
-                        int w, int r, int gid, char *fill, size_t fn) {
+/* a region's paint: its mean colour, or a linear gradient along the main direction of its
+ * shading when the plane fitted to its sRGB pixels changes by more than a few levels across
+ * it. SVG interpolates gradients in sRGB, so the straight line in sRGB is drawn as fitted.
+ * X0..Y1: the box it is drawn in. With none, the shading runs no further than the pixels (rgb)
+ * it was seen on, nor past their colours. */
+static void find_paint(area_paint *p, const rinfo *q, int X0, int Y0, int X1, int Y1, double nlin, const uint8_t *rgb, const int *lbl, const uint8_t *none, int w, int r) {
     const moments *m = q->in.n >= 12 ? &q->in : &q->all;
-    double n = m->n, mean[3], bg[3][2];
-    for (int c = 0; c < 3; c++) mean[c] = m->s[c] / n;
-    sbuf hx = {0};
-    int lin = mom_plane(m, nlin, bg);
-    double gx = 0, gy = 0, sl[3] = {0, 0, 0}, t0 = 0, t1 = 0, lo[3] = {0, 0, 0}, hi[3] = {255, 255, 255};
-    if (lin) {
-        /* the main direction of the shading: the top eigenvector of G'G */
-        double A = 0, B = 0, C = 0;
-        for (int c = 0; c < 3; c++) A += bg[c][0] * bg[c][0], B += bg[c][0] * bg[c][1], C += bg[c][1] * bg[c][1];
-        double hm = (A - C) / 2, disc = sqrt(hm * hm + B * B), lam = (A + C) / 2 + disc;
-        if (A >= C) gx = lam - C, gy = B;
-        else gx = B, gy = lam - A;
-        double l = sqrt(gx * gx + gy * gy);
-        if (l > 0) {
-            gx /= l, gy /= l;
-            /* refit each channel's slope along that direction */
-            double mx = m->sx / n, my = m->sy / n;
-            double suu = m->sxx - m->sx * mx, suv = m->sxy - m->sx * my, svv = m->syy - m->sy * my;
-            double vt = gx * gx * suu + 2 * gx * gy * suv + gy * gy * svv;
-            double ch = 0;
-            if (vt > 0) {
-                for (int c = 0; c < 3; c++) {
-                    double scu = m->sc[c][0] - m->s[c] * mx, scv = m->sc[c][1] - m->s[c] * my;
-                    sl[c] = (gx * scu + gy * scv) / vt;
-                }
-                /* the extent along it, over the drawn box */
-                double cx[4] = {X0, X1 + 1, X0, X1 + 1}, cy[4] = {Y0, Y0, Y1 + 1, Y1 + 1};
-                for (int c = 0; c < 4; c++) {
-                    double t = gx * (cx[c] - mx) + gy * (cy[c] - my);
-                    if (!c || t < t0) t0 = t;
-                    if (!c || t > t1) t1 = t;
-                }
-                if (none) seen_extent(q, rgb, lbl, none, w, r, gx, gy, mx, my, &t0, &t1, lo, hi);
-                /* the change across the region's own pixels (its spread along g) */
-                double sd = sqrt(vt / n);
-                for (int c = 0; c < 3; c++) {
-                    double d = fabs(sl[c]) * 4 * sd;
-                    if (d > ch) ch = d;
-                }
-            }
-            if (ch < 3 || !(t1 > t0)) lin = 0;
-            else {
-                /* stops at the ends, and where a channel reaches 0 or 255 between them */
-                double ts[16];
-                int nt = 0;
-                ts[nt++] = t0;
-                ts[nt++] = t1;
-                for (int c = 0; c < 3; c++)
-                    if (sl[c] != 0)
-                        for (int e = 0; e < 2; e++) {
-                            double t = ((e ? 255.0 : 0.0) - mean[c]) / sl[c];
-                            if (t > t0 && t < t1) ts[nt++] = t;
-                        }
-                qsort(ts, (size_t)nt, sizeof(double), cmp_dbl);
-                sb_printf(&hx, "<linearGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" x1=\"", gid);
-                sb_num(&hx, (mx + gx * t0) * k);
-                sb_str(&hx, "\" y1=\"");
-                sb_num(&hx, (my + gy * t0) * k);
-                sb_str(&hx, "\" x2=\"");
-                sb_num(&hx, (mx + gx * t1) * k);
-                sb_str(&hx, "\" y2=\"");
-                sb_num(&hx, (my + gy * t1) * k);
-                sb_str(&hx, "\">");
-                double prev = -1;
-                for (int e = 0; e < nt; e++) {
-                    double off = (ts[e] - t0) / (t1 - t0);
-                    off = floor(off * 10000 + 0.5) / 10000;
-                    if (off <= prev) continue;
-                    prev = off;
-                    double col[3];
-                    for (int c = 0; c < 3; c++) {
-                        col[c] = mean[c] + sl[c] * ts[e];
-                        if (none) col[c] = col[c] < lo[c] ? lo[c] : col[c] > hi[c] ? hi[c] : col[c];
-                    }
-                    sb_printf(&hx, "<stop offset=\"%.4g\" stop-color=\"", off);
-                    put_hex(&hx, col);
-                    sb_str(&hx, "\"/>");
-                }
-                sb_str(&hx, "</linearGradient>\n");
-            }
-        } else
-            lin = 0;
+    double n = m->n, bg[3][2];
+    memset(p, 0, sizeof *p);
+    for (int c = 0; c < 3; c++) p->mean[c] = m->s[c] / n, p->hi[c] = 255;
+    if (!mom_plane(m, nlin, bg)) return;
+    /* the main direction of the shading: the top eigenvector of G'G */
+    double A = 0, B = 0, C = 0, gx, gy;
+    for (int c = 0; c < 3; c++) A += bg[c][0] * bg[c][0], B += bg[c][0] * bg[c][1], C += bg[c][1] * bg[c][1];
+    double hm = (A - C) / 2, disc = sqrt(hm * hm + B * B), lam = (A + C) / 2 + disc;
+    if (A >= C) gx = lam - C, gy = B;
+    else gx = B, gy = lam - A;
+    double l = sqrt(gx * gx + gy * gy);
+    if (!(l > 0)) return;
+    gx /= l, gy /= l;
+    /* refit each channel's slope along that direction */
+    double mx = m->sx / n, my = m->sy / n;
+    double suu = m->sxx - m->sx * mx, suv = m->sxy - m->sx * my, svv = m->syy - m->sy * my;
+    double vt = gx * gx * suu + 2 * gx * gy * suv + gy * gy * svv;
+    double ch = 0;
+    if (!(vt > 0)) return;
+    p->gx = gx, p->gy = gy, p->mx = mx, p->my = my;
+    for (int c = 0; c < 3; c++) {
+        double scu = m->sc[c][0] - m->s[c] * mx, scv = m->sc[c][1] - m->s[c] * my;
+        p->sl[c] = (gx * scu + gy * scv) / vt;
     }
-    if (lin) {
-        sb_put(sb, hx.p, hx.n);
-        snprintf(fill, fn, "url(#g%d)", gid);
-    } else {
+    /* the extent along it, over the drawn box */
+    double cx[4] = {X0, X1 + 1, X0, X1 + 1}, cy[4] = {Y0, Y0, Y1 + 1, Y1 + 1};
+    for (int c = 0; c < 4; c++) {
+        double t = gx * (cx[c] - mx) + gy * (cy[c] - my);
+        if (!c || t < p->t0) p->t0 = t;
+        if (!c || t > p->t1) p->t1 = t;
+    }
+    if (none) seen_extent(q, rgb, lbl, none, w, r, p);
+    /* the change across the region's own pixels (its spread along g) */
+    double sd = sqrt(vt / n);
+    for (int c = 0; c < 3; c++) {
+        double d = fabs(p->sl[c]) * 4 * sd;
+        if (d > ch) ch = d;
+    }
+    p->lin = ch >= 3 && p->t1 > p->t0;
+}
+
+/* writes the gradient element (if any), k units to a pixel, and the fill attribute's value into fill[]. Returns how many. */
+static int put_paint(sbuf *sb, const area_paint *p, double k, int gid, char *fill, size_t fn) {
+    if (!p->lin) {
         sbuf c = {0};
-        put_hex(&c, mean);
+        put_hex(&c, p->mean);
         snprintf(fill, fn, "%s", c.p);
         free(c.p);
+        return 0;
     }
-    free(hx.p);
-    return lin;
+    /* stops at the ends, and where a channel reaches 0 or 255 between them */
+    double ts[16];
+    int nt = 0;
+    ts[nt++] = p->t0;
+    ts[nt++] = p->t1;
+    for (int c = 0; c < 3; c++)
+        if (p->sl[c] != 0)
+            for (int e = 0; e < 2; e++) {
+                double t = ((e ? 255.0 : 0.0) - p->mean[c]) / p->sl[c];
+                if (t > p->t0 && t < p->t1) ts[nt++] = t;
+            }
+    qsort(ts, (size_t)nt, sizeof(double), cmp_dbl);
+    sb_printf(sb, "<linearGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" x1=\"", gid);
+    sb_num(sb, (p->mx + p->gx * p->t0) * k);
+    sb_str(sb, "\" y1=\"");
+    sb_num(sb, (p->my + p->gy * p->t0) * k);
+    sb_str(sb, "\" x2=\"");
+    sb_num(sb, (p->mx + p->gx * p->t1) * k);
+    sb_str(sb, "\" y2=\"");
+    sb_num(sb, (p->my + p->gy * p->t1) * k);
+    sb_str(sb, "\">");
+    double prev = -1;
+    for (int e = 0; e < nt; e++) {
+        double off = (ts[e] - p->t0) / (p->t1 - p->t0);
+        off = floor(off * 10000 + 0.5) / 10000;
+        if (off <= prev) continue;
+        prev = off;
+        double col[3];
+        for (int c = 0; c < 3; c++) {
+            col[c] = p->mean[c] + p->sl[c] * ts[e];
+            col[c] = col[c] < p->lo[c] ? p->lo[c] : col[c] > p->hi[c] ? p->hi[c] : col[c];
+        }
+        sb_printf(sb, "<stop offset=\"%.4g\" stop-color=\"", off);
+        put_hex(sb, col);
+        sb_str(sb, "\"/>");
+    }
+    sb_str(sb, "</linearGradient>\n");
+    snprintf(fill, fn, "url(#g%d)", gid);
+    return 1;
 }
 
 typedef struct {
@@ -1740,6 +1732,7 @@ void b1u_ntrace_defaults(b1u_ntrace_opts *o) {
     o->smooth = 4;
     o->zoom = 1;
     o->enlarge = 1;
+    o->soft = 1;
 }
 
 /* fill the holes of mask m (mw x mh, padded): the empty pixels 8-connected to the padding are
@@ -1791,6 +1784,143 @@ void put_run(sbuf *sb, const bezv *bv, double k, int to_close, int *segs) {
     }
 }
 
+int put_outlines(sbuf *sb, uint8_t *m, int mw, int mh, int x0, int y0, int W, int H, int passes, double tol, double k, int *segs) {
+    int n = 0, any = 0;
+    ptv v = {0};
+    bezv bv = {0};
+    for (int i = 0; i < mw * mh; i++) any |= m[i] == 2;
+    uint8_t *one = any ? malloc((size_t)mw * mh) : NULL;
+    int *list = any ? malloc(sizeof(int) * (size_t)mw * mh) : NULL;
+    for (int at = -1; at < mw * mh; at++) { /* round all of it, then round each hole */
+        if (at >= 0 && (!any || m[at] != 2)) continue;
+        if (at >= 0) {
+            int a = 0, b = 0;
+            memset(one, 0, (size_t)mw * mh);
+            one[at] = 1, m[at] = 3, list[b++] = at;
+            while (a < b) {
+                int i = list[a++];
+                const int to[4] = {i - 1, i + 1, i - mw, i + mw};
+                for (int q = 0; q < 4; q++)
+                    if (m[to[q]] == 2) one[to[q]] = 1, m[to[q]] = 3, list[b++] = to[q];
+            }
+        }
+        trace_outline(at < 0 ? m : one, mw, mh, x0, y0, &v);
+        if (v.n < 4) continue;
+        fit_outline(&v, W, H, passes, tol, &bv);
+        if (!bv.n) continue;
+        put_move(sb, bv.b[0].p[0], k), put_run(sb, &bv, k, 1, segs), sb_str(sb, "Z");
+        n++;
+    }
+    free(v.p), free(bv.b), free(one), free(list);
+    return n;
+}
+
+enum { UNDER = 2 }; /* a region is drawn so many pixels under those after it */
+
+/* what an outline is traced with */
+typedef struct {
+    const int *lbl;
+    int w, h;
+    const regions_opts *o;
+    const rinfo *ri;
+    const region_facts *f;
+    uint8_t *in; /* 1 for the regions it goes round */
+    uint8_t *m, *m2;
+    int *stack;
+} outliner;
+
+/* the box of a region with the pixels it is grown by */
+static void drawn_box(const rinfo *q, int w, int h, int *b) {
+    b[0] = q->x0 - UNDER < 0 ? 0 : q->x0 - UNDER, b[1] = q->y0 - UNDER < 0 ? 0 : q->y0 - UNDER;
+    b[2] = q->x1 + UNDER > w - 1 ? w - 1 : q->x1 + UNDER, b[3] = q->y1 + UNDER > h - 1 ? h - 1 : q->y1 + UNDER;
+}
+
+/* fill the holes of m, of which others are drawn over (their places are 1 then); where something is not, and what lies under
+ * all of it is to be seen, the hole stays one: 2 */
+static void fill_drawn(const outliner *K, uint8_t *m, int mw, int mh, int X0, int Y0) {
+    fill_holes(m, mw, mh, K->stack, K->o->open ? 4 : 1);
+    for (int i = 0; i < mw * mh && K->o->open; i++) {
+        if (m[i] != 4) continue;
+        int a = 0, b = 0, open = 0;
+        m[i] = 5, K->stack[b++] = i;
+        while (a < b) {
+            int j = K->stack[a++], l = K->lbl[(size_t)(Y0 + j / mw - 1) * K->w + (size_t)(X0 + j % mw - 1)];
+            const int to[4] = {j - 1, j + 1, j - mw, j + mw};
+            open |= l < 0 || !K->f[l].drawn;
+            for (int q = 0; q < 4; q++)
+                if (m[to[q]] == 4) m[to[q]] = 5, K->stack[b++] = to[q];
+        }
+        for (int j = 0; j < b; j++) m[K->stack[j]] = open ? 2 : 1;
+    }
+}
+
+/* the outline of the regions that are in, within the box b (grown already), under those that are drawn after `rank`, as path
+ * data. Returns how many outlines: 0, there is none; more than one, it has holes. */
+static int outline(outliner *K, const int *b, int rank, sbuf *d, int *segs) {
+    int w = K->w, X0 = b[0], Y0 = b[1], X1 = b[2], Y1 = b[3], mw = X1 - X0 + 3, mh = Y1 - Y0 + 3;
+    uint8_t *m = K->m, *m2 = K->m2;
+    memset(m, 0, (size_t)mw * mh);
+    for (int y = Y0; y <= Y1; y++)
+        for (int x = X0; x <= X1; x++) {
+            int l = K->lbl[(size_t)y * w + x];
+            if (l >= 0 && K->in[l]) m[(size_t)(y - Y0 + 1) * mw + (x - X0 + 1)] = 1;
+        }
+    /* grow under the regions drawn later, a pixel per step through 4-neighbours */
+    for (int step = 0; step < UNDER; step++) {
+        memcpy(m2, m, (size_t)mw * mh);
+        for (int y = Y0; y <= Y1; y++)
+            for (int x = X0; x <= X1; x++) {
+                size_t li = (size_t)(y - Y0 + 1) * mw + (x - X0 + 1);
+                if (m[li]) continue;
+                int l = K->lbl[(size_t)y * w + x];
+                if (l < 0 || K->ri[l].rank <= rank) continue;
+                if (m[li - 1] || m[li + 1] || m[li - (size_t)mw] || m[li + (size_t)mw]) m2[li] = 1;
+            }
+        memcpy(m, m2, (size_t)mw * mh);
+    }
+    fill_drawn(K, m, mw, mh, X0, Y0);
+    return put_outlines(d, m, mw, mh, X0 - 1, Y0 - 1, w, K->h, K->o->passes, K->o->tol, K->o->k, segs);
+}
+
+/* region r as a path; its paint is written before it unless fill says what it is. Returns the paths. */
+static int put_region(sbuf *sb, outliner *K, const area_paint *p, int r, const char *fill, int *segs, int *gid) {
+    int b[4];
+    char own[32];
+    sbuf d = {0};
+    drawn_box(&K->ri[r], K->w, K->h, b);
+    K->in[r] = 1;
+    int n = outline(K, b, K->ri[r].rank, &d, segs);
+    K->in[r] = 0;
+    if (n) {
+        if (!fill) *gid += put_paint(sb, p, K->o->k, *gid, own, sizeof own);
+        sb_printf(sb, "<path fill=\"%s\"%s d=\"", fill ? fill : own, n > 1 ? " fill-rule=\"evenodd\"" : ""), sb_put(sb, d.p, d.n), sb_str(sb, "\"/>\n");
+    }
+    free(d.p);
+    return n > 0;
+}
+
+/* a group of regions with soft borders (src/svg/soft.c), and the same regions as they are, not shown */
+static int put_group(sbuf *sb, outliner *K, const soft_in *in, const soft_group *g, int *segs, int *gid) {
+    int b[4] = {K->w, K->h, -1, -1}, last = 0, paths = 0;
+    char(*fill)[32] = malloc(32 * (size_t)g->n);
+    sbuf d = {0};
+    for (int i = 0; i < g->n; i++) {
+        int r = g->p[i].r, a[4];
+        drawn_box(&K->ri[r], K->w, K->h, a);
+        for (int c = 0; c < 2; c++) b[c] = a[c] < b[c] ? a[c] : b[c], b[c + 2] = a[c + 2] > b[c + 2] ? a[c + 2] : b[c + 2];
+        K->in[r] = 1, last = K->ri[r].rank > last ? K->ri[r].rank : last;
+        *gid += put_paint(sb, &in->f[r].p, K->o->k, *gid, fill[i], 32);
+    }
+    int n = outline(K, b, last, &d, segs);
+    for (int i = 0; i < g->n; i++) K->in[g->p[i].r] = 0;
+    if (n) put_soft(sb, in, g, (const char(*)[32])fill, d.p, n > 1, &K->o->soft[0], &K->o->soft[1]);
+    flat_from(sb);
+    for (int i = 0; i < g->n; i++) paths += put_region(sb, K, NULL, g->p[i].r, fill[i], segs, gid);
+    sb_str(sb, "</g>\n");
+    free(d.p), free(fill);
+    return paths;
+}
+
 int put_regions(sbuf *sb, const uint8_t *rgb, const int *lbl, int nreg, int w, int h, const regions_opts *o, int *segs, int *gid) {
     /* region facts */
     rinfo *ri = calloc((size_t)nreg + 1, sizeof(rinfo));
@@ -1813,68 +1943,63 @@ int put_regions(sbuf *sb, const uint8_t *rgb, const int *lbl, int nreg, int w, i
                      lbl[i + (size_t)w] == lbl[i];
             if (in) mom_pixel(&r->in, x, y, cf);
         }
-    /* filled areas, then the order: largest first */
-    const int D = 2;
-    int bw = w + 2 * D + 2, bh = h + 2 * D + 2, paths = 0;
-    uint8_t *m = malloc((size_t)bw * bh), *m2 = malloc((size_t)bw * bh);
-    int *stack = malloc(sizeof(int) * (size_t)bw * bh + 16);
-    oent *oe = malloc(sizeof(oent) * (size_t)(nreg + 1));
+    /* filled areas */
+    int bw = w + 2 * UNDER + 2, bh = h + 2 * UNDER + 2, paths = 0;
+    outliner K = {.lbl = lbl, .w = w, .h = h, .o = o, .ri = ri, .in = calloc((size_t)nreg + 1, 1), .m = malloc((size_t)bw * bh), .m2 = malloc((size_t)bw * bh)};
+    K.stack = malloc(sizeof(int) * (size_t)bw * bh + 16);
+    region_facts *f = calloc((size_t)nreg + 1, sizeof(region_facts));
+    K.f = f;
     for (int r = 0; r < nreg; r++) {
         rinfo *q = &ri[r];
-        int mw = q->x1 - q->x0 + 3, mh = q->y1 - q->y0 + 3;
-        oe[r].filled = 0, oe[r].first = q->first, oe[r].id = r;
+        int mw = q->x1 - q->x0 + 3, mh = q->y1 - q->y0 + 3, b[4];
         if (q->n < 1) continue;
-        memset(m, 0, (size_t)mw * mh);
+        memset(K.m, 0, (size_t)mw * mh);
         for (int y = q->y0; y <= q->y1; y++)
             for (int x = q->x0; x <= q->x1; x++)
-                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - q->y0 + 1) * mw + (x - q->x0 + 1)] = 1;
-        oe[r].filled = q->filled = q->n + fill_holes(m, mw, mh, stack, 1);
+                if (lbl[(size_t)y * w + x] == r) K.m[(size_t)(y - q->y0 + 1) * mw + (x - q->x0 + 1)] = 1;
+        q->filled = q->n + fill_holes(K.m, mw, mh, K.stack, 1);
+        f[r] = (region_facts){.x0 = q->x0, .y0 = q->y0, .x1 = q->x1, .y1 = q->y1, .first = q->first, .filled = q->filled, .drawn = q->all.n >= 1 && !(o->skip && o->skip[r])};
+        if (!f[r].drawn) continue;
+        drawn_box(q, w, h, b);
+        find_paint(&f[r].p, q, b[0], b[1], b[2], b[3], o->nlin, rgb, lbl, o->none, w, r);
     }
-    qsort(oe, (size_t)nreg, sizeof(oent), cmp_order);
-    for (int i = 0; i < nreg; i++) ri[oe[i].id].rank = i;
-    /* trace and fit, in drawing order */
-    ptv v = {0};
-    bezv bv = {0};
-    for (int oi = 0; oi < nreg; oi++) {
-        int r = oe[oi].id;
-        rinfo *q = &ri[r];
-        if (q->all.n < 1 || (o->skip && o->skip[r])) continue;
-        int X0 = q->x0 - D, Y0 = q->y0 - D, X1 = q->x1 + D, Y1 = q->y1 + D;
-        if (X0 < 0) X0 = 0;
-        if (Y0 < 0) Y0 = 0;
-        if (X1 > w - 1) X1 = w - 1;
-        if (Y1 > h - 1) Y1 = h - 1;
-        int mw = X1 - X0 + 3, mh = Y1 - Y0 + 3;
-        memset(m, 0, (size_t)mw * mh);
-        for (int y = Y0; y <= Y1; y++)
-            for (int x = X0; x <= X1; x++)
-                if (lbl[(size_t)y * w + x] == r) m[(size_t)(y - Y0 + 1) * mw + (x - X0 + 1)] = 1;
-        /* grow under the regions drawn later, a pixel per step through 4-neighbours */
-        for (int step = 0; step < D; step++) {
-            memcpy(m2, m, (size_t)mw * mh);
-            for (int y = Y0; y <= Y1; y++)
-                for (int x = X0; x <= X1; x++) {
-                    size_t li = (size_t)(y - Y0 + 1) * mw + (x - X0 + 1);
-                    if (m[li]) continue;
-                    int l = lbl[(size_t)y * w + x];
-                    if (l < 0 || ri[l].rank <= q->rank) continue;
-                    if (m[li - 1] || m[li + 1] || m[li - (size_t)mw] || m[li + (size_t)mw]) m2[li] = 1;
-                }
-            memcpy(m, m2, (size_t)mw * mh);
+    /* the regions between which the picture has no edge */
+    soft_in in = {.rgb = rgb, .none = o->none, .lbl = lbl, .w = w, .h = h, .n = nreg, .f = f, .c = o->unit, .k = o->k, .tol = o->tol, .passes = o->passes};
+    soft_group *g = NULL;
+    int ng = o->soft && o->none ? soft_groups(&in, &g) : 0, no = 0, rank = 0;
+    /* the order: largest first, a group as large as what it covers */
+    oent *oe = malloc(sizeof(oent) * (size_t)(nreg + 1));
+    uint8_t *grouped = calloc((size_t)nreg + 1, 1);
+    for (int j = 0; j < ng; j++) {
+        soft_group *q = &g[j];
+        int mw = q->x1 - q->x0 + 3, mh = q->y1 - q->y0 + 3, n = 0, first = w * h;
+        for (int i = 0; i < q->n; i++) {
+            const rinfo *p = &ri[q->p[i].r];
+            K.in[q->p[i].r] = grouped[q->p[i].r] = 1, n += p->n, first = p->first < first ? p->first : first;
         }
-        fill_holes(m, mw, mh, stack, 1);
-        trace_outline(m, mw, mh, X0 - 1, Y0 - 1, &v);
-        if (v.n < 4) continue;
-        fit_outline(&v, w, h, o->passes, o->tol, &bv);
-        if (!bv.n) continue;
-        char fill[32];
-        *gid += region_paint(sb, q, o->k, X0, Y0, X1, Y1, o->nlin, rgb, lbl, o->none, w, r, *gid, fill, sizeof fill);
-        sb_printf(sb, "<path fill=\"%s\" d=\"", fill);
-        put_move(sb, bv.b[0].p[0], o->k), put_run(sb, &bv, o->k, 1, segs);
-        sb_str(sb, "Z\"/>\n");
-        paths++;
+        memset(K.m, 0, (size_t)mw * mh);
+        for (int y = q->y0; y <= q->y1; y++)
+            for (int x = q->x0; x <= q->x1; x++)
+                if (lbl[(size_t)y * w + x] >= 0 && K.in[lbl[(size_t)y * w + x]]) K.m[(size_t)(y - q->y0 + 1) * mw + (x - q->x0 + 1)] = 1;
+        for (int i = 0; i < q->n; i++) K.in[q->p[i].r] = 0;
+        oe[no++] = (oent){n + fill_holes(K.m, mw, mh, K.stack, 1), first, nreg + j};
     }
-    free(v.p), free(bv.b), free(m), free(m2), free(stack), free(oe), free(ri);
+    for (int r = 0; r < nreg; r++)
+        if (!grouped[r]) oe[no++] = (oent){ri[r].filled, ri[r].first, r};
+    qsort(oe, (size_t)no, sizeof(oent), cmp_order);
+    for (int i = 0; i < no; i++) {
+        if (oe[i].id < nreg) ri[oe[i].id].rank = rank++;
+        else
+            for (int j = 0; j < g[oe[i].id - nreg].n; j++) ri[g[oe[i].id - nreg].p[j].r].rank = rank++;
+    }
+    /* trace and fit, in that order */
+    for (int i = 0; i < no; i++) {
+        int r = oe[i].id;
+        if (r >= nreg) paths += put_group(sb, &K, &in, &g[r - nreg], segs, gid);
+        else if (f[r].drawn) paths += put_region(sb, &K, &f[r].p, r, NULL, segs, gid);
+    }
+    soft_free(g, ng);
+    free(K.in), free(K.m), free(K.m2), free(K.stack), free(oe), free(grouped), free(f), free(ri);
     return paths;
 }
 
@@ -1931,7 +2056,7 @@ char *b1u_ntrace(const uint8_t *rgba, int w, int h, const b1u_ntrace_opts *opt, 
     sbuf sb = {0};
     sb_printf(&sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", w, h, w, h);
     sb_printf(&sb, "<!-- traced by the B1U native tracer (no model): %d colour regions, stacked largest first -->\n", nreg);
-    regions_opts ro = {NULL, NULL, 1, o.tolerance > 0.05f ? o.tolerance : 0.05, nlin, (int)(o.smooth + 0.5f)};
+    regions_opts ro = {.k = 1, .tol = o.tolerance > 0.05f ? o.tolerance : 0.05, .nlin = nlin, .passes = (int)(o.smooth + 0.5f)};
     int segs = 0, ngrad = 0, paths = put_regions(&sb, rgb, lbl, nreg, w, h, &ro, &segs, &ngrad);
     sb_str(&sb, "</svg>\n");
     if (st) {
