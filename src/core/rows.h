@@ -8,9 +8,12 @@
 #define B1U_ROWS_H
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#if defined(__AVX512F__)
+#ifdef ROWS_LANES
+enum { LANES = ROWS_LANES }; /* the tests: a width that is not the machine's */
+#elif defined(__AVX512F__)
 enum { LANES = 16 }; /* places at a time */
 #elif defined(__AVX__)
 enum { LANES = 8 };
@@ -37,7 +40,7 @@ static void *rows_main(void *a) {
 }
 
 /* fn over rows 0 to n; desks: one for each thread, or NULL */
-static void rows_share(int threads, float *const *desks, rows_fn fn, void *ctx, int n) {
+static inline void rows_share(int threads, float *const *desks, rows_fn fn, void *ctx, int n) {
     rows_piece q[ROWS_MOST];
     pthread_t id[ROWS_MOST];
     int on[ROWS_MOST] = {0}, t = threads < n ? threads : n;
@@ -50,6 +53,29 @@ static void rows_share(int threads, float *const *desks, rows_fn fn, void *ctx, 
         if (!on[i]) rows_main(&q[i]);
     for (int i = 1; i < t; i++)
         if (on[i]) pthread_join(id[i], NULL);
+}
+
+/* of the ones in a map of noughts and ones, those that lie in a window of seven places by seven full of them */
+static inline void rows_full(uint8_t *map, uint8_t *room, int w, int h) {
+    for (int k = 0; k < 6; k++) { /* three times drawn in by a place, three times let out again */
+        for (int y = 0; y < h; y++) {
+            const uint8_t *a = map + (size_t)y * (size_t)w;
+            uint8_t *to = room + (size_t)y * (size_t)w;
+            to[0] = k < 3 ? a[0] & a[1] : a[0] | a[1], to[w - 1] = k < 3 ? a[w - 1] & a[w - 2] : a[w - 1] | a[w - 2];
+            if (k < 3)
+                for (int x = 1; x < w - 1; x++) to[x] = a[x - 1] & a[x] & a[x + 1];
+            else
+                for (int x = 1; x < w - 1; x++) to[x] = a[x - 1] | a[x] | a[x + 1];
+        }
+        for (int y = 0; y < h; y++) {
+            const uint8_t *b = room + (size_t)y * (size_t)w, *a = y ? b - w : b, *c = y + 1 < h ? b + w : b;
+            uint8_t *to = map + (size_t)y * (size_t)w;
+            if (k < 3)
+                for (int x = 0; x < w; x++) to[x] = a[x] & b[x] & c[x];
+            else
+                for (int x = 0; x < w; x++) to[x] = a[x] | b[x] | c[x];
+        }
+    }
 }
 
 #endif

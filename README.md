@@ -277,14 +277,16 @@ two ways to work:
 
 - Inked and painted keys are carried. A trained network (RIFE 4.25) finds where everything
   goes. Each in-between is the nearer key, moved whole and traced again, so lines keep their
-  weight and nothing fades or doubles.
+  weight and nothing fades or doubles. What stands still in a shot is drawn once and lies under
+  all its drawings, as a painted background does, so it does not shimmer.
 - Pencil keys, and SVGs drawn by hand, go by their lines. The lines of the keys are paired and
   moved as rigidly as the keys allow, so a part that turns swings on an arc about its pivot
   and keeps its volume. Three or more keys carry the motion along a circle spline through
   them, so a breakdown bends the path.
 
-Keys are SVGs, or pictures that the native tracer traces first. See
-[docs/VECTOR.md](docs/VECTOR.md).
+Keys are SVGs, or pictures that the native tracer traces first. A timing chart (`--chart`) puts each
+drawing exactly where an animator wants it between two keys. `b1u ground` draws the background of any
+traced shot once for all its drawings. See [docs/VECTOR.md](docs/VECTOR.md).
 
 **Scenes.** A `.b1v` scene animates SVG layers into video: eased keys, an idle sway, and a
 camera with per-layer depth for parallax. Sequence layers play traced frames, with

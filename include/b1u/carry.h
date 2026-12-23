@@ -23,6 +23,12 @@ typedef struct b1u_carry b1u_carry;
  * pair is in use. */
 b1u_carry *b1u_carry_start(const b1u_flow_net *m, const uint8_t *a, const uint8_t *b, int w, int h, int threads);
 
+/* Tells the still ground from what moves over it, with the help of the other drawings of the shot; then only what moves is
+ * carried, and the ground stays as it is. a, b: for each place of the keys (w / 2 x h / 2 of them), how many of those
+ * `others` drawings look there as the key does, 0 for none to 255 for all. To be given before the first drawing is asked
+ * for. 0, or -1 when out of memory. */
+int b1u_carry_seen(b1u_carry *c, const uint8_t *a, const uint8_t *b, int others);
+
 /* the drawing at time t (0: a, 1: b) into out (w x h RGBA, opaque). Before 0 the first key goes back a
  * little the way it will come, as a wind-up; after 1 the second goes on past its place. 0, or -1 when
  * out of memory. */

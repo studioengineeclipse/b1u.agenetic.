@@ -366,6 +366,7 @@ b1u inbetween k1.svg k2.svg -o ib/ --at 0,12 --png             # two keys 12 fra
 b1u inbetween k1.png bd.png k2.png -o ib/ --at 0,8,20 --breakdown 2 --video swing.gif
 b1u inbetween a.svg b.svg -o ib/ --on 1 --ease out --overshoot 0.1   # leave slowly, pass the key, settle
 b1u inbetween a.svg b.svg -o ib/ --at 0,4 --on 1 --chart 0.1,0.25,0.7   # the animator's own spacing
+b1u ground shot/*.svg -o still/                                 # a shot's background, drawn once for all its drawings
 b1u animate ib/ -o shot.avi                                     # play it back: cut, not cross-faded
 ```
 
@@ -386,21 +387,33 @@ frame ended, does the other key show.
 
 1. **The keys are drawn large**: a whole number of pixels to a unit, about 2656 pixels along the
    longer side (`--size`). The motion is worked out at half that size.
-2. **The motion** at that moment comes from the network. Close to a key the network is unreliable: it
-   hardly moves the nearer key and loses the farther one. So it is asked only between a quarter and
-   three quarters of the way, and step 5 does the rest.
-3. **What holds still, holds.** Where both keys show the same thing at the same place (five by five
+2. **The motion** comes from the network. Close to a key the network is unreliable: it hardly moves the
+   nearer key and loses the farther one. Half-way neither is far, and there it comes closest to what
+   animators drew. So it is asked for half-way only, once for all the drawings between two keys, and
+   step 6 does the rest.
+3. **The ground is told from the cels.** The background of a shot is one painting; what moves lies
+   over it on cels. With three keys or more, the shot itself shows which is which. Up to 15 keys on
+   either side are drawn small and compared: what most of them have at the same place, and what stands
+   still between the two keys in hand, is ground; what moves, and what hardly another drawing has
+   there, is a cel. Flat colour says little either way, so a least cut divides the two where the
+   drawing has a step. A step that stands still, like the edge of a window bar, is no outline of a
+   thing that moves: both its sides are ground. A second round goes by colour, for flat patches that
+   the other key hides. From then on only the cels are carried. The ground is shown where it is,
+   out of whichever key has it in sight, so it does not bend or drag along, and a cel's outline is not
+   held back by what stands still behind it. When the camera moves, nothing is the same from one
+   drawing to the next, and all of the picture is carried, as with two keys.
+4. **What holds still, holds.** Where both keys show the same thing at the same place (five by five
    pixels, no colour more than 4% off), a move of up to two pixels is taken as none.
-4. **The motion is calmed.** As it comes, it swings by a pixel or two across every line and squeezes
+5. **The motion is calmed.** As it comes, it swings by a pixel or two across every line and squeezes
    lines. Each place takes the mean of the motion round it (within 12 pixels), weighed by nearness,
    by how alike the motion is, so that a border between two moving parts stays, and by how much is
    drawn there, since lines know where they go and flat colour does not.
-5. **The motion is timed.** A thing should go from where it is in the first key to where it is in the
+6. **The motion is timed.** A thing should go from where it is in the first key to where it is in the
    second straight, and by the share of the way that the timing chart says. So each place is shifted
    to where it belongs at that moment. That needs both ends. Where only one key shows a thing, it
    takes the shift of what is round it and goes its way. This is what makes slow in and slow out,
    winding up and overshoot come out right.
-6. **Lines keep their shape.** Where a part was drawn anew (the spikes of hair in the wind), there is
+7. **Lines keep their shape.** Where a part was drawn anew (the spikes of hair in the wind), there is
    nothing to find, and the network's guess bends or notches lines that run smoothly in the key. The
    motion along a line shows it: how much it draws the line out, and how much it turns one stretch of
    the line against the next. That is taken twice: over 3 pixels each way, which finds hooks and
@@ -413,24 +426,28 @@ frame ended, does the other key show.
    not what is on the other side of the ground, by which the largest flat areas are meant. (A scarf's
    edge that flutters close under a still spark is not held back by it.) What the motion folds over or
    draws out, where one thing passes into another, is not counted as drawn.
-7. **Flat colour goes with the lines.** Flat colour does not show where it goes, and the network guesses.
+8. **Flat colour goes with the lines.** Flat colour does not show where it goes, and the network guesses.
    A wrong guess beside a line pulls in a bit of the next line or frays the edge of this one. So only
-   what is drawn has a say, and flat colour goes with the lines nearest to it. Steps 6 and 7 are done
+   what is drawn has a say, and flat colour goes with the lines nearest to it. Steps 7 and 8 are done
    three times over, because what is mended carries what is next to it.
-8. **Which key shows.** Wherever the two carried keys differ, each place is given to one of them. The
+9. **Which key shows.** Wherever the two carried keys differ, each place is given to one of them. The
    nearer key has it unless the drawing would be torn, that is, unless places side by side would show
    what is not side by side in the key. Half-way between the keys neither is nearer, and each place
    may go to either. A least cut (`src/core/cut.h`) weighs tears, the steps along the border between
    the keys, and places outside a key's frame against each other. The first few pixels outside count
    little: lines that the frame cuts are drawn on there as they are at its edge. From 16 on, the key
    is taken to know nothing.
-9. **The best of up to four.** The network works in steps, from coarse to fine, and their order can
-   be chosen. Coarse steps find big moves, fine ones put lines on lines. Steps 2 to 8 are done for one
-   order. Where that tears the drawing or bends its lines, they are done for a second one, and where
-   both come out badly, for two more. Half-way, steps 6 to 8 are also done with the other key as the
-   one the drawing is made of. What tears and bends least is kept. Tears within 16 pixels of the
-   picture's edge count a tenth: things come in and go out there, whichever way it is.
-10. **It is drawn and traced again.** The key is painted at full size, each pixel by a cubic through 16
+10. **The better of two.** The network works in steps, from coarse to fine, and their order can be
+    chosen: coarse steps find big moves, fine ones put lines on lines. Going over the coarse ones twice
+    comes closest to what animators drew, and steps 2 to 9 are done with that. Where the drawing comes
+    out torn or bent, they are done again with another answer: with two keys, one in an order that
+    starts less coarse; with a known ground, where the first was found on the cels alone, the ground
+    laid over with its own mean colour, one found on the whole pictures. The better has fewer tears and
+    bends, and its two carried keys agree more: where things really go, both keys show the same thing.
+    Half-way, steps 7 to 9 are also done with the other key as the one the drawing is made of. Tears
+    within 16 pixels of the picture's edge count a tenth: things come in and go out there, whichever
+    way it is.
+11. **It is drawn and traced again.** The key is painted at full size, each pixel by a cubic through 16
     of the key's, and the ink tracer makes the drawing of it. The SVG's comment says how it was made.
 
 Not carried well:
@@ -439,6 +456,46 @@ Not carried well:
   is in the other's after it, as in the lines' way (no shape is melted into another);
 - a swing of a large part of the frame between two drawings: the network can lose it;
 - the move between two keys is straight. `--straight`, `--match` and `--tolerance` have no effect.
+
+### The ground, drawn once
+
+Every drawing is traced on its own, and so the background of a shot comes out a little different in
+each, and shimmers. A studio paints it once and lays the cels over it. With three carried keys or more,
+so does `b1u inbetween` (`--no-ground` leaves it out), and `b1u ground a.svg b.svg c.svg ... -o dir/`
+does it for drawings that are there already, such as every drawing of a shot traced from film:
+
+1. The keys (at most 24, spread over the shot) are drawn small and compared, each with each. In each
+   place the one that most of the others look like leads.
+2. The mean of all that look like it there is drawn large and traced. That is the ground: the
+   painting, and all that stands still for most of the shot.
+3. Each drawing is laid over the ground, cut out to where it does not look the same. It is held
+   against that mean, by the colours within a place round (12 of 255 more or less), so a line may lie
+   up to a pixel off. Where the ground did not come out like the mean, each drawing keeps its own.
+4. A line that is only a little off is not cut up, a bit from here and a bit from there. Beside
+   something that moves it is the drawing's own, for up to 8 cells (of 4 by 4 places at 1152 across);
+   further on it is the ground's. Where the tracer drew the ground a little off the mean, the
+   drawing's own goes on for 2 cells, so that no edge of the ground shows at the border.
+
+The file holds the ground (`<g id="ground">`), the cut-out (`<clipPath id="moves">`) and the whole
+drawing. Nothing is lost: without the clip path the drawing is as it was. In a drawing that shows
+nothing of the ground, all is left as it is.
+
+How much it helps, on the seven shots of a 15-second scene of an anime episode with painted
+backgrounds. For the traced drawings, in the parts where the film stands still, from one drawing to
+the next:
+
+| shot | places that change by over 12 of 255 | with the ground drawn once | mean change | with the ground |
+|---|---|---|---|---|
+| the knife | 1.490 % | .273 % | 1.237 | .110 |
+| the sandwich | 1.633 % | .382 % | 1.412 | .185 |
+| the egg | 1.073 % | .531 % | .918 | .253 |
+| eating | .787 % | .199 % | 1.250 | .190 |
+| the phone | .476 % | .145 % | .487 | .077 |
+| the balcony | .453 % | .238 % | .263 | .092 |
+| the mug | 1.240 % | 1.073 % | 1.179 | .405 |
+
+It is only for shots in which the camera stands. When it moves, hardly anything is the same from one
+drawing to the next, and the drawings stay as they were.
 
 ### By lines
 
@@ -1397,7 +1454,9 @@ circle spline through the keys' centres, so a breakdown bends its path.
 - `--by auto|lines|carry`: see above. `auto` looks at how the keys were made;
 - `--size N` draws carried keys about N pixels along the longer side (2656). Half of that is quicker,
   and coarser;
-- `--threads N` sets how many threads carrying uses (all the machine has).
+- `--threads N` sets how many threads carrying uses (all the machine has);
+- `--no-ground`: carried drawings each stand for themselves, and are not laid over the shot's still
+  ground (above).
 
 **Output.**
 
@@ -2278,13 +2337,23 @@ job's JSON.
   - the least cut, on small grids, against every way there is to cut them;
   - carrying: a disc is on its way at three moments, round, its line whole and of its width, and
     nothing of it shows twice; two keys that are the same give that drawing; the bytes every build
-    gives, on one thread and three; and a line whose motion was given a dent, close to another thing
+    gives, on one thread and three, with registers of another width, and for a moment asked for by
+    itself or after others; and a line whose motion was given a dent, close to another thing
     that moves another way, gets most of it taken out while the rest of it and the other thing go
     where they went; a line that turns counts as not bent, a wide notch in one does; and half-way, a
     thing that the frame cuts in one key and that has another colour in the other is all of one key;
   - in-betweens that are carried: on ones through three keys, the keys as they were, timing with a
     step back at the start, the network named in each file, one thread and four, and which keys are
-    carried and which go by lines.
+    carried and which go by lines; and the same laid over the ground: the wall is the same in all
+    seven, to the bit, and the disc is whole, with nothing of the ground's own disc showing in it.
+  For the ground that is drawn once, they cover:
+  - where two pictures look the same, against the plain way to find out, within one, two and three
+    places round;
+  - a disc that goes past a wall of panes: what stands still is the same in all seven drawings (less
+    than one place in a thousand is not; before, 74 in a hundred), the disc is each drawing's own, each
+    drawing looks as it did, and one thread and three give the same bytes;
+  - what is left as it is: drawings laid over a ground already, two drawings, drawings that have nothing
+    in common, and all of them when one cannot be read.
 - `tests/fixtures/usvg_stub.py` is a test stand-in, not the model. It speaks the
   sidecar's protocol so the tracing plumbing (arguments, JSON, cache) is checked without
   the weights. Like the model's code, it prints stray lines before each job's JSON.

@@ -1,9 +1,9 @@
 /*
  * B1U carry (include/b1u/carry.h): the picture part-way between two keys, put together as cels are.
  *
- * The network's motion (b1u/flow.h) is worked out on the keys at half the size they come in. As it is
- * it cannot carry a drawing: it draws the lines of both keys together, squeezing them, and swings by a
- * pixel or two across every line. So it is worked over:
+ * The network's motion (b1u/flow.h) is worked out on the keys at half the size they come in, once for
+ * half-way between them (see). As it is it cannot carry a drawing: it draws the lines of both keys
+ * together, squeezing them, and swings by a pixel or two across every line. So it is worked over:
  * - what is the same in both keys, and said to move by a pixel or two, holds still (still_rows);
  * - it is calmed (calm): each place takes the mean of the motion round it, weighed by nearness, by how
  *   alike the motion is, so that a border between two moving parts stays, and by how much is drawn
@@ -19,8 +19,10 @@
  * that, the steps between the two keys, and what lies outside a key's frame against each other. (The
  * network has a word of its own on which key shows a thing; followed, it cuts lines to dashes.) Half-way
  * neither key is nearer: a place may go to either, and the picture is made of the one and of the other.
- * Where the drawing is torn or bent all the same, the network is asked in other ways too (WAYS), and
- * the answer that tears and bends least is taken.
+ * Where the drawing is torn or bent all the same, the network is asked in another way too (ASKS), and
+ * the better answer is taken: the less torn and bent, and the one by which the two keys agree more.
+ * Where the shot's other drawings show what of the picture is a painted ground that stands still
+ * (b1u_carry_seen), only the cels over it are carried.
  *
  * Deterministic: + - * / and sqrt, fixed orders, and a cut that does not depend on how it is found.
  */
@@ -49,7 +51,6 @@ enum {
     FAR = 12,    /* how far along a line, in places, to look for wide bends */
     MOSTSTEPS = 8
 };
-#define SURE 0.25f /* the network's motion holds from here to as far before the end; nearer to a key it falls behind */
 #define FAINT 2.0f /* so much agreement round a place (of about 200) makes its shift half its neighbours' */
 #define EMPTY 1.5f  /* a cell in which less is drawn than this (of 16) is flat colour */
 #define PLAIN 0.4f   /* what runs one way less than this is no line, or the end of one */
@@ -60,16 +61,26 @@ typedef struct {
     b1u_flow_step s[MOSTSTEPS];
 } way;
 
-#ifndef CARRY_WAYS
-static const way WAYS[] = { /* the first is the best for two pairs of keys in three */
-    {5, {{0, 32}, {1, 8}, {2, 4}, {3, 2}, {4, 1}}},
-    {6, {{0, 32}, {1, 16}, {2, 8}, {3, 4}, {4, 2}, {4, 1}}},
-    {5, {{0, 16}, {1, 8}, {2, 4}, {3, 2}, {4, 1}}},
-    {8, {{0, 32}, {1, 16}, {2, 8}, {1, 16}, {2, 8}, {3, 4}, {4, 2}, {4, 1}}}, /* coarse steps twice */
-};
-#endif
+/* Coarse steps find big moves, fine ones put lines on lines. The coarse ones gone over twice come closest to what animators
+ * drew; the other way starts less coarse. */
+static const way LONG_WAY = {8, {{0, 32}, {1, 16}, {2, 8}, {1, 16}, {2, 8}, {3, 4}, {4, 2}, {4, 1}}}, SHORT_WAY = {5, {{0, 16}, {1, 8}, {2, 4}, {3, 2}, {4, 1}}};
+/* the two that are asked: of the keys as they are; and where the still ground is known, first of their cels alone */
+static const struct {
+    const way *way;
+    int alone;
+} ASKS[2][2] = {{{&LONG_WAY, 0}, {&SHORT_WAY, 0}}, {{&LONG_WAY, 1}, {&LONG_WAY, 0}}};
+#define CEL_FROM 0.06f /* where cels are told from the ground: colours that differ by this much begin to be two, and by CEL_SPAN more they are */
+#define CEL_SPAN 0.08f
+#define CEL_SURE 0.2f  /* what flat colour says that lies still and is there in nearly all drawings, against what is drawn */
+#define CEL_FLAT 0.01f /* what flat colour says that is said to move: little, since near a cel that is said of the ground too */
+#define CEL_RARE 0.05f /* and what a colour says that next to no other drawing has there */
+#define CEL_TINT 0.2f /* and a colour that is found in the ground only, or in the cels only */
+#define CEL_FEW 50.0f /* so few places of a colour say little */
+#define CEL_CUT 8.0f   /* the price of parting two places that look the same; a step of CEL_STEP between them halves it */
+#define CEL_STEP 0.02f
+#define UNIT 1000.0f   /* what the cuts reckon in: whole thousandths */
 #define LITTLE 4e-5 /* an answer that tears and bends less than this, to a place of the picture, will do */
-#define MUCH 1e-4   /* where the first two do so more than this, the others are asked */
+#define APART 0.1   /* how much it counts that the cels of the two keys, carried, differ in a place, against its being torn */
 
 /* the weights of the choice */
 typedef struct {
@@ -101,16 +112,19 @@ typedef struct {
     float *torn[2][2]; /* of each, between a place and the one to its right, and the one below */
     float *diff;       /* how far they differ, 0 to 1 */
     uint8_t *far;      /* which places the farther key is given */
+    uint8_t *still[2]; /* where each key, carried, would show the ground: there the ground of the place itself is shown */
     long nfar;
     int near;          /* the nearer key: the picture is made of it, but for those places */
     double cost;       /* how torn it is, and how bent */
+    double apart;      /* how far the cels of the two keys, carried, are from being one and the same drawing */
 } view;
 
 struct b1u_carry {
     int W, H, w, h, threads;
     const uint8_t *big[2];
     v4 *small[2];
-    b1u_flow_pair *pair;
+    const b1u_flow_net *net;
+    b1u_flow_pair *pair, *alone; /* the keys as they are, and their cels alone; that is NULL while the ground is not known */
     float *desk[ROWS_MOST];
     float *pad[5], *sure, *tmp[6];
     int taps, off[(2 * REACH + 1) * (2 * REACH + 1)]; /* what calming and settling look at: where, and its weight for the one and the other */
@@ -121,6 +135,10 @@ struct b1u_carry {
     int *list, *queue, *loose;
     uint8_t *same, *ground;
     float *share, *agree, *cells, *kept;
+    float *half[2]; /* the motion half-way, as found in each of the two ways, and how far that is: 1 as the network says, 2 worked over */
+    int found[2];
+    float *cel[2]; /* of each key, 1 where it shows a cel and 0 where it shows the still ground; NULL when that is not known */
+    uint8_t *clear; /* 1: the first key shows the ground there and at the eight places round it; 2: the second does */
 };
 
 static void share(const b1u_carry *c, rows_fn fn, void *ctx, int n) { rows_share(c->threads, c->desk, fn, ctx, n); }
@@ -161,6 +179,17 @@ static void look2(const float *p, const float *q, int w, int h, float x, float y
     to[0] = (p[0] * (1 - fx) + p[r] * fx) * (1 - fy) + (p[d] * (1 - fx) + p[d + r] * fx) * fy;
     to[1] = (q[0] * (1 - fx) + q[r] * fx) * (1 - fy) + (q[d] * (1 - fx) + q[d + r] * fx) * fy;
 }
+
+static float look1(const float *p, int w, int h, float x, float y) {
+    x = clamp(x, 0, (float)(w - 1)), y = clamp(y, 0, (float)(h - 1));
+    int x0 = (int)x, y0 = (int)y, r = x0 < w - 1, d = y0 < h - 1 ? w : 0;
+    float fx = x - (float)x0, fy = y - (float)y0;
+    p += (size_t)y0 * (size_t)w + (size_t)x0;
+    return (p[0] * (1 - fx) + p[r] * fx) * (1 - fy) + (p[d] * (1 - fx) + p[d + r] * fx) * fy;
+}
+
+/* the key that shows the still ground at a place, clear of every cel, the nearer one if both do; -1 when neither does */
+static int bare(const b1u_carry *c, int near, size_t p) { return c->clear[p] >> near & 1 ? near : c->clear[p] >> !near & 1 ? !near : -1; }
 
 /* ---------------------------------------------------------------- the pictures at half the size */
 
@@ -208,7 +237,10 @@ static void lay_rows(void *ctx, int lo, int hi, float *desk) {
     for (int y = lo; y < hi; y++)
         for (int x = 0; x < c->w; x++) {
             size_t p = (size_t)y * (size_t)c->w + (size_t)x;
-            J->v->lay[J->k][p] = look(c->small[J->k], c->w, c->h, (float)x + f0[p], (float)y + f1[p]);
+            float X = (float)x + f0[p], Y = (float)y + f1[p];
+            int g = c->cel[0] && look1(c->cel[J->k], c->w, c->h, X, Y) < 0.5f ? bare(c, J->v->near, p) : -1;
+            J->v->still[J->k][p] = g >= 0;
+            J->v->lay[J->k][p] = g >= 0 ? c->small[g][p] : look(c->small[J->k], c->w, c->h, X, Y);
         }
 }
 
@@ -234,6 +266,10 @@ static void sure_rows(void *ctx, int lo, int hi, float *desk) {
             }
             s[x] = (a > 0.5f ? 0.5f : a) * 2 + 0.02f;
         }
+        if (!c->cel[0]) continue;
+        const uint8_t *g = J->v->still[J->k] + (size_t)y * (size_t)w; /* the still ground has no say in how the cels before it move */
+        for (int x = 0; x < w; x++)
+            if (g[x]) s[x] = 0.02f;
     }
 }
 
@@ -351,6 +387,7 @@ static void torn_rows(void *ctx, int lo, int hi, float *desk) {
     size_t n = (size_t)w * (size_t)h;
     const float *f0 = J->v->flow + n * (size_t)(2 * k), *f1 = f0 + n;
     const v4 *l = J->v->lay[k], *s = c->small[k];
+    const uint8_t *g = J->v->still[k];
     for (int y = lo; y < hi; y++)
         for (int x = 0; x < w; x++) {
             size_t p = (size_t)y * (size_t)w + (size_t)x;
@@ -358,7 +395,11 @@ static void torn_rows(void *ctx, int lo, int hi, float *desk) {
                 int dx = !d, dy = d, in = d ? y + 1 < h : x + 1 < w;
                 size_t q = d ? p + (size_t)w : p + 1;
                 float t = 0;
-                if (in) {
+                if (in && (g[p] || g[q])) { /* a cel next to the ground is torn if it goes on there, in the key */
+                    size_t a = g[p] ? q : p, b = g[p] ? p : q;
+                    float e = g[p] ? -1 : 1, X = (float)(a == q ? x + dx : x) + f0[a] + e * (float)dx, Y = (float)(a == q ? y + dy : y) + f1[a] + e * (float)dy;
+                    if (!(g[p] && g[q]) && look1(c->cel[k], w, h, X, Y) >= 0.5f) t = step(l[b], look(s, w, h, X, Y));
+                } else if (in) {
                     float a = f0[q] - f0[p], b = f1[q] - f1[p];
                     if (a > K.jump || a < -K.jump || b > K.jump || b < -K.jump)
                         t = 0.5f * (step(l[q], look(s, w, h, (float)(x + dx) + f0[p], (float)(y + dy) + f1[p])) + step(l[p], look(s, w, h, (float)x + f0[q], (float)y + f1[q])));
@@ -555,12 +596,14 @@ static void find_ground(const cell_job *J) {
 }
 
 /* For LANES cells from (X, Y) on, a row for each tap: 1 where the cell there is of the same thing, as far as can be
- * told: where one gets to it, near by, without crossing the ground. Else K.apart. Returns 0 if all lie in the ground. */
-static int joined(const cell_job *J, int X, int Y, float *to) {
+ * told: where one gets to it, near by, without crossing the ground. Else K.apart. Returns which of them do not lie in
+ * the ground themselves, a bit for each. */
+static uint32_t joined(const cell_job *J, int X, int Y, float *to) {
     enum { SIDE = 2 * REACH + 1 };
     const b1u_carry *c = J->c;
     uint32_t in[SIDE], got[LANES][SIDE];
-    int any = 0, none[LANES];
+    uint32_t any = 0;
+    int none[LANES];
     for (int l = 0; l < LANES; l++) {
         const uint8_t *g = J->ground + (size_t)Y * (size_t)J->wide + (size_t)(X + l);
         none[l] = X + l >= J->cw;
@@ -568,7 +611,7 @@ static int joined(const cell_job *J, int X, int Y, float *to) {
             if (!g[j * J->wide - 1] || !g[j * J->wide] || !g[j * J->wide + 1]) break;
             else none[l] = j == 1;
         if (none[l]) continue;
-        any = 1;
+        any |= 1u << l;
         for (int j = 0; j < SIDE; j++) {
             const uint8_t *r = g + (j - REACH) * J->wide - REACH;
             uint32_t m = 0;
@@ -643,7 +686,8 @@ static void stiff_rows(void *ctx, int lo, int hi, float *desk) {
             size_t p = (size_t)Y * (size_t)J->wide + (size_t)X, m = sizeof(float) * (size_t)(J->cw - X < LANES ? J->cw - X : LANES);
             const float *known0 = J->at[KNOWN] + p, *known1 = J->at[KNOWN + 1] + p, *say = J->at[SAY] + p, *sound = J->at[SOUND] + p, *drawn = J->at[DRAWN] + p;
             vf own0 = *(const vf *)(J->at[OWN] + p), own1 = *(const vf *)(J->at[OWN + 1] + p), g0 = own0, g1 = own1, all = {0}, bad = {0};
-            if (!joined(J, X, Y, join)) { /* flat colour: see spread */
+            const uint32_t some = joined(J, X, Y, join); /* the rest is flat colour and keeps what it has: see spread */
+            if (!some) {
                 memcpy(J->at[GO] + p, &g0, m), memcpy(J->at[GO + 1] + p, &g1, m);
                 continue;
             }
@@ -655,7 +699,7 @@ static void stiff_rows(void *ctx, int lo, int hi, float *desk) {
             *(vf *)desk = bad * K.beside / all;
             for (int i = 0; i < LANES && X + i < J->cw; i++) {
                 float u = desk[i] < 1 ? desk[i] : 1, *t = J->at[TRUST] + p + i;
-                *t = sound[i] * (1 - u * (1 - *t));
+                if (some >> i & 1) *t = sound[i] * (1 - u * (1 - *t));
             }
             vf is2 = 1 / (K.alike * K.alike + (K.any * K.any - K.alike * K.alike) * (1 - *(const vf *)sound));
             for (int again = 0; again < 2; again++) {
@@ -677,6 +721,8 @@ static void stiff_rows(void *ctx, int lo, int hi, float *desk) {
                 vf co = dot / r, si = cross / r;
                 g0 = m0 + p0 - (co * p0 - si * p1), g1 = m1 + p1 - (si * p0 + co * p1);
             }
+            for (int i = 0; i < LANES; i++)
+                if (!(some >> i & 1)) g0[i] = own0[i], g1[i] = own1[i];
             memcpy(J->at[GO] + p, &g0, m), memcpy(J->at[GO + 1] + p, &g1, m);
         }
 }
@@ -902,14 +948,13 @@ static void choose(b1u_carry *c, view *v, float t) {
     const float *d = v->diff, lean = K.near * clamp(6 * (t < 0.5f ? 0.5f - t : t - 0.5f), 0.05f, 1);
     double cost = 0;
     memset(g, 0, sizeof *g * n);
-#define UNIT 1000.0f
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             size_t p = (size_t)y * (size_t)w + (size_t)x;
             if (d[p] <= 0) continue;
             float mine[2]; /* what it costs to show each key here */
             for (int k = 0; k < 2; k++) {
-                float o = outside(c, v->flow, k, x, y);
+                float o = v->still[k][p] ? 0 : outside(c, v->flow, k, x, y);
                 mine[k] = (k != near ? lean : 0) + K.outside * o * o;
             }
             g[p].e += (int)((mine[near] - mine[!near]) * d[p] * UNIT); /* the source's side is the farther key's */
@@ -1004,6 +1049,14 @@ static void cubic(float t, float *k) {
     k[2] = ((-1.5f * t + 2) * t + 0.5f) * t, k[3] = (0.5f * t - 0.5f) * t * t;
 }
 
+/* a pixel of a key, over white */
+static v4 full(const uint8_t *q) {
+    v4 u = {(float)q[0], (float)q[1], (float)q[2], (float)q[3]};
+    if (q[3] == 255) return u;
+    float a = u[3] / 255.0f;
+    return u * a + 255.0f * (1 - a);
+}
+
 /* the key between its pixels, by cubics */
 static v4 look4(const uint8_t *p, int W, int H, float x, float y) {
     x = clamp(x, 0, (float)(W - 1)), y = clamp(y, 0, (float)(H - 1));
@@ -1017,13 +1070,7 @@ static v4 look4(const uint8_t *p, int W, int H, float x, float y) {
         v4 t = {0};
         for (int i = 0; i < 4; i++) {
             int X = x0 - 1 + i;
-            const uint8_t *q = r + 4 * (size_t)(X < 0 ? 0 : X >= W ? W - 1 : X);
-            v4 u = {(float)q[0], (float)q[1], (float)q[2], (float)q[3]};
-            if (q[3] != 255) {
-                float a = u[3] / 255.0f;
-                u = u * a + 255.0f * (1 - a);
-            }
-            t += u * kx[i];
+            t += full(r + 4 * (size_t)(X < 0 ? 0 : X >= W ? W - 1 : X)) * kx[i];
         }
         s += t * ky[j];
     }
@@ -1071,7 +1118,13 @@ static void paint_rows(void *ctx, int lo, int hi, float *desk) {
                 int key = i ? !J->v->near : J->v->near;
                 const float *f0 = row[2 * key] + x0 - 1, *f1 = row[2 * key + 1] + x0 - 1;
                 float dx = f0[0] * q[0] + f0[1] * q[1] + f0[2] * q[2] + f0[3] * q[3], dy = f1[0] * q[0] + f1[1] * q[1] + f1[2] * q[2] + f1[3] * q[3];
-                v4 u = look4(c->big[key], W, c->H, (float)X + 2 * dx, (float)Y + 2 * dy);
+                float in = 1; /* how much of a cel is there; the rest is ground */
+                int g = -1;
+                if (c->cel[0] && (g = bare(c, J->v->near, (size_t)y * (size_t)w + (size_t)x)) >= 0)
+                    in = clamp(2 * look1(c->cel[key], w, h, ((float)X - 0.5f) / 2 + dx, ((float)Y - 0.5f) / 2 + dy), 0, 1);
+                v4 u = {0};
+                if (in > 0) u = look4(c->big[key], W, c->H, (float)X + 2 * dx, (float)Y + 2 * dy) * in;
+                if (in < 1) u += full(c->big[g] + 4 * ((size_t)Y * (size_t)W + (size_t)X)) * (1 - in);
                 if (part == 1) {
                     v = u;
                     break;
@@ -1114,6 +1167,7 @@ static int view_make(view *v, size_t n) {
     v->flow = room(sizeof(float) * (4 * n + LANES)), v->diff = room(sizeof(float) * n), v->far = room(n);
     int bad = !v->flow || !v->diff || !v->far;
     for (int k = 0; k < 2; k++) {
+        v->still[k] = room(n), bad |= !v->still[k];
         v->lay[k] = room(sizeof(v4) * n), bad |= !v->lay[k];
         for (int d = 0; d < 2; d++) v->torn[k][d] = room(sizeof(float) * n), bad |= !v->torn[k][d];
     }
@@ -1135,6 +1189,7 @@ b1u_carry *b1u_carry_start(const b1u_flow_net *m, const uint8_t *a, const uint8_
     for (int k = 0; k < c->threads; k++) c->desk[k] = room(sizeof(float) * (6 * (size_t)(c->w + 64) + (1 + (2 * REACH + 1) * (2 * REACH + 1)) * LANES)), bad |= !c->desk[k];
     c->sure = room(sizeof(float) * n), c->g = room(sizeof(spot) * n), c->list = room(sizeof(int) * n), c->queue = room(sizeof(int) * n), c->loose = room(sizeof(int) * n), c->same = room(n);
     c->share = room(sizeof(float) * n), c->agree = room(sizeof(float) * n), c->kept = room(4 * sizeof(float) * n);
+    for (int k = 0; k < 2; k++) c->half[k] = room(4 * sizeof(float) * n), bad |= !c->half[k];
     size_t sheet = (size_t)((c->w + CELL - 1) / CELL + 2 * REACH) * (size_t)((c->h + CELL - 1) / CELL + 2 * REACH), nc = sheet * SHEETS + LANES;
     c->cells = room(sizeof(float) * nc), c->ground = room(sheet);
     if (c->cells) memset(c->cells, 0, sizeof(float) * nc);
@@ -1144,7 +1199,7 @@ b1u_carry *b1u_carry_start(const b1u_flow_net *m, const uint8_t *a, const uint8_
         half_job J = {c, {px, px + 4 * n}};
         share(c, half_rows, &J, c->h);
         share(c, same_rows, c, c->h);
-        c->pair = b1u_flow_start(m, px, px + 4 * n, c->w, c->h, c->threads);
+        c->net = m, c->pair = b1u_flow_start(m, px, px + 4 * n, c->w, c->h, c->threads);
         bad = !c->pair;
     }
     free(px);
@@ -1163,6 +1218,240 @@ b1u_carry *b1u_carry_start(const b1u_flow_net *m, const uint8_t *a, const uint8_
     return NULL;
 }
 
+/* ---------------------------------------------------------------- the still ground */
+
+/* A painted ground stands still while the cels go over it. But the motion the network finds passes softly from the one
+ * to the other, so close to a cel a carried key would bend the ground. So each key is parted into its cels and its ground,
+ * by what is drawn:
+ * - what both keys show at one place is still;
+ * - what the motion takes from one key to the other, across itself, is a cel (along itself says nothing: a window bar slides
+ *   along itself unseen);
+ * - what the other key does not show at all is hidden there. If other drawings of the shot have it in the same place it is
+ *   ground, which now and then is covered; if none has, it is of something that moves.
+ * Flat colour goes by the motion the network sees in it, and by whether other drawings have it there, and is of one piece
+ * as far as it goes: a least cut along the steps of the drawing. Where a carried key would then show ground, the ground of
+ * the place itself is shown. */
+
+enum { TINTS = 32 };
+
+typedef struct {
+    b1u_carry *c;
+    int k;
+    const uint8_t *seen; /* how many of the shot's other drawings show the same as key k (255: all) */
+    int others;
+    uint8_t *both; /* where the two keys look the same */
+    float *stay, *go; /* what speaks for the ground, and for a cel */
+} part_job;
+
+typedef int32_t i4 __attribute__((vector_size(16)));
+static v4 least(v4 a, v4 b) {
+    i4 m = (i4)(a < b);
+    return (v4)(((i4)a & m) | ((i4)b & ~m));
+}
+static v4 largest(v4 a, v4 b) {
+    i4 m = (i4)(a > b);
+    return (v4)(((i4)a & m) | ((i4)b & ~m));
+}
+
+/* the least and the most of each colour in the nine places round one */
+static void range9(const v4 *p, int w, int h, int x, int y, v4 *lo, v4 *hi) {
+    *lo = *hi = p[(size_t)y * (size_t)w + (size_t)x];
+    for (int j = y ? y - 1 : 0; j <= y + 1 && j < h; j++)
+        for (int i = x ? x - 1 : 0; i <= x + 1 && i < w; i++) {
+            v4 q = p[(size_t)j * (size_t)w + (size_t)i];
+            *lo = least(q, *lo), *hi = largest(q, *hi);
+        }
+}
+
+/* J->both, place by place; a step of the drawing may lie a place beside */
+static void both_rows(void *ctx, int lo, int hi, float *desk) {
+    (void)desk;
+    const part_job *J = ctx;
+    const b1u_carry *c = J->c;
+    const v4 *a = c->small[0], *b = c->small[1];
+    static const v4 none = {0};
+    for (int y = lo; y < hi; y++)
+        for (int x = 0; x < c->w; x++) {
+            size_t p = (size_t)y * (size_t)c->w + (size_t)x;
+            v4 al, ah, bl, bh;
+            range9(a, c->w, c->h, x, y, &al, &ah), range9(b, c->w, c->h, x, y, &bl, &bh);
+            J->both[p] = step(largest(largest(a[p] - bh, bl - a[p]), largest(b[p] - ah, al - b[p])), none) < CEL_FROM; /* (none of the four counts below nought) */
+        }
+}
+
+/* how far a share of the other drawings makes ground of what they have in common: two of them at least */
+static float often(uint8_t seen, int others) { return seen * others < 383 ? 0 : clamp(((float)seen / 255.0f - 0.12f) * 8, 0, 1); }
+
+static void part_rows(void *ctx, int lo, int hi, float *desk) {
+    (void)desk;
+    const part_job *J = ctx;
+    const b1u_carry *c = J->c;
+    int w = c->w, h = c->h, k = J->k;
+    size_t n = (size_t)w * (size_t)h;
+    const v4 *a = c->small[k];
+    const float *f = c->v[0].flow + 2 * n * (size_t)k, *g = f + n, *of = c->v[0].flow + 2 * n * (size_t)!k, *og = of + n;
+    for (int y = lo; y < hi; y++)
+        for (int x = 0; x < w; x++) {
+            size_t p = (size_t)y * (size_t)w + (size_t)x;
+            v4 al, ah;
+            range9(a, w, h, x, y, &al, &ah);
+            float drawn = clamp((step(ah, al) - CEL_FROM) / CEL_SPAN, 0, 1), other = !J->both[p];
+            /* where it is half-way, and how it moves */
+            float X = 0, Y = 0, d[2];
+            for (int i = 0; i < 6; i++) look2(f, g, w, h, (float)x + X, (float)y + Y, d), X = -d[0], Y = -d[1];
+            float word = clamp(2 * sqrtf(d[0] * d[0] + d[1] * d[1]) - 1, 0, 2) / 2, seen = (float)J->seen[p] / 255.0f;
+            float stay = (1 - other) * (1 - word) * CEL_SURE * clamp((seen - 0.7f) * 5, 0.05f, 1), go = CEL_FLAT * word + other * CEL_RARE * clamp((0.15f - seen) * 10, 0, 1);
+            if (drawn > 0) {
+                float xx = 0, xy = 0, yy = 0, e[2], moves = 0;
+                int least = 255, same = 1; /* of the nine places round it: the flat colour beside a line is common, but not the line */
+                for (int j = y ? y - 1 : 0; j <= y + 1 && j < h; j++)
+                    for (int i = x ? x - 1 : 0; i <= x + 1 && i < w; i++) {
+                        size_t q = (size_t)j * (size_t)w + (size_t)i;
+                        least = J->seen[q] < least ? J->seen[q] : least, same &= J->both[q];
+                    }
+                look2(of, og, w, h, (float)x + X, (float)y + Y, e);
+                e[0] -= d[0], e[1] -= d[1];
+                for (int j = -1; j <= 1; j++)
+                    for (int i = -1; i <= 1; i++) {
+                        int px = x + i < 1 ? 1 : x + i > w - 2 ? w - 2 : x + i, py = y + j < 1 ? 1 : y + j > h - 2 ? h - 2 : y + j;
+                        const v4 *q = a + (size_t)py * (size_t)w + (size_t)px;
+                        v4 u = q[1] - q[-1], v = q[w] - q[-w], uu = u * u, uv = u * v, vv = v * v;
+                        xx += uu[0] + uu[1] + uu[2], xy += uv[0] + uv[1] + uv[2], yy += vv[0] + vv[1] + vv[2];
+                    }
+                /* so far across itself: the mean over the steps round it */
+                float all = xx + yy, over = all > 1e-6f ? sqrtf((e[0] * e[0] * xx + 2 * e[0] * e[1] * xy + e[1] * e[1] * yy) / all) : 0;
+                if (over > 1.5f) moves = clamp((over - 1.5f) / 1.5f, 0, 1) * (1 - clamp(look1(c->v[0].diff, w, h, (float)x + X, (float)y + Y) * 4 - 0.5f, 0, 1));
+                stay += drawn * (1 - moves) * (same ? 1 : often((uint8_t)least, J->others)), go += drawn * other * (1 - often(J->seen[p], J->others));
+            }
+            J->stay[p] = stay, J->go[p] = go;
+        }
+}
+
+/* a colour's place among TINTS steps of red, of green and of blue */
+static size_t tint(v4 q) {
+    size_t t = 0;
+    for (int i = 0; i < 3; i++) t = t * TINTS + (size_t)(clamp(q[i], 0, 1) * (float)(TINTS - 1) + 0.5f);
+    return t;
+}
+
+/* counts of colours, each with those a step beside it */
+static void tints_widen(int *t, int *room) {
+    for (size_t by = 1; by < TINTS * TINTS * TINTS; by *= TINTS) {
+        memcpy(room, t, sizeof *t * TINTS * TINTS * TINTS);
+        for (size_t i = 0; i < TINTS * TINTS * TINTS; i++) {
+            size_t at = i / by % TINTS;
+            t[i] = room[i] + (at ? room[i - by] : 0) + (at < TINTS - 1 ? room[i + by] : 0);
+        }
+    }
+}
+
+/* parts key k by what speaks for the ground and for a cel, along the steps of the drawing. A step that stands still is no
+ * outline of a thing that moves: what is on both sides of it is the ground. */
+static void part(b1u_carry *c, int k, const float *stay, const float *go, float *cel) {
+    int w = c->w, h = c->h;
+    size_t n = (size_t)w * (size_t)h;
+    const v4 *s = c->small[k];
+    spot *q = c->g;
+    memset(q, 0, sizeof *q * n);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t p = (size_t)y * (size_t)w + (size_t)x;
+            q[p].e = (int)((stay[p] - go[p]) * UNIT);
+            for (int i = 0; i < 2; i++) {
+                if (i ? y + 1 >= h : x + 1 >= w) continue;
+                size_t o = i ? p + (size_t)w : p + 1;
+                float t = step(s[p], s[o]) / CEL_STEP, a = stay[p] - go[p], b = stay[o] - go[o], still = clamp(a > b ? a : b, 0, 1);
+                q[p].cap[i] = q[o].cap[i + 2] = (int)(CEL_CUT * (still + (1 - still) / (1 + t * t)) * UNIT);
+            }
+        }
+    for (size_t p = 0; p < n; p++) c->list[p] = (int)p;
+    cut(q, w, c->list, (int)n, c->queue, c->loose);
+    for (size_t p = 0; p < n; p++) cel[p] = q[p].level < 0;
+}
+
+/* The motion is asked for again, of the cels alone: the ground is painted over in both keys, all in one colour. What stands
+ * still behind a thing holds on to it, as the network sees it, and the more so the more is drawn there. */
+static int cels_alone(b1u_carry *c) {
+    size_t n = (size_t)c->w * (size_t)c->h, m = 0;
+    double sum[3] = {0};
+    for (int k = 0; k < 2; k++)
+        for (size_t p = 0; p < n; p++)
+            if (c->cel[k][p] < 0.5f) {
+                m++;
+                for (int i = 0; i < 3; i++) sum[i] += (double)c->small[k][p][i];
+            }
+    if (!m) return 0;
+    uint8_t *px = room(8 * n);
+    if (!px) return -1;
+    for (int k = 0; k < 2; k++)
+        for (size_t p = 0; p < n; p++) {
+            uint8_t *to = px + 4 * (n * (size_t)k + p);
+            for (int i = 0; i < 3; i++) to[i] = (uint8_t)(255 * (c->cel[k][p] < 0.5f ? (float)(sum[i] / (double)m) : c->small[k][p][i]) + 0.5f);
+            to[3] = 255;
+        }
+    b1u_flow_pair *pair = b1u_flow_start(c->net, px, px + 4 * n, c->w, c->h, c->threads);
+    free(px);
+    b1u_flow_end(c->alone), c->alone = pair;
+    return pair ? 0 : -1;
+}
+
+int b1u_carry_seen(b1u_carry *c, const uint8_t *a, const uint8_t *b, int others) {
+    int w = c->w, h = c->h;
+    size_t n = (size_t)w * (size_t)h;
+    float *cel[2] = {room(sizeof(float) * n), room(sizeof(float) * n)};
+    uint8_t *both = room(2 * n);
+    int *of = calloc(3 * TINTS * TINTS * TINTS, sizeof *of); /* how many places of each colour are ground, and how many are cel */
+    view *v = &c->v[0];
+    if (!cel[0] || !cel[1] || !both || !of || b1u_flow_at(c->pair, 0.5f, LONG_WAY.s, LONG_WAY.n, v->flow, NULL)) {
+        free(cel[0]), free(cel[1]), free(both), free(of);
+        return -1;
+    }
+    for (int k = 0; k < 2; k++) free(c->cel[k]), c->cel[k] = NULL;
+    memcpy(c->half[1], v->flow, 4 * sizeof(float) * n), c->found[0] = 0, c->found[1] = 1; /* it will be asked for again */
+    job J = {.c = c, .v = v};
+    v->near = 0;
+    for (int k = 0; k < 2; k++) J.k = k, share(c, lay_rows, &J, h);
+    share(c, diff_rows, &J, h);
+    part_job S = {.c = c, .both = both};
+    share(c, both_rows, &S, h), rows_full(both, both + n, w, h);
+    for (int k = 0; k < 2; k++) {
+        part_job P = {.c = c, .k = k, .seen = k ? b : a, .others = others, .both = both, .stay = c->tmp[2 * k], .go = c->tmp[2 * k + 1]};
+        share(c, part_rows, &P, h), part(c, k, P.stay, P.go, cel[k]);
+        for (size_t p = 0; p < n; p++)
+            if (both[p] || fabsf(P.stay[p] - P.go[p]) > 0.5f) of[(cel[k][p] > 0.5f) * TINTS * TINTS * TINTS + (int)tint(c->small[k][p])]++;
+    }
+    /* flat colour that the other key does not have there goes by which of the two has more of it */
+    for (int i = 0; i < 2; i++) tints_widen(of + i * TINTS * TINTS * TINTS, of + 2 * TINTS * TINTS * TINTS);
+    for (int k = 0; k < 2; k++) {
+        float *stay = c->tmp[2 * k], *go = c->tmp[2 * k + 1];
+        for (size_t p = 0; p < n; p++) {
+            if (both[p]) continue;
+            size_t t = tint(c->small[k][p]);
+            float g = (float)of[t], m = (float)of[TINTS * TINTS * TINTS + t], d = (g - m) / (g + m + CEL_FEW);
+            if (d > 0) stay[p] += CEL_TINT * clamp(2 * d - 1, 0, 1) * often((k ? b : a)[p], others);
+            else go[p] += CEL_TINT * clamp(-2 * d - 1, 0, 1);
+        }
+        part(c, k, stay, go, cel[k]);
+    }
+    memset(both, 0, n);
+    for (int k = 0; k < 2; k++) { /* what lies clear of the cels, by whole rows of places first */
+        uint8_t *row = both + n;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                const float *q = cel[k] + (size_t)y * (size_t)w + (size_t)x;
+                row[(size_t)y * (size_t)w + (size_t)x] = q[0] < 0.5f && (!x || q[-1] < 0.5f) && (x + 1 >= w || q[1] < 0.5f);
+            }
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t p = (size_t)y * (size_t)w + (size_t)x;
+                both[p] |= (uint8_t)((row[p] && (!y || row[p - (size_t)w]) && (y + 1 >= h || row[p + (size_t)w])) << k);
+            }
+    }
+    for (int k = 0; k < 2; k++) c->cel[k] = cel[k];
+    free(c->clear), c->clear = both, free(of);
+    return cels_alone(c);
+}
+
 /* the keys carried by the motion as it is, and which shows where */
 static void tell(b1u_carry *c, view *v, float t) {
     job J = {.c = c, .v = v};
@@ -1171,13 +1460,22 @@ static void tell(b1u_carry *c, view *v, float t) {
     choose(c, v, t);
 }
 
-/* the motion found one way for time s and made that of time t */
-static int see(b1u_carry *c, view *v, const way *how, float s, float t) {
-    if (b1u_flow_at(c->pair, s, how->s, how->n, v->flow, NULL)) return -1;
+/* The motion found in the i-th way, made that of time t. It is always asked for half-way, where neither key is far: the network
+ * finds more of it there than for a time close to one key, and once is enough for all the drawings between the two. */
+static int see(b1u_carry *c, view *v, int i, float t) {
+    const way *how = ASKS[c->alone != NULL][i].way;
+    size_t bytes = 4 * sizeof(float) * (size_t)c->w * (size_t)c->h;
+    if (c->found[i]) memcpy(v->flow, c->half[i], bytes);
+    else if (b1u_flow_at(ASKS[c->alone != NULL][i].alone ? c->alone : c->pair, 0.5f, how->s, how->n, v->flow, NULL)) return -1;
     job J = {.c = c, .v = v};
-    share(c, still_rows, &J, c->h);
-    for (int k = 0; k < 2; k++) calm(c, v, k);
-    even(c, v, s, t);
+    v->near = 0;
+    if (c->found[i] < 2) {
+        share(c, still_rows, &J, c->h);
+        for (int k = 0; k < 2; k++) calm(c, v, k);
+        memcpy(c->half[i], v->flow, bytes), c->found[i] = 2;
+    } else
+        for (J.k = 0; J.k < 2; J.k++) share(c, lay_rows, &J, c->h); /* the keys carried half-way, by which it is timed */
+    even(c, v, 0.5f, t);
     return 0;
 }
 
@@ -1189,23 +1487,28 @@ static void make(b1u_carry *c, view *v, int near, float t) {
         for (int k = 0; k < 2; k++) (i & 1 ? spread : settle)(c, v, k);
     }
     tell(c, v, t);
-    v->cost += bends(c, v);
+    v->cost += bends(c, v), v->apart = 0;
+    for (size_t p = 0, n = (size_t)c->w * (size_t)c->h; p < n; p++)
+        if (!v->still[0][p] && !v->still[1][p]) v->apart += (double)v->diff[p];
 }
+
+/* What is held against it, in all. Where things really go, both keys show the same thing: that tells the better motion, and
+ * a drawing nothing of which is torn may still be in the wrong place. */
+static double against(const view *v) { return v->cost + APART * v->apart; }
 
 int b1u_carry_at(b1u_carry *c, float t, uint8_t *out) {
     int best = 0, middle = t > 0.49f && t < 0.51f, made = 0; /* half-way both keys are as near, and each is tried */
-    float s = clamp(t, SURE, 1 - SURE);
     size_t n = (size_t)c->w * (size_t)c->h;
-    for (size_t i = 0; i < sizeof WAYS / sizeof *WAYS; i++) {
-        if (i && c->v[best].cost < (i < 2 ? LITTLE : MUCH) * (double)n) break;
+    for (int i = 0; i < 2; i++) {
+        if (i && c->v[best].cost < LITTLE * (double)n) break;
         for (int k = 0; k <= middle; k++) {
             if (k && c->v[best].cost < LITTLE * (double)n) break;
             view *v = &c->v[made ? !best : 0];
             if (k) memcpy(v->flow, c->kept, 4 * sizeof(float) * n);
-            else if (see(c, v, &WAYS[i], s, t)) return -1;
+            else if (see(c, v, i, t)) return -1;
             if (middle && !k) memcpy(c->kept, v->flow, 4 * sizeof(float) * n);
             make(c, v, middle ? k : t > 0.5f, t);
-            if (made++ && v->cost < c->v[best].cost) best = !best;
+            if (made++ && against(v) < against(&c->v[best])) best = !best;
         }
     }
     paint(c, &c->v[best], out);
@@ -1214,15 +1517,15 @@ int b1u_carry_at(b1u_carry *c, float t, uint8_t *out) {
 
 void b1u_carry_end(b1u_carry *c) {
     if (!c) return;
-    b1u_flow_end(c->pair);
+    b1u_flow_end(c->pair), b1u_flow_end(c->alone);
     for (int k = 0; k < 2; k++) {
         view *v = &c->v[k];
-        free(c->small[k]), free(v->flow), free(v->diff), free(v->far), free(v->lay[k]), free(v->lay[!k]);
+        free(c->small[k]), free(v->flow), free(v->diff), free(v->far), free(v->lay[k]), free(v->lay[!k]), free(v->still[k]), free(v->still[!k]), free(c->cel[k]), free(c->half[k]);
         for (int i = 0; i < 2; i++)
             for (int d = 0; d < 2; d++) free(v->torn[i][d]);
     }
     for (int k = 0; k < 5; k++) free(c->pad[k]);
     for (int k = 0; k < 6; k++) free(c->tmp[k]);
     for (int k = 0; k < c->threads; k++) free(c->desk[k]);
-    free(c->sure), free(c->g), free(c->list), free(c->queue), free(c->loose), free(c->same), free(c->share), free(c->agree), free(c->kept), free(c->cells), free(c->ground), free(c);
+    free(c->clear), free(c->sure), free(c->g), free(c->list), free(c->queue), free(c->loose), free(c->same), free(c->share), free(c->agree), free(c->kept), free(c->cells), free(c->ground), free(c);
 }

@@ -1,10 +1,17 @@
 /*
  * The rule that lines keep their shape (settle and spread in src/svg/carry.c), tried on motions made
  * up for it: from outside it cannot be had alone, since what the network says is never this plain.
- * The carrying step is built in here under other names.
+ * The carrying step is built in here under other names, and for registers of another width than the
+ * library's: what it makes of two keys must be the same (carry_wide).
  */
+#ifdef __AVX__
+#define ROWS_LANES 4
+#else
+#define ROWS_LANES 16
+#endif
 #define b1u_carry_start in_carry_start
 #define b1u_carry_at in_carry_at
+#define b1u_carry_seen in_carry_seen
 #define b1u_carry_end in_carry_end
 #include "../src/svg/carry.c"
 
@@ -65,6 +72,14 @@ int carry_dent(const b1u_flow_net *m, float dent, float *left, float *line, floa
         }
     b1u_carry_end(c), free(px);
     return 0;
+}
+
+/* a key carried, as by b1u_carry_at; seen, unless it is NULL: what of the two keys other drawings show too, and others: how many there are */
+int carry_wide(const b1u_flow_net *m, const uint8_t *a, const uint8_t *b, int w, int h, uint8_t *const seen[2], int others, float t, uint8_t *out) {
+    b1u_carry *c = b1u_carry_start(m, a, b, w, h, 2);
+    int bad = !c || (seen && b1u_carry_seen(c, seen[0], seen[1], others)) || b1u_carry_at(c, t, out);
+    b1u_carry_end(c);
+    return bad ? -1 : 0;
 }
 
 /* How bent a long line is taken to be, sharply and widely, when the motion turns all of the picture by a few degrees and

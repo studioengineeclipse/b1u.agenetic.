@@ -14,6 +14,7 @@
 #include "b1u/ffi.h"
 #include "b1u/game.h"
 #include "../src/core/cut.h"
+#include "../src/svg/alike.h"
 #include "test_carry.h"
 
 static int g_fail = 0, g_pass = 0;
@@ -4179,12 +4180,198 @@ static void test_cut(void) {
     CHECK(!more, "and of the least the one with the fewest places on the source's side: %d others", more);
 }
 
+static void test_rows_full(void) {
+    section("maps: places in a window of seven by seven that is full");
+    b1u_rng rng;
+    b1u_rng_seed(&rng, 43);
+    int wrong = 0, in = 0, tries = 400;
+    for (int t = 0; t < tries; t++) {
+        enum { MOST = 24 };
+        uint8_t map[MOST * MOST], was[MOST * MOST], room[MOST * MOST], full[MOST * MOST];
+        int w = 2 + (int)(b1u_rng_next(&rng) % (MOST - 1)), h = 1 + (int)(b1u_rng_next(&rng) % MOST), holes = 1 + (int)(b1u_rng_next(&rng) % 12);
+        memset(map, 1, sizeof map);
+        for (int i = 0; i < holes; i++) map[b1u_rng_next(&rng) % (unsigned)(w * h)] = 0;
+        memcpy(was, map, sizeof map);
+        rows_full(map, room, w, h);
+#define NEAR3(m, how, to) \
+    for (int y = 0; y < h; y++) \
+        for (int x = 0; x < w; x++) { \
+            int v = how; \
+            for (int j = y < 3 ? 0 : y - 3; j <= y + 3 && j < h; j++) \
+                for (int i = x < 3 ? 0 : x - 3; i <= x + 3 && i < w; i++) v = how ? v & (m)[j * w + i] : v | (m)[j * w + i]; \
+            (to)[y * w + x] = (uint8_t)v; \
+        }
+        uint8_t want[MOST * MOST];
+        NEAR3(was, 1, full)
+        NEAR3(full, 0, want)
+#undef NEAR3
+        for (int i = 0; i < w * h; i++) wrong += map[i] != want[i], in += map[i];
+    }
+    CHECK(!wrong && in > 1000, "%d maps: %d places wrong, %d in such a window", tries, wrong, in);
+}
+
+/* ---- what stands still in a shot, drawn once */
+
+/* the least square, of places round x0, with v in all three colours of a picture of w x h */
+static void al_square(uint8_t *px, int w, int h, int x0, int y0, int x1, int y1, int v) {
+    for (int c = 0; c < 3; c++)
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) px[(size_t)c * w * h + (size_t)y * w + x] = (uint8_t)v;
+}
+
+static void test_ground_alike(void) {
+    section("maps: where two drawings look the same");
+    enum { W = 48, H = 40 };
+    static uint8_t a[3 * W * H], b[3 * W * H], ok[W * H], room[ALIKE_ROOM(W, H)];
+    static const struct {
+        int by, reach, more, want;
+        const char *what;
+    } T[] = {{0, 1, 0, 1, "the same twice"},
+             {0, 1, 12, 1, "colours 12 levels apart"},
+             {0, 1, 13, 0, "colours 13 levels apart"},
+             {1, 1, 0, 1, "an edge one place beside, one allowed"},
+             {2, 1, 0, 0, "an edge two places beside, one allowed"},
+             {2, 2, 0, 1, "an edge two places beside, two allowed"},
+             {3, 2, 0, 0, "an edge three places beside, two allowed"},
+             {3, 3, 0, 1, "an edge three places beside, three allowed"}};
+    for (size_t k = 0; k < sizeof T / sizeof *T; k++) {
+        al_square(a, W, H, 0, 0, W, H, 60), al_square(b, W, H, 0, 0, W, H, 60 + T[k].more);
+        al_square(a, W, H, 20, 0, W, H, 180), al_square(b, W, H, 20 + T[k].by, 0, W, H, 180 + T[k].more);
+        rows_alike(a, b, W, H, T[k].reach, ok, room);
+        int n = 0;
+        for (int i = 0; i < W * H; i++) n += ok[i];
+        CHECK((n == W * H) == T[k].want, "%s: %d places of %d look the same", T[k].what, n, W * H);
+        CHECK(T[k].more || ok[10 * W + 4] == 1, "and what is away from the edge does");
+    }
+    /* a line that only one of them has, one place wide, is seen whatever is allowed; and by the full window as wide as that */
+    al_square(a, W, H, 0, 0, W, H, 60), al_square(b, W, H, 0, 0, W, H, 60), al_square(b, W, H, 24, 0, 25, H, 200);
+    for (int reach = 1; reach < 4; reach++) {
+        rows_alike(a, b, W, H, reach, ok, room);
+        CHECK(!ok[20 * W + 24] && ok[20 * W + 20] && ok[20 * W + 28], "a line that only one of them has is seen, %d allowed", reach);
+    }
+    /* the least and the most round a place, against the plain way */
+    b1u_rng rng;
+    b1u_rng_seed(&rng, 44);
+    int wrong = 0;
+    for (int t = 0; t < 200; t++) {
+        uint8_t lo[W], hi[W], up[W];
+        int w = 1 + (int)(b1u_rng_next(&rng) % W), h = 1 + (int)(b1u_rng_next(&rng) % 9), r = 1 + (int)(b1u_rng_next(&rng) % 3), y = (int)(b1u_rng_next(&rng) % (unsigned)h);
+        for (int i = 0; i < w * h; i++) a[i] = (uint8_t)b1u_rng_next(&rng);
+        row_range(a, w, h, y, r, lo, hi, up);
+        for (int x = 0; x < w; x++) {
+            int l = 255, m = 0;
+            for (int j = y - r; j <= y + r; j++)
+                for (int i = x - r; i <= x + r; i++)
+                    if (i >= 0 && j >= 0 && i < w && j < h) l = a[j * w + i] < l ? a[j * w + i] : l, m = a[j * w + i] > m ? a[j * w + i] : m;
+            wrong += lo[x] != l || hi[x] != m;
+        }
+    }
+    CHECK(!wrong, "the least and the most round each place: %d wrong", wrong);
+}
+
+/* A drawing of a shot, 160 x 100: a wall of panes between bars, each time traced a little off, and a disc before it. Its paint
+ * is a gradient of the name that the ground's own would have too. */
+static char *gd_drawing(double cx, double cy, int k) {
+    static const double OFF[5] = {0, 0.12, -0.1, 0.06, -0.14};
+    double o = OFF[k % 5], q = OFF[(k + 2) % 5];
+    int v = k % 3 - 1;
+    char *t = malloc(4096);
+    snprintf(t, 4096,
+             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"160\" height=\"100\" viewBox=\"0 0 160 100\">\n"
+             "<linearGradient id=\"g0\" gradientUnits=\"userSpaceOnUse\" x1=\"%g\" y1=\"0\" x2=\"%g\" y2=\"0\"><stop offset=\"0\" stop-color=\"#d03020\"/>"
+             "<stop offset=\"1\" stop-color=\"#f0a040\"/></linearGradient>\n"
+             "<rect width=\"100%%\" height=\"100%%\" fill=\"rgb(%d,%d,%d)\"/>\n"
+             "<path fill=\"#845531\" d=\"M%g 0h5v100h-5zM%g 0h5v100h-5zM0 %gh160v5h-160zM0 %gh160v5h-160z\"/>\n"
+             "<path fill=\"none\" stroke=\"#141218\" stroke-width=\"0.9\" d=\"M8 %gC40 %g 60 90 152 %g\"/>\n"
+             "<circle cx=\"%g\" cy=\"%g\" r=\"14\" fill=\"url(#g0)\" stroke=\"#141218\" stroke-width=\"1.2\"/>\n</svg>\n",
+             cx - 14, cx + 14, 238 + v, 226 + v, 205 - v, 40 + o, 110 + q, 28 + q, 70 + o, 60 + q, 40 + o, 52 + q, cx, cy);
+    return t;
+}
+
+static void test_ground(void) {
+    section("what stands still in a shot, drawn once");
+    enum { N = 7, W = 640, H = 400 };
+    static const double AT[N][2] = {{24, 50}, {42, 47}, {60, 45}, {80, 44}, {98, 45}, {118, 47}, {136, 50}};
+    char *was[N], *a[N], *b[N], err[256] = "";
+    uint8_t *own[N], *over[N];
+    size_t na[N], nb[N];
+    for (int i = 0; i < N; i++) {
+        was[i] = gd_drawing(AT[i][0], AT[i][1], i), na[i] = nb[i] = strlen(was[i]);
+        a[i] = strdup(was[i]), b[i] = strdup(was[i]), own[i] = svg_draw(was[i], W, H);
+    }
+    b1u_ground_opts o;
+    b1u_ground_stats st;
+    b1u_ground_defaults(&o), o.size = W, o.threads = 1;
+    int rc = b1u_ground(a, na, N, &o, &st, err, sizeof err);
+    CHECK(!rc && st.drawings == N && st.laid == N, "each drawing is laid over the ground: %d of %d %s", st.laid, st.drawings, err);
+    CHECK(st.share > 0.75f && st.share < 0.99f, "most of the picture is ground: %.3f", (double)st.share);
+    o.threads = 3;
+    int same = !b1u_ground(b, nb, N, &o, NULL, err, sizeof err);
+    for (int i = 0; i < N; i++) same = same && na[i] == nb[i] && na[i] == strlen(a[i]) && !memcmp(a[i], b[i], na[i]);
+    CHECK(same, "the same bytes on three threads");
+    for (int i = 0; i < N; i++) over[i] = svg_draw(a[i], W, H);
+    long still = 0, moved = 0, before = 0, off = 0, in = 0, disc = 0;
+    for (int i = 0; i < N; i++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int j = (i + 1) % N;
+                double u = (x + 0.5) / 4, v = (y + 0.5) / 4, d = hypot(u - AT[i][0], v - AT[i][1]), e = hypot(u - AT[j][0], v - AT[j][1]);
+                const uint8_t *p = svg_px(over[i], W, x, y), *q = svg_px(over[j], W, x, y), *r = svg_px(own[i], W, x, y);
+                if (d > 21 && e > 21) still++, moved += memcmp(p, q, 3) != 0, before += memcmp(r, svg_px(own[j], W, x, y), 3) != 0;
+                if (d < 13) in++, disc += memcmp(p, r, 3) != 0;
+                for (int c = 0; c < 3; c++) { /* as the drawing has it there, or right beside */
+                    int l = 255, m = 0;
+                    for (int g = y ? y - 1 : 0; g <= y + 1 && g < H; g++)
+                        for (int f = x ? x - 1 : 0; f <= x + 1 && f < W; f++) {
+                            int z = svg_px(own[i], W, f, g)[c];
+                            l = z < l ? z : l, m = z > m ? z : m;
+                        }
+                    if (p[c] < l - 25 || p[c] > m + 25) {
+                        off++;
+                        break;
+                    }
+                }
+            }
+    CHECK(still > 1000000 && moved < still / 1000 && before > still / 2, "what stands still is the same in all of them: %ld places of %ld differ, before it was %ld", moved, still, before);
+    CHECK(in > 50000 && !disc, "the disc is each drawing's own: %ld places of %ld differ", disc, in);
+    CHECK(off < 100 * N, "and each looks as it did: %ld places are far off", off);
+    int named = strstr(a[0], "<g id=\"ground\">") != NULL && strstr(a[0], "url(#g0)") != NULL;
+    for (const char *p = a[0]; (p = strstr(p, " id=\"g")) != NULL; p++) named &= !strncmp(p, " id=\"g0\"", 8) || !strncmp(p, " id=\"ground", 11);
+    CHECK(named, "the ground's names are not the drawing's");
+    /* what lies over a ground stays as it is */
+    for (int i = 0; i < N; i++) nb[i] = na[i];
+    rc = b1u_ground(b, nb, N, &o, &st, err, sizeof err), same = !rc && !st.laid;
+    for (int i = 0; i < N; i++) same = same && nb[i] == na[i] && !memcmp(a[i], b[i], na[i]);
+    CHECK(same, "done twice it is as done once");
+    /* two drawings do not tell what stands still; and what cannot be read is an error that changes nothing */
+    for (int i = 0; i < N; i++) free(b[i]), b[i] = strdup(was[i]), nb[i] = strlen(was[i]);
+    rc = b1u_ground(b, nb, 2, &o, &st, err, sizeof err);
+    CHECK(!rc && !st.laid && !strcmp(b[0], was[0]) && !strcmp(b[1], was[1]), "with two drawings nothing is done");
+    static const char *FILL[3] = {"#d03020", "#208040", "#3050c0"};
+    char *d[3], *e[3];
+    size_t nd[3];
+    for (int i = 0; i < 3; i++) {
+        char t[300];
+        snprintf(t, sizeof t, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"160\" height=\"100\"><rect width=\"160\" height=\"100\" fill=\"%s\"/>"
+                              "<circle cx=\"%d\" cy=\"50\" r=\"30\" fill=\"#%d%d%d\"/></svg>", FILL[i], 40 + 40 * i, i, 9 - i, 5 * (i == 1));
+        d[i] = strdup(t), e[i] = strdup(t), nd[i] = strlen(t);
+    }
+    rc = b1u_ground(d, nd, 3, &o, &st, err, sizeof err), same = !rc && !st.laid && st.share == 0;
+    for (int i = 0; i < 3; i++) same = same && nd[i] == strlen(e[i]) && !strcmp(d[i], e[i]), free(d[i]), free(e[i]);
+    CHECK(same, "nor with drawings that have nothing in common: %d, %.3f %s", st.laid, (double)st.share, err);
+    free(b[3]), b[3] = strdup("no drawing"), nb[3] = 10;
+    rc = b1u_ground(b, nb, N, &o, &st, err, sizeof err);
+    CHECK(rc && err[0] && !strcmp(b[0], was[0]) && !strcmp(b[3], "no drawing"), "one that cannot be read: %s", err);
+    for (int i = 0; i < N; i++) free(was[i]), free(a[i]), free(b[i]), free(own[i]), free(over[i]);
+}
+
 /* ---- a key drawing carried by the motion */
 
-/* four times as large as one sees it: a wall of two colours, and before it a disc in a black outline, 5 wide, with a bar on it */
-static uint8_t *cy_picture(int w, int h, double cx, double cy, double r) {
+/* four times as large as one sees it: a wall of two colours, or one of panes between bars 12 wide, and before it a disc in
+ * a black outline, 5 wide, with a bar on it */
+static uint8_t *cy_wall(int w, int h, double cx, double cy, double r, int panes) {
     uint8_t *px = malloc((size_t)w * h * 4);
-    static const double C[5][3] = {{240, 214, 150}, {170, 200, 226}, {214, 70, 60}, {20, 18, 24}, {250, 238, 224}};
+    static const double C[6][3] = {{240, 214, 150}, {170, 200, 226}, {214, 70, 60}, {20, 18, 24}, {250, 238, 224}, {132, 85, 49}};
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             uint8_t *p = px + 4 * ((size_t)y * w + x);
@@ -4196,8 +4383,11 @@ static uint8_t *cy_picture(int w, int h, double cx, double cy, double r) {
         for (int i = 0; i < 3; i++) c[i] += (C[k][i] - c[i]) * q; \
     } while (0)
             for (int i = 0; i < 3; i++) c[i] = C[0][i];
-            CY(1, x + 0.5 - 0.62 * w);
-            CY(3, 2 - fabs(x + 0.5 - 0.62 * w));
+            if (panes) CY(5, 6 - fmin(fabs(fmod(x + 0.5, 100) - 40), fabs(fmod(y + 0.5, 110) - 60)));
+            else {
+                CY(1, x + 0.5 - 0.62 * w);
+                CY(3, 2 - fabs(x + 0.5 - 0.62 * w));
+            }
             CY(3, 2.5 - d);
             CY(2, -2.5 - d);
             CY(4, fmin(0.4 * r - fabs(x + 0.5 - cx), 0.12 * r - fabs(y + 0.5 - cy - 0.4 * r)));
@@ -4206,6 +4396,32 @@ static uint8_t *cy_picture(int w, int h, double cx, double cy, double r) {
             p[3] = 255;
         }
     return px;
+}
+
+static uint8_t *cy_picture(int w, int h, double cx, double cy, double r) { return cy_wall(w, h, cx, cy, r, 0); }
+
+/* how many of the n drawings look as p does, at half the size, 255 for all of them */
+static void cy_seen(uint8_t *to, const uint8_t *p, uint8_t *const *d, int n, int w, int h) {
+    for (int y = 0; y < h / 2; y++)
+        for (int x = 0; x < w / 2; x++) {
+            size_t at = 4 * ((size_t)(2 * y) * w + 2 * x);
+            int m = 0;
+            for (int k = 0; k < n; k++) m += abs(d[k][at] - p[at]) < 12 && abs(d[k][at + 1] - p[at + 1]) < 12 && abs(d[k][at + 2] - p[at + 2]) < 12;
+            to[y * (w / 2) + x] = (uint8_t)(255 * m / n);
+        }
+}
+
+/* places of the wall that are not as they are in the wall alone, away from the disc */
+static int cy_bent(const uint8_t *px, const uint8_t *wall, int w, int h, double cx, double cy, double r) {
+    int n = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t at = 4 * ((size_t)y * w + x);
+            int most = 0;
+            for (int c = 0; c < 3; c++) most = abs(px[at + c] - wall[at + c]) > most ? abs(px[at + c] - wall[at + c]) : most;
+            n += most > 40 && hypot(x + 0.5 - cx, y + 0.5 - cy) > r + 6;
+        }
+    return n;
 }
 
 /* the disc in a picture: its middle, by its red; how far out its outline lies, 90 ways from there (least and most), and
@@ -4279,10 +4495,11 @@ static void test_carry(void) {
         CHECK(found && lo > r - 2.5 && hi < r + 2.5 && fabs(wide - w0) < 0.6, "round, in one whole line of its width: %.1f to %.1f from the middle, %.1f wide (%.1f)", lo, hi, wide, w0);
         CHECK(!ghosts, "and nothing shines through: %d places", ghosts);
         CHECK(ok && !memcmp(o, q, W * H * 4), "the same bytes on three threads");
+        CHECK(ok && !carry_wide(m, a, b, W, H, NULL, 0, t, q) && !memcmp(o, q, W * H * 4), "and asked for alone, with registers of another width");
         if (k != 0 && k != 4) continue;
         uint8_t dg[32];
         b1u_sha256_oneshot(o, W * H * 4, dg), b1u_hex(dg, 32, hx);
-        CHECK(ok && !strcmp(hx, k ? "3eddf6b72d3f6d8a4a47917a1b574a22af0091ad79a3bbc87f0e854a71105c95" : "03ce802c050536983ae0f4f0a2956457eaf26c0e76fda4f19dada6e89903a4c5"), "the bytes every build gives: %s", hx);
+        CHECK(ok && !strcmp(hx, k ? "ffb2b1d69f33884d34d2ff7744aa2e4a041576ec849d16115f187eb197c0ea20" : "3d455660f6acb5f2fce5859fc04f455ff5fdb62ffe2099f5064e934298647063"), "the bytes every build gives: %s", hx);
     }
     b1u_carry_end(c), b1u_carry_end(d);
     /* two keys that are the same */
@@ -4314,7 +4531,32 @@ static void test_carry(void) {
     for (const uint8_t *p = o; ok && p < o + W * H * 4; p += 4) red += p[0] > 200 && p[1] < 90, blue += p[0] < 135 && p[1] < 110 && p[2] > 160;
     CHECK(ok && blue > 3000 && red < 40, "what the frame cuts in one key is all of the other half-way: %d pixels of its colour, %d of the first's", blue, red);
     b1u_carry_end(c);
-    free(a), free(b), free(o), free(q);
+    free(a), free(b);
+    /* A wall of panes, with the disc going past its bars. Told what the other drawings of the shot have in common, the wall
+     * stands as it is, right up to the disc. */
+    a = cy_wall(W, H, 150, 190, r, 1), b = cy_wall(W, H, 236, 160, r, 1);
+    uint8_t *wall = cy_wall(W, H, -900, -900, r, 1), *more[5] = {NULL, cy_wall(W, H, 60, 60, r, 1), cy_wall(W, H, 420, 250, r, 1), cy_wall(W, H, 330, 110, r, 1), cy_wall(W, H, 70, 280, r, 1)}, *in[2] = {malloc(W * H / 4), malloc(W * H / 4)};
+    more[0] = b, cy_seen(in[0], a, more, 5, W, H), more[0] = a, cy_seen(in[1], b, more, 5, W, H);
+    int bent2[2] = {-1, -1};
+    for (int k = 0; k < 2; k++) {
+        c = b1u_carry_start(m, a, b, W, H, 2), d = k ? b1u_carry_start(m, a, b, W, H, 1) : NULL;
+        ok = c && (!k || (d && !b1u_carry_seen(c, in[0], in[1], 5) && !b1u_carry_seen(d, in[0], in[1], 5)));
+        for (int i = 0; i < 3 && ok; i++) {
+            float t = 0.25f * (float)(i + 1);
+            ok = !b1u_carry_at(c, t, o) && cy_disc(o, W, H, &cx, &cy, &lo, &hi, &wide);
+            int off = ok ? cy_bent(o, wall, W, H, cx, cy, r) : -1;
+            bent2[k] = off > bent2[k] ? off : bent2[k];
+            if (!k) continue;
+            CHECK(ok && !off, "at t = %.2f the wall stands as it is: %d places do not", t, off);
+            CHECK(ok && hypot(cx - 150 - 86 * t, cy - 190 + 30 * t) < 3 && lo > r - 2.5 && hi < r + 2.5 && fabs(wide - w0) < 0.6, "and the disc goes past it, round and whole: %.1f, %.1f, %.1f to %.1f from its middle", cx, cy, lo, hi);
+            CHECK(d && !b1u_carry_at(d, t, q) && !memcmp(o, q, W * H * 4), "the same bytes on one thread");
+            if (i == 0) CHECK(ok && !carry_wide(m, a, b, W, H, in, 5, t, q) && !memcmp(o, q, W * H * 4), "and asked for alone, with registers of another width");
+        }
+        b1u_carry_end(c), b1u_carry_end(d);
+    }
+    CHECK(bent2[0] > 0, "which it does not when that is not known: %d places", bent2[0]);
+    for (int k = 1; k < 5; k++) free(more[k]);
+    free(a), free(b), free(o), free(q), free(wall), free(in[0]), free(in[1]);
     b1u_flow_close(m);
 }
 
@@ -6908,9 +7150,10 @@ static void test_inbetween_carry(void) {
     size_t tn[3] = {la, lb, lc};
     for (int i = 0; i < 3; i++) snprintf(p[i], sizeof p[i], "%s/key%d.svg", dir, i + 1), b1u_write_file(p[i], text[i], tn[i]);
     b1u_ib_defaults(&o);
-    o.size = 480, o.on = 1, o.anticipation = 0.15f;
+    CHECK(o.ground == 1, "drawings are laid over the still ground unless it is said otherwise");
+    o.size = 480, o.on = 1, o.anticipation = 0.15f, o.ground = 0;
     ok = ok && !b1u_inbetween(keys, 3, &o, dir, &st, err, sizeof err);
-    CHECK(ok && st.drawings == 7 && st.carried == 4 && st.frames == 7, "three keys on ones: %d drawings, %d of them carried (%s)", st.drawings, st.carried, err);
+    CHECK(ok && st.drawings == 7 && st.carried == 4 && st.frames == 7 && !st.laid, "three keys on ones: %d drawings, %d of them carried (%s)", st.drawings, st.carried, err);
     double back = 0;
     for (int i = 0; i < 7 && ok; i++) {
         snprintf(q, sizeof q, "%s/ib_%05d.svg", dir, i);
@@ -6933,6 +7176,36 @@ static void test_inbetween_carry(void) {
         CHECK(t && strstr(t, "3 keys, 7 drawings on ones") && strstr(t, "0.1250 ib_00003.svg"), "and the list of frames");
         free(t);
     }
+    /* the same laid over what stands still in the keys: the wall is the same in all, the disc each drawing's own */
+    uint8_t *was[7] = {0}, *over[7] = {0};
+    for (int k = 0; k < 2 && ok; k++) {
+        o.ground = k;
+        if (k) ok = !b1u_inbetween(keys, 3, &o, dir, &st, err, sizeof err);
+        for (int i = 0; i < 7 && ok; i++) {
+            snprintf(q, sizeof q, "%s/ib_%05d.svg", dir, i);
+            t = ib_read(q, &len);
+            ok = t && (k == !strstr(t, "<g id=\"ground\">")) == 0 && ((k ? over : was)[i] = svg_draw(t, 480, 320)) != NULL;
+            free(t);
+        }
+    }
+    CHECK(ok && st.laid == 7 && st.ground > 0.6f, "over the ground: %d of the drawings, %.2f of the picture (%s)", st.laid, (double)st.ground, err);
+    long still = 0, moved = 0, before = 0, own = 0, gone = 0;
+    for (int i = 0; i < 7 && ok; i++)
+        for (int y = 0; y < 320; y++)
+            for (int x = 0; x < 480; x++) { /* the disc's way: from 38, 45 to 53, 36, 11 round, and a little back */
+                double u = (x + 0.5) / 4, v = (y + 0.5) / 4, s = ((u - 38) * 15 - (v - 45) * 9) / 306, to = hypot(u - 38 - 15 * s, v - 45 + 9 * s);
+                const uint8_t *p = svg_px(over[i], 480, x, y), *r = svg_px(was[i], 480, x, y);
+                if (to > 19 || s < -1.5 || s > 2.3) still++, moved += memcmp(p, svg_px(over[0], 480, x, y), 3) != 0, before += memcmp(r, svg_px(was[0], 480, x, y), 3) != 0;
+                else if (r[0] > 200 && r[1] < 90) { /* red all round, and red still */
+                    int red = 1;
+                    for (int g = y - 2; g <= y + 2; g++)
+                        for (int f = x - 2; f <= x + 2; f++) red &= svg_px(was[i], 480, f, g)[0] > 200 && svg_px(was[i], 480, f, g)[1] < 90;
+                    own += red, gone += red && (abs(p[0] - r[0]) > 40 || abs(p[1] - r[1]) > 40);
+                }
+            }
+    CHECK(ok && still > 400000 && !moved && before > 1000, "the wall is the same in all: %ld places of %ld differ, before it was %ld", moved, still, before);
+    CHECK(ok && own > 15000 && !gone, "and the disc is whole: %ld places of its red, %ld gone", own, gone);
+    for (int i = 0; i < 7; i++) free(was[i]), free(over[i]);
     rm_tree(dir);
     /* line art: by lines unless it is said otherwise */
     char *ka = ib_pendulum(0), *kb = ib_pendulum(12);
@@ -7238,6 +7511,9 @@ int main(int argc, char **argv) {
     RUN(test_enlarge);
     RUN(test_flow);
     RUN(test_cut);
+    RUN(test_rows_full);
+    RUN(test_ground_alike);
+    RUN(test_ground);
     RUN(test_carry);
     RUN(test_ntrace_ink);
     RUN(test_inbetween);

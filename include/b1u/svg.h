@@ -229,6 +229,8 @@ typedef struct {
     int threads;        /* carrying: 0 one per processor; the result is the same */
     int size;           /* carrying: how many pixels wide (or high) the keys are drawn for it, about; 0: 2656, which
                          * suits the network and the tracer; fewer are quicker and coarser */
+    int ground;         /* carrying, three keys or more: 1 (the default): what stands still in the keys is drawn once, and
+                         * every drawing, the keys too, is laid over it (b1u_ground, below); 0: each stands for itself */
 } b1u_ib_opts;
 
 typedef struct {
@@ -250,19 +252,45 @@ typedef struct {
     int links;
     int by_order;     /* gaps whose keys were paired by structure (the rest by ids or geometry) */
     int carried;      /* drawings made by carrying (no lines are paired for them) */
+    int laid;         /* drawings laid over the shot's still ground, and how much of the picture that is */
+    float ground;
     double ms;
 } b1u_ib_stats;
 
 void b1u_ib_defaults(b1u_ib_opts *o);
 
 /* the in-betweens of n keys (frames increasing): dir/ib_00000.svg ... one per drawing (the keys
- * copied as they are) and dir/frames.txt with the time of each. Returns 0 on success. */
+ * copied as they are, or laid over the ground) and dir/frames.txt with the time of each. Returns 0
+ * on success. */
 int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const char *dir, b1u_ib_stats *st, char *err, size_t errn);
 
 /* one in-between of two keys (SVG texts) at position u (0: the first key, 1: the second; outside
  * 0..1 the motion carries on): the SVG text (the caller frees), or NULL with err */
 char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, const b1u_ib_opts *o, float u, size_t *len,
                   b1u_ib_stats *st, char *err, size_t errn);
+
+/* ---- what stands still in a shot, drawn once (src/svg/ground.c). Each drawing of a shot is traced on
+ * its own, so a painted background comes out a little different every time, and shimmers. Here it is
+ * drawn once, from all the drawings of the shot, and each of them is laid over it as a cel is, cut out
+ * to where it does not look the same. */
+typedef struct {
+    int size;    /* how many pixels wide (or high) the ground is drawn to be traced, about; 0: 2656, which suits the tracer */
+    int threads; /* 0: one per processor; the result is the same */
+    int inked;   /* the drawings are the ink tracer's (1), or line art (0) */
+    const uint8_t *tell; /* which of the drawings tell what stands still: 1 for each that does. NULL: all of them */
+} b1u_ground_opts;
+
+typedef struct {
+    int drawings, laid; /* the drawings, and those that lie over the ground now */
+    float share;        /* how much of the picture is ground, the mean of all */
+    double ms;
+} b1u_ground_stats;
+
+void b1u_ground_defaults(b1u_ground_opts *o);
+/* svg: the n drawings of a shot in their order (SVG texts of one size, each from malloc), and their lengths. Each is
+ * replaced by the same drawing over the ground, but for those in which nothing of it is to be seen. With fewer than three
+ * that tell nothing is done. Returns 0, or -1 with err and the drawings as they were. */
+int b1u_ground(char **svg, size_t *len, int n, const b1u_ground_opts *o, b1u_ground_stats *st, char *err, size_t errn);
 
 #ifdef __cplusplus
 }

@@ -72,8 +72,9 @@ static void usage(void) {
             "  animate scene.b1v | a.svg [b.svg ...] | dir  [-o out.avi|.gif|.y4m|dir/prefix] [-d s] [--fps N] [--hold s] [--fade s]\n"
             "          [--push zoom] [--audio \"prompt\"]       vector scenes and traced clips to video (render/video take them too)\n"
             "  inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24] [--on 2] [--ease both|in|out|even] [--breakdown i]\n"
-            "          [--anticipate a] [--overshoot o] [--straight] [--png] [--video out.gif]\n"
+            "          [--chart 0.1,0.4,0.8] [--anticipate a] [--overshoot o] [--by auto|lines|carry] [--png] [--video out.gif]\n"
             "                                                     the drawings between key drawings: arcs, slow in and out\n"
+            "  ground  a.svg b.svg c.svg [...] -o dir             what stands still in a shot's drawings, drawn once under all of them\n"
             "  lexicon                                            list bound concepts\n"
             "  params  \"<prompt>\" [-o p.b1w]                    resolved named parameters (PAINT)\n"
             "  trace   \"<prompt>\" --pixel X,Y [-t s] [--limit N] [-o t.b1w]  one atom's execution, value by value\n"
@@ -1461,6 +1462,67 @@ static int int_list(const char *flag, const char *v, int *out, int max) {
     return n;
 }
 
+/* b1u ground a.svg b.svg ... -o dir: what stands still in a shot, drawn once, and each drawing laid over it */
+static int cmd_ground(int argc, char **argv) {
+    b1u_ground_opts o;
+    b1u_ground_defaults(&o);
+    const char *out = NULL, *ins[1024];
+    int n = 0, png = 0, rc = 1;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(a, "--threads") && i + 1 < argc) o.threads = (int)num("--threads", argv[++i], 0, 256);
+        else if (!strcmp(a, "--size") && i + 1 < argc) o.size = (int)num("--size", argv[++i], 0, 8192);
+        else if (!strcmp(a, "--lines")) o.inked = 0;
+        else if (!strcmp(a, "--png")) png = 1;
+        else if (a[0] == '-' && a[1]) {
+            fprintf(stderr, "b1u ground: unknown option %s\n", a);
+            return 2;
+        } else if (n < 1024) ins[n++] = a;
+    }
+    if (n < 3 || !out) {
+        fprintf(stderr, "b1u ground a.svg b.svg c.svg [...] -o dir [--lines] [--size 2656] [--threads n] [--png]\n"
+                        "  the drawings of one shot, in their order: what stands still in most of them is drawn once, and each is laid over it,\n"
+                        "  cut out to where it differs; --lines: they are line art; dir/ gets a drawing of the same name for each\n");
+        return 2;
+    }
+    if (b1u_mkdirs(out)) {
+        fprintf(stderr, "b1u: cannot create %s\n", out);
+        return 1;
+    }
+    char *t[1024] = {0}, err[1024];
+    size_t len[1024];
+    for (int i = 0; i < n; i++)
+        if (!(t[i] = (char *)b1u_read_file(ins[i], &len[i]))) {
+            fprintf(stderr, "b1u: cannot read %s\n", ins[i]);
+            goto done;
+        }
+    b1u_ground_stats st;
+    if (b1u_ground(t, len, n, &o, &st, err, sizeof err)) {
+        fprintf(stderr, "b1u: %s\n", err);
+        goto done;
+    }
+    for (int i = 0; i < n; i++) {
+        const char *name = strrchr(ins[i], '/');
+        char p[4096];
+        snprintf(p, sizeof p, "%s/%s", out, name ? name + 1 : ins[i]);
+        if (b1u_write_file(p, t[i], len[i])) {
+            fprintf(stderr, "b1u: cannot write %s\n", p);
+            goto done;
+        }
+        if (png) {
+            char pp[4200];
+            snprintf(pp, sizeof pp, "%.*s.png", (int)(strlen(p) - (ends_with_ci(p, ".svg") ? 4 : 0)), p);
+            if (svg_preview(p, pp)) goto done;
+        }
+    }
+    printf("ground: %d of %d drawings laid over it, %.0f%% of the picture is ground, %.1f s -> %s\n", st.laid, st.drawings, 100 * (double)st.share, st.ms / 1000, out);
+    rc = 0;
+done:
+    for (int i = 0; i < n; i++) free(t[i]);
+    return rc;
+}
+
 /* b1u inbetween key.svg|key.png key.svg|key.png [...] -o dir: the drawings between key drawings
  * (docs/VECTOR.md, "In-betweens") */
 static int cmd_inbetween(int argc, char **argv) {
@@ -1514,6 +1576,7 @@ static int cmd_inbetween(int argc, char **argv) {
             }
         } else if (!strcmp(a, "--threads") && i + 1 < argc) o.threads = (int)num("--threads", argv[++i], 0, 256);
         else if (!strcmp(a, "--size") && i + 1 < argc) o.size = (int)num("--size", argv[++i], 0, 8192);
+        else if (!strcmp(a, "--no-ground")) o.ground = 0;
         else if (!strcmp(a, "--straight")) o.arcs = 0;
         else if (!strcmp(a, "--tolerance") && i + 1 < argc) o.tolerance = num("--tolerance", argv[++i], 0.01f, 10);
         else if (!strcmp(a, "--mode") && i + 1 < argc) {
@@ -1532,13 +1595,15 @@ static int cmd_inbetween(int argc, char **argv) {
     if (nin < 2 || !out) {
         fprintf(stderr, "b1u inbetween key.svg|.png key.svg|.png [...] -o dir [--at 0,12,24 | --every 12] [--on 1|2|3] [--fps 24]\n"
                         "              [--ease both|in|out|even] [--ease-power 2] [--breakdown 2] [--chart 0.2,0.5,0.8] [--anticipate 0.15]\n"
-                        "              [--overshoot 0.1] [--by auto|lines|carry] [--size 2656] [--threads n] [--match auto|order|shape] [--straight] [--tolerance 0.1]\n"
+                        "              [--overshoot 0.1] [--by auto|lines|carry] [--size 2656] [--threads n] [--no-ground] [--match auto|order|shape] [--straight]\n"
+                        "              [--tolerance 0.1]\n"
                         "              [--mode line|ink|color|auto]\n"
                         "              [--png] [--video out.gif|.avi|.y4m]\n"
                         "  keys are SVGs, or pictures traced natively first (as line art; --mode ink for inked and painted ones, with their colours);\n"
                         "  --by carry: each drawing is the nearer key moved whole, the way a trained network finds, and traced again;\n"
                         "  --by lines: the keys' lines are paired and moved; auto carries inked keys and takes the lines of others;\n"
                         "  --size: how large carried keys are drawn (pixels; half is a quick draft); --match, --straight, --tolerance: lines only;\n"
+                        "  what stands still in three carried keys or more is drawn once, and all drawings are laid over it; --no-ground: each stands for itself;\n"
                         "  --at puts key i on frame at[i], else every --every frames;\n"
                         "  --chart: the timing chart, where each drawing lies between its keys (0 to 1), one list for each gap (0.1,0.4,0.8:0.5:...);\n"
                         "  a gap with an empty list goes by --ease;\n"
@@ -1612,7 +1677,11 @@ static int cmd_inbetween(int argc, char **argv) {
     }
     static const char *ON[4] = {"", "ones", "twos", "threes"};
     fprintf(stderr, "  %d keys -> %d drawings on %s over %d frames at %g fps: ", nin, st.drawings, o.on <= 3 ? ON[o.on] : "longer holds", st.frames, (double)o.fps);
-    if (st.carried) fprintf(stderr, "%d of them the nearer key carried and traced again; %.1f ms\n", st.carried, st.ms);
+    if (st.carried) {
+        fprintf(stderr, "%d of them the nearer key carried and traced again; ", st.carried);
+        if (st.laid) fprintf(stderr, "%d laid over what stands still (%.0f%% of the picture), drawn once; ", st.laid, 100 * (double)st.ground);
+        fprintf(stderr, "%.1f ms\n", st.ms);
+    }
     else
         fprintf(stderr, "%d lines paired, %d only in the later key, %d only in the earlier; %s; %.1f ms\n", st.paired, st.appearing, st.vanishing,
                 o.arcs ? "on arcs" : "straight", st.ms);
@@ -1737,6 +1806,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "dataset")) return cmd_dataset(argc, argv);
     if (!strcmp(cmd, "svg")) return cmd_svg(argc - 2, argv + 2);
     if (!strcmp(cmd, "vectorize")) return cmd_vectorize(argc - 2, argv + 2);
+    if (!strcmp(cmd, "ground")) return cmd_ground(argc - 2, argv + 2);
     if (!strcmp(cmd, "enlarge")) return cmd_enlarge(argc - 2, argv + 2);
     if (!strcmp(cmd, "animate")) return cmd_animate(argc - 2, argv + 2, 0);
     if (!strcmp(cmd, "inbetween")) return cmd_inbetween(argc - 2, argv + 2);

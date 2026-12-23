@@ -15702,6 +15702,7 @@ void b1u_ib_defaults(b1u_ib_opts *o) {
     o->match = B1U_IB_MATCH_AUTO;
     o->arcs = 1;
     o->tolerance = 0.1f;
+    o->ground = 1;
 }
 
 static void stats_add(b1u_ib_stats *st, const gap *g) {
@@ -15768,7 +15769,7 @@ char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, co
     if (way) {
         char more[256];
         carried f = {.u = u, .note = more};
-        if (way > 0) carried_note(net, more, sizeof more, note), way = carried_go(net, svg_a, na, svg_b, nb, A.kind != NULL, o->size, &f, 1, o->threads, err, errn);
+        if (way > 0) carried_note(net, more, sizeof more, note), way = carried_go(net, svg_a, na, svg_b, nb, A.kind != NULL, o->size, NULL, 0, &f, 1, o->threads, err, errn);
         b1u_flow_close(net);
         drawing_free(&A), drawing_free(&B);
         if (way) return NULL;
@@ -15789,23 +15790,52 @@ char *b1u_ib_pair(const char *svg_a, size_t na, const char *svg_b, size_t nb, co
     return out;
 }
 
-/* the drawings written so far: their frames */
+/* the drawings written so far: their frames, and when they are to be laid over a ground themselves, and which are keys */
 typedef struct {
-    int *f, n, cap;
+    int *f, n, cap, keep, tcap, lcap, kcap;
+    char **text;
+    size_t *len;
+    uint8_t *key;
 } shelf;
 
-/* the drawing at frame f, into its file. 0, or -1 with err. */
-static int put_drawing(shelf *s, const char *dir, int f, const char *text, size_t n, char *err, size_t errn) {
+static int put_file(const char *dir, int f, const char *text, size_t n, char *err, size_t errn) {
     char path[4096];
     snprintf(path, sizeof path, "%s/ib_%05d.svg", dir, f);
-    if (!text || b1u_write_file(path, text, n)) {
-        snprintf(err, errn, "cannot write %s", path);
-        return -1;
-    }
+    if (text && !b1u_write_file(path, text, n)) return 0;
+    snprintf(err, errn, "cannot write %s", path);
+    return -1;
+}
+
+/* the drawing at frame f, into its file. 0, or -1 with err. */
+static int put_drawing(shelf *s, const char *dir, int f, const char *text, size_t n, int key, char *err, size_t errn) {
+    if (put_file(dir, f, text, n, err, errn)) return -1;
     int *nf = xgrow(s->f, &s->cap, s->n + 1, sizeof(int));
     if (!nf) return -1;
     s->f = nf;
+    if (s->keep) {
+        char **nt = xgrow(s->text, &s->tcap, s->n + 1, sizeof *nt);
+        if (nt) s->text = nt;
+        size_t *nl = xgrow(s->len, &s->lcap, s->n + 1, sizeof *nl);
+        if (nl) s->len = nl;
+        uint8_t *nk = xgrow(s->key, &s->kcap, s->n + 1, sizeof *nk);
+        if (nk) s->key = nk;
+        char *t = nt && nl && nk ? malloc(n + 1) : NULL;
+        if (!t) return -1;
+        memcpy(t, text, n), t[n] = 0;
+        s->text[s->n] = t, s->len[s->n] = n, s->key[s->n] = (uint8_t)key;
+    }
     s->f[s->n++] = f;
+    return 0;
+}
+
+/* what stands still in the keys drawn once, and all the drawings laid over it */
+static int lay_all(shelf *s, const char *dir, const b1u_ib_opts *o, int inked, b1u_ib_stats *st, char *err, size_t errn) {
+    b1u_ground_opts go = {.size = o->size, .threads = o->threads, .inked = inked, .tell = s->key};
+    b1u_ground_stats gs;
+    if (b1u_ground(s->text, s->len, s->n, &go, &gs, err, errn)) return -1;
+    for (int i = 0; i < s->n && gs.laid; i++)
+        if (put_file(dir, s->f[i], s->text[i], s->len[i], err, errn)) return -1;
+    if (st) st->laid = gs.laid, st->ground = gs.share;
     return 0;
 }
 
@@ -15854,6 +15884,9 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     pt *K = calloc((size_t)n, sizeof(pt));
     shelf out = {0};
     b1u_flow_net *net = NULL;
+    carried_shot shot = {0};
+    const char **text = NULL;
+    size_t *textn = NULL;
     int rc = -1;
     if (!D || !K) goto done;
     for (int i = 0; i < n; i++) {
@@ -15878,9 +15911,14 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
     for (int i = 0; i < n; i++) K[i] = D[i].ink;
     double tiny = 0.002 * D[0].diag;
     if (to_carry(o, &D[0], &net, err, errn) < 0) goto done;
+    if (net && (text = calloc((size_t)n, sizeof *text)) && (textn = calloc((size_t)n, sizeof *textn))) {
+        for (int i = 0; i < n; i++) text[i] = D[i].text, textn[i] = D[i].textn;
+        carried_shot_open(&shot, text, textn, n, D[0].kind != NULL, o->size);
+    }
+    out.keep = net && o->ground && n >= 3;
     for (int k = 0; k + 1 < n; k++) {
         int f0 = keys[k].frame, f1 = keys[k + 1].frame;
-        if (put_drawing(&out, dir, f0, D[k].text, D[k].textn, err, errn)) goto done;
+        if (put_drawing(&out, dir, f0, D[k].text, D[k].textn, 1, err, errn)) goto done;
         if (f0 + on >= f1) continue;
         if (net) {
             enum { NOTE = 256 };
@@ -15895,9 +15933,9 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
                 carried_note(net, note + (size_t)i * NOTE, NOTE, what);
                 c[i].u = (float)u, c[i].note = note + (size_t)i * NOTE;
             }
-            bad = !c || !note || carried_go(net, D[k].text, D[k].textn, D[k + 1].text, D[k + 1].textn, D[k].kind != NULL, o->size, c, m, o->threads, err, errn);
+            bad = !c || !note || carried_go(net, D[k].text, D[k].textn, D[k + 1].text, D[k + 1].textn, D[k].kind != NULL, o->size, &shot, k, c, m, o->threads, err, errn);
             for (int i = 0; c && i < m; i++) {
-                if (!bad) bad = put_drawing(&out, dir, f0 + (i + 1) * on, c[i].svg, c[i].len, err, errn);
+                if (!bad) bad = put_drawing(&out, dir, f0 + (i + 1) * on, c[i].svg, c[i].len, 0, err, errn);
                 free(c[i].svg);
             }
             free(c), free(note);
@@ -15928,7 +15966,7 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
                      (int)floor(u * 100 + 0.5), k + 1, k + 2);
             size_t len = 0;
             char *svg = gap_frame(&g, u, o->arcs, shift, tol, note, &len);
-            int bad = put_drawing(&out, dir, f, svg, len, err, errn);
+            int bad = put_drawing(&out, dir, f, svg, len, 0, err, errn);
             free(svg);
             if (bad) {
                 gap_free(&g);
@@ -15937,7 +15975,8 @@ int b1u_inbetween(const b1u_ib_key *keys, int n, const b1u_ib_opts *o, const cha
         }
         gap_free(&g);
     }
-    if (put_drawing(&out, dir, keys[n - 1].frame, D[n - 1].text, D[n - 1].textn, err, errn)) goto done;
+    if (put_drawing(&out, dir, keys[n - 1].frame, D[n - 1].text, D[n - 1].textn, 1, err, errn)) goto done;
+    if (out.keep && lay_all(&out, dir, o, D[0].kind != NULL, st, err, errn)) goto done;
     {
         char mp[4096];
         snprintf(mp, sizeof mp, "%s/frames.txt", dir);
@@ -15964,7 +16003,9 @@ done:
     if (rc && err && errn && !err[0]) snprintf(err, errn, "out of memory");
     for (int i = 0; D && i < n; i++) drawing_free(&D[i]);
     b1u_flow_close(net);
-    free(D), free(K), free(out.f);
+    carried_shot_close(&shot);
+    for (int i = 0; i < out.n && out.keep; i++) free(out.text[i]);
+    free(D), free(K), free(out.f), free(out.text), free(out.len), free(out.key), free(text), free(textn);
     if (st) st->ms = b1u_now_ms() - t0;
     return rc;
 }
