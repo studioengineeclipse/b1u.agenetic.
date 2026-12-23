@@ -9697,6 +9697,17 @@ typedef struct {
     double *aw;
 } tring;
 
+/* the lines a key has, as points: every sample of each, its track (or its rail) and number */
+typedef struct {
+    pt *p;
+    int *k, *i, n;
+    grid g;
+} linepts;
+
+static void linepts_free(linepts *L) {
+    free(L->p), free(L->k), free(L->i), grid_free(&L->g);
+}
+
 /* a line of a key in ink as that key draws it, and the tracks it goes with (strands_build) */
 typedef struct {
     int shape, n, closed;
@@ -9705,10 +9716,16 @@ typedef struct {
     int *tk, *tj;         /* the track each goes with (-1: none) and the segment of it (from sample tj), */
     double *tu, *ta, *tn; /* how far along that, and where the point is from there, along and across the line */
     double oc[4];         /* its colour in the other key */
-    unsigned char bl;     /* on what lies behind */
+    unsigned char *how;   /* what each point goes with (GO_...) */
+    int *anc;             /* those that go with their part: the anchors round it they ride on (gap.held), and their weights */
+    double *aw;
+    unsigned char bl;     /* some of it is on what lies behind */
     unsigned char *up;    /* then, where it is the outline of something in front (NULL: nowhere): drawn over that */
     pt *at;               /* where its points are in the drawing (strands_at) */
 } strand;
+
+/* what a point of a line of a key goes with: the track that carries it; what lies behind; the others round the part it is on */
+enum { GO_TRACK, GO_BEHIND, GO_PART };
 
 /* a line of a key in ink that its colours keep to: one it draws, or the outline of one of its solids */
 typedef struct {
@@ -9782,6 +9799,7 @@ typedef struct {
     int nrail[2];
     motion held[2];
     int *hside[2];
+    linepts lp[2]; /* and their points */
     unsigned char *tvis; /* a drawing's: per sample of the tracks, whether a lid leaves it */
     pt *rmiss;     /* scratch for the solids' places */
     unsigned char *ron;
@@ -9791,7 +9809,7 @@ typedef struct {
 } gap;
 
 static void strand_free(strand *z) {
-    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->up), free(z->at);
+    free(z->p), free(z->w), free(z->tk), free(z->tj), free(z->tu), free(z->ta), free(z->tn), free(z->up), free(z->at), free(z->how), free(z->anc), free(z->aw);
 }
 
 static void gap_free(gap *g) {
@@ -9818,6 +9836,7 @@ static void gap_free(gap *g) {
     }
     solids_free(&g->so), free(g->rmiss), free(g->ron);
     free(g->skq), free(g->skw), free(g->bl);
+    linepts_free(&g->lp[0]), linepts_free(&g->lp[1]);
     memset(g, 0, sizeof *g);
 }
 
@@ -11560,17 +11579,6 @@ static int line_widths(gap *g) {
     return 0;
 }
 
-/* the lines a key has, as points: every sample of each, its track (or its rail) and number */
-typedef struct {
-    pt *p;
-    int *k, *i, n;
-    grid g;
-} linepts;
-
-static void linepts_free(linepts *L) {
-    free(L->p), free(L->k), free(L->i), grid_free(&L->g);
-}
-
 static int linepts_build(const gap *g, int key, linepts *L) {
     int tot = 0;
     memset(L, 0, sizeof *L);
@@ -11637,12 +11645,12 @@ static int rails_build(gap *g, int key, linepts *L) {
     return grid_build(&L->g, L->p, L->n, 4 * g->step);
 }
 
-/* where the points of one are in the drawing at hand (NULL: it has no place there), and whether it is on what lies behind */
+/* where the points of one are in the drawing at hand (NULL: it has no place there), and whether point j is on what lies behind */
 static const pt *rail_at(const gap *g, int key, const rail *r) {
     return r->st >= 0 ? g->st[key][r->st].at : g->drawn[r->rim] ? g->pos + g->pos0[r->rim] : NULL;
 }
 
-static int rail_behind(const gap *g, int key, const rail *r) { return r->st >= 0 ? g->st[key][r->st].bl : g->bl && g->bl[r->rim]; }
+static int rail_behind(const gap *g, int key, const rail *r, int j) { return r->st >= 0 ? g->st[key][r->st].how[j] == GO_BEHIND : g->bl && g->bl[r->rim]; }
 
 /* the anchors to where the lines are in the drawing at hand */
 static void rails_place(gap *g, int key) {
@@ -11983,6 +11991,49 @@ static int sample_in(const track *t, int i, int key) {
     return !key || ((t->closed || (i >= t->h0 && i <= t->t0)) && !(t->sk && t->sk[i] < 0));
 }
 
+/* what a point of a line that both keys have there moves by from this key to the other. 0 where they do not */
+static int strand_goes(const gap *g, const strand *z, int key, int i, pt *d) {
+    const int k = z->tk[i], j = z->tj[i];
+    if (k < 0) return 0;
+    const track *t = &g->tv.t[k];
+    const int j1 = (j + 1) % t->n;
+    if (t->kind != TK_PAIR || !sample_in(t, j, 1) || !sample_in(t, j1, 1)) return 0;
+    const pt *q = key ? t->pb : t->pa, *o = key ? t->pa : t->pb;
+    *d = psub(plerp(o[j], o[j1], z->tu[i]), plerp(q[j], q[j1], z->tu[i]));
+    return 1;
+}
+
+/* How near one of the other key's lines that is like a line of this key comes to it, that being at q there and running t: 1 on it, 0
+ * where there is none within two sample spacings. One like it runs the same way and has the same on both sides (c, known) */
+static float line_there(const gap *g, int other, pt q, pt t, const float *c, const unsigned char *known) {
+    const linepts *L = &g->lp[other];
+    const grid *G = &L->g;
+    const double r = 2 * g->step;
+    float best = 0;
+    if (!L->n) return 0;
+    for (int y = grid_cell(G, q.y - r, G->y0, G->gh); y <= grid_cell(G, q.y + r, G->y0, G->gh); y++)
+        for (int x = grid_cell(G, q.x - r, G->x0, G->gw); x <= grid_cell(G, q.x + r, G->x0, G->gw); x++)
+            for (int e = G->start[y * G->gw + x]; e < G->start[y * G->gw + x + 1]; e++) {
+                int j = G->idx[e], like = 1;
+                const rail *l = &g->rails[other][L->k[j]];
+                if (l->st < 0) continue;
+                pt v = psub(q, L->p[j]), w = track_way(l->p, l->n, l->closed, L->i[j]);
+                double along = pdot(w, t);
+                float n = close_by(pcross(w, v), r), d[6];
+                unsigned char k[2];
+                if (n <= best || fabs(along) < 0.85 || fabs(pdot(w, v)) > g->step) continue;
+                ground_sides(&g->gr[other], g->st[other][l->st].shape, L->p[j], w, d, k);
+                for (int s = 0; s < 2 && like; s++) {
+                    int o = along > 0 ? s : !s;
+                    float f = 0;
+                    for (int z = 0; z < 3; z++) f += (c[3 * s + z] - d[3 * o + z]) * (c[3 * s + z] - d[3 * o + z]);
+                    like = known[s] == k[o] && (k[o] != 1 || f <= 2.25f * FEW_R * FEW_R);
+                }
+                if (like) best = n;
+            }
+    return best;
+}
+
 /* ev: how near each move takes each of the edges E of the key's colour areas */
 static int regions_build(const gap *g, int key, const edgepts *E, const float *ev, double pal[FEW][3], int np, regions *R) {
     const ground *G = &g->gr[key], *O = &g->gr[!key];
@@ -11991,16 +12042,23 @@ static int regions_build(const gap *g, int key, const edgepts *E, const float *e
     const double r = 2 * g->step;
     simil to[JT_PANS];
     for (int z = 0; z < nl; z++) to[z] = key ? sim_back(&g->ly.s[z]) : g->ly.s[z];
-    for (int k = 0; k < g->nline; k++) {
-        const track *t = &g->tv.t[k];
-        const pt *q = key ? t->pb : t->pa;
-        for (int i = 0; i < t->n; i++) {
-            if (!sample_in(t, i, key)) continue;
-            int both = t->kind == TK_PAIR && sample_in(t, i, 1);
-            border *b = border_add(R, pp, q[i], track_way(q, t->n, t->closed, i), t->wd ? t->wd[2 * i + key] : 0, both ? AT_LINE : AT_ALONE);
+    for (int si = 0; si < g->nst[key]; si++) {
+        const strand *q = &g->st[key][si];
+        for (int i = 0; i < q->n; i++) {
+            pt w = track_way(q->p, q->n, q->closed, i), d = P(0, 0);
+            const int both = strand_goes(g, q, key, i, &d);
+            float c[6];
+            unsigned char known[2];
+            border *b = border_add(R, pp, q->p[i], w, q->w[2 * i], both ? AT_LINE : AT_ALONE);
             if (!b) return -1;
-            pt w = both ? track_way(t->pb, t->n, t->closed, i) : P(0, 0);
-            for (int z = 0; z < nl && both; z++) b->e[z] = close_by(pcross(w, psub(sim_apply(&g->ly.s[z], t->pa[i]), t->pb[i])), r);
+            ground_sides(G, g->st[key][si].shape, q->p[i], w, c, known);
+            for (int z = 0; z < nl; z++) { /* where its other key's line was taken for the one beside it, or for none, what is there tells */
+                double m = sqrt(to[z].lr * to[z].lr + to[z].li * to[z].li);
+                pt go = psub(sim_apply(&to[z], q->p[i]), q->p[i]), t = prot(w, to[z].lr / m, to[z].li / m);
+                if (both) b->e[z] = close_by(pcross(t, psub(go, d)), r);
+                if (!both || pd2(go, d) < 2.25 * g->h * g->h) b->e[z] = fmaxf(b->e[z], line_there(g, !key, padd(q->p[i], go), t, c, known));
+                if (b->e[z] >= 0.5f) b->is = AT_LINE;
+            }
         }
     }
     for (int k = 0; k < E->n; k++) {
@@ -12480,7 +12538,7 @@ static void skin_place(gap *g, skin *z, int key, pt *q, pt *miss, unsigned char 
     for (int i = 0; i < z->n; i++) {
         const rail *r = z->tk[i] >= 0 ? &g->rails[key][z->tk[i]] : NULL;
         const pt *at = r ? rail_at(g, key, r) : NULL;
-        int line = at && (z->ly[i] < 0 || rail_behind(g, key, r));
+        int line = at && (z->ly[i] < 0 || rail_behind(g, key, r, z->tj[i]));
         q[i] = ride(H, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K, H->va, z->p[i], H->x);
         on[i] = line || z->ly[i] >= 0;
         if (!on[i]) continue;
@@ -12801,8 +12859,8 @@ static int strands_build(gap *g, int key) {
         size_t N = (size_t)n + 1;
         g->nst[key]++, z->shape = s, z->n = n, z->closed = c;
         z->p = malloc(sizeof(pt) * N), z->w = malloc(sizeof(double) * 2 * N), z->tk = malloc(sizeof(int) * N), z->tj = malloc(sizeof(int) * N);
-        z->tu = malloc(sizeof(double) * N), z->ta = malloc(sizeof(double) * N), z->tn = malloc(sizeof(double) * N);
-        if (!z->p || !z->w || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn) goto done;
+        z->tu = malloc(sizeof(double) * N), z->ta = malloc(sizeof(double) * N), z->tn = malloc(sizeof(double) * N), z->how = calloc(N, 1);
+        if (!z->p || !z->w || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->how) goto done;
         double a = 0;
         for (int i = 0; i < n; i++) { /* evenly along it */
             double want = l->len * i / (c ? n : n - 1), sl = plen(psub(l->p[j + 1], l->p[j])), f = l->len > 0 ? want / l->len * (sh->nwidth - 1) : 0;
@@ -12832,10 +12890,14 @@ done:
     return rc;
 }
 
-/* which of a key's lines are on what lies behind: those whose tracks are, for the most part; and one that lies there in its key and
- * has the ink for it, whatever it was taken for in the other */
+/* which points of a key's lines are on what lies behind: all those of a line whose tracks are, for the most part, and of one that
+ * lies there in its key and has the ink for it, whatever it was taken for in the other. And of the others, those stretches
+ * with what lies behind on both sides that go with it, or that the key alone has: a line is drawn from the edge of an arm on
+ * down the edge of the door behind it */
 static int strands_behind(gap *g, int key) {
     const drawing *d = key ? g->B : g->A;
+    const simil *T = &g->ly.s[g->back - 1], back = sim_back(T);
+    const int few = 6;
     for (int si = 0; si < g->nst[key]; si++) {
         strand *z = &g->st[key][si];
         const b1u_svg_shape *sh = &d->sh[z->shape];
@@ -12845,20 +12907,278 @@ static int strands_behind(gap *g, int key) {
         inklook l;
         for (int i = 0; i < n; i++)
             if (z->tk[i] >= 0) m++, on += g->bl[z->tk[i]];
-        z->bl = 2 * on > m;
+        z->bl = 2 * on > m, m = 0;
         if (!z->bl) {
-            for (int i = 0; i < n; i++) there += sides_behind(g, key, z->p[i], track_way(z->p, n, z->closed, i), z->w[2 * i]), wide += z->w[2 * i];
+            for (int i = 0; i < n; i++)
+                z->how[i] = sides_behind(g, key, z->p[i], track_way(z->p, n, z->closed, i), z->w[2 * i]) ? GO_BEHIND : GO_TRACK, there += z->how[i] == GO_BEHIND, wide += z->w[2 * i];
             ink_of(sh->stroke_rgba, wide / n, 0, &l);
-            if (4 * there >= 3 * n && ink_behind(g, g->ink, &l)) {
+            const int inked = ink_behind(g, g->ink, &l);
+            if (4 * there >= 3 * n && inked) {
                 z->bl = 1;
                 for (int i = 0; i < n; i++)
                     if (z->tk[i] >= 0 && !g->bl[z->tk[i]]) z->w[2 * i + 1] = z->w[2 * i];
                 for (int k = 0; k < 4; k++) z->oc[k] = sh->stroke_rgba[k];
             }
+            for (int i = 0; i < n && !z->bl; i++) {
+                const simil *to = key ? &back : T;
+                const double x = sqrt(to->lr * to->lr + to->li * to->li);
+                float c[6];
+                unsigned char known[2];
+                if (z->how[i] != GO_BEHIND || (z->tk[i] >= 0 && g->bl[z->tk[i]])) continue;
+                pt v, q = sim_apply(to, z->p[i]), w = track_way(z->p, n, z->closed, i);
+                ground_sides(&g->gr[key], z->shape, z->p[i], w, c, known);
+                if (line_there(g, !key, q, prot(w, to->lr / x, to->li / x), c, known) >= 0.5f) continue;
+                if (strand_goes(g, z, key, i, &v) ? pd2(psub(q, z->p[i]), v) > 4 * g->step * g->step : !inked) z->how[i] = GO_TRACK;
+            }
+            for (int pass = 0; pass < 2 && !z->bl; pass++) /* (a gap of a few points is none, nor is a stretch of so few) */
+                for (int i = 0, e; i < n; i = e) {
+                    for (e = i + 1; e < n && z->how[e] == z->how[i]; e++) {}
+                    int is = z->how[i] == (pass ? GO_BEHIND : GO_TRACK) && e - i < (pass ? few : few / 2) && (pass || (i > 0 && e < n));
+                    for (int j = i; j < e && is; j++) z->how[j] = pass ? GO_TRACK : GO_BEHIND;
+                }
         }
+        for (int i = 0; i < n; i++) z->how[i] = z->bl & 1 ? GO_BEHIND : z->how[i], m |= z->how[i] == GO_BEHIND;
+        z->bl = m != 0;
         if (z->bl && strand_up(g, z, key)) return -1;
     }
     return 0;
+}
+
+/* the anchors nearest p of n of them (of; those that are sure), as near_anchors weighs them. Returns how many */
+static int anchors_among(const motion *H, const int *of, int n, const unsigned char *sure, pt p, int *an, double *aw) {
+    int ki[IB_K + 1], m = 0;
+    double kd[IB_K + 1];
+    for (int k = 0; k < n; k++) {
+        double d = pd2(H->va[of[k]], p);
+        int c = m;
+        if (sure && !sure[of[k]]) continue;
+        for (int j = 0; j < m; j++)
+            if (ki[j] == of[k]) c = -1;
+        if (c < 0) continue;
+        if (m == IB_K + 1) {
+            if (d >= kd[m - 1]) continue;
+            c = --m;
+        }
+        for (; c > 0 && kd[c - 1] > d; c--) ki[c] = ki[c - 1], kd[c] = kd[c - 1];
+        ki[c] = of[k], kd[c] = d, m++;
+    }
+    const double e2 = H->h * H->h, cut = m == IB_K + 1 ? ib_exp(-(kd[IB_K] - kd[0]) / (2 * e2)) : 0;
+    for (int j = 0; j < IB_K; j++) an[j] = j < m ? ki[j] : 0, aw[j] = j < m ? fmax(ib_exp(-(kd[j] - kd[0]) / (2 * e2)) - cut, 0) : 0;
+    return m;
+}
+
+/* A painted part moves as one: an arm that comes in, a shoe lifted. A stretch of a line on it that is taken to somewhere else (the
+ * edge of the arm, onto the edge of a door that runs where it is now) is taken wrongly, and what the key alone has there
+ * goes with the part it is on, not with what is beside it. Each stretch one track takes from key to key votes, with a point in
+ * four, for where the parts on its two sides go (those that do not lie behind). Two votes agree when they are no
+ * further apart than a line spacing and half the way between them, across the line of either (how far along it a line has
+ * slid says little: a quarter), and the nearer the more they count; those that most of the others round the part do not
+ * agree with count for less, and so on round till it is settled. */
+typedef struct {
+    pt p, d, t;           /* where it is, where it says that goes, and the way its line runs there */
+    int run, st, i, s[2]; /* its stretch; its line and point; the parts on its sides, or -1 */
+} vote;
+
+static double vote_off(pt e, pt t) {
+    double a = pcross(t, e), b = 0.25 * pdot(t, e);
+    return a * a + b * b;
+}
+
+/* how much of what the others on part s say of where vote v is agrees with it (all: how much they are); at, of: each part's */
+static double vote_agrees(const vote *v, const vote *V, const int *at, const int *of, int s, const double *ok, double h, double *all) {
+    double num = 0, den = 0;
+    for (int k = at[s]; k < at[s + 1]; k++) {
+        const vote *o = &V[of[k]];
+        double d2 = pd2(v->p, o->p), w = ok[o->run] / (1 + d2 / (16 * h * h)), lim = h + 0.5 * sqrt(d2);
+        den += w;
+        pt e = psub(v->d, o->d);
+        if (fmin(vote_off(e, v->t), vote_off(e, o->t)) <= lim * lim) num += w;
+    }
+    *all = den;
+    return den > 0 ? num / den : 0;
+}
+
+/* the way the others on part s have it go at p, near that */
+static simil votes_move(const vote *V, const int *at, const int *of, int s, int run, const double *ok, double h, pt p, pt *a, double *w, double *all) {
+    int n = 0, most = at[s + 1] - at[s];
+    *all = 0;
+    for (int k = at[s]; k < at[s + 1]; k++) {
+        const vote *o = &V[of[k]];
+        double x = 1 + pd2(p, o->p) / (16 * h * h), y = ok[o->run] / (x * x);
+        if (o->run == run || y <= 0) continue;
+        a[n] = o->p, a[most + n] = padd(o->p, o->d), w[n++] = y, *all += y;
+    }
+    return procrustes(a, a + most, w, n, 0.7, 1.4);
+}
+
+static int strands_vote(gap *g, int key) {
+    const parts *pp = &g->pp[key];
+    const motion *H = &g->held[key];
+    const strand *S = g->st[key];
+    const int z = g->back - 1, ns = g->nst[key], every = 4;
+    int nv = 0, nr = 0, tot = 0, cap = 0, rc = -1, nf = 0;
+    vote *V = NULL;
+    for (int si = 0; si < ns; si++) tot += S[si].n;
+    int *run = malloc(sizeof(int) * (size_t)(tot + 1)), *o0 = malloc(sizeof(int) * (size_t)(ns + 1)), *side = malloc(sizeof(int) * 2 * (size_t)(tot + 1));
+    int *at = calloc((size_t)pp->n + 2, sizeof(int)), *of = NULL, *aat = calloc((size_t)pp->n + 2, sizeof(int)), *aof = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1)), *fi = malloc(sizeof(int) * (size_t)(H->nv + 1));
+    unsigned char *sure = calloc((size_t)H->nv + 1, 1);
+    double *ok = NULL, *w = NULL;
+    pt *a = NULL, *fp = malloc(sizeof(pt) * (size_t)(H->nv + 1)), *ep = NULL, *et = NULL;
+    grid ge, gf;
+    memset(&ge, 0, sizeof ge), memset(&gf, 0, sizeof gf);
+    if (!run || !o0 || !side || !at || !aat || !aof || !fi || !sure || !fp) goto done;
+    /* the parts on both sides of each point that do not lie behind; the stretches, and their votes */
+    for (int si = 0, o = 0; si < ns; o += S[si++].n) {
+        const strand *q = &S[si];
+        pt was = P(0, 0), d;
+        o0[si] = o;
+        for (int i = 0; i < q->n; i++) {
+            int *s = side + 2 * (o + i);
+            part_sides(pp, q->p[i], track_way(q->p, q->n, q->closed, i), q->w[2 * i], &s[0], &s[1]);
+            for (int e = 0; e < 2; e++)
+                if (s[e] >= 0 && z >= 0 && g->pl[key][s[e]] == z) s[e] = -1;
+        }
+        for (int i = 0, from = 0; i < q->n; i++) {
+            int has = q->how[i] != GO_BEHIND && strand_goes(g, q, key, i, &d);
+            run[o + i] = !has ? -1 : i && run[o + i - 1] >= 0 && pd2(d, was) < 4 * g->step * g->step ? run[o + i - 1] : nr++;
+            was = d;
+            if (!has) continue;
+            if (!i || run[o + i] != run[o + i - 1]) from = i;
+            if ((i - from) % every != every / 2 && !((i == q->n - 1 || i == from) && i - from < every / 2)) continue;
+            const int *s = side + 2 * (o + i);
+            if (s[0] < 0 && s[1] < 0) continue;
+            vote *nw = xgrow(V, &cap, nv + 1, sizeof(vote));
+            if (!nw) goto done;
+            V = nw, V[nv++] = (vote){q->p[i], d, track_way(q->p, q->n, q->closed, i), run[o + i], si, i, {s[0], s[1] == s[0] ? -1 : s[1]}};
+        }
+    }
+    ok = malloc(sizeof(double) * 5 * (size_t)(nr + 1)), of = malloc(sizeof(int) * 2 * (size_t)(nv + 1));
+    if (!ok || !of) goto done;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int v = 0; v < nv; v++)
+            for (int e = 0; e < 2; e++) {
+                if (V[v].s[e] < 0) continue;
+                if (pass) of[at[V[v].s[e] + 1]++] = v;
+                else at[V[v].s[e] + 2]++;
+            }
+        for (int s = 0; s < pp->n && !pass; s++) at[s + 2] += at[s + 1];
+    }
+    double *sum = ok + nr + 1, *num = ok + 2 * (nr + 1), *way = ok + 3 * (nr + 1), *got = ok + 4 * (nr + 1);
+    for (int r = 0; r < nr; r++) ok[r] = 1, way[r] = 0;
+    for (int round = 0; round < 8; round++) {
+        for (int r = 0; r < nr; r++) sum[r] = num[r] = 0;
+        for (int v = 0; v < nv; v++) {
+            double most = 0, all;
+            for (int e = 0; e < 2; e++)
+                if (V[v].s[e] >= 0) most = fmax(most, vote_agrees(&V[v], V, at, of, V[v].s[e], ok, g->h, &all));
+            sum[V[v].run] += most, num[V[v].run]++;
+        }
+        for (int r = 0; r < nr; r++) {
+            double x = got[r] = num[r] > 0 ? sum[r] / num[r] : 1;
+            x = clampd((x - 0.35) / 0.3, 0, 1), ok[r] = x * x * (3 - 2 * x);
+        }
+    }
+    /* one that does not agree is wrong where the way the others go tells as well of what the other key has: there is a line there
+     * that runs the same way, or it has gone out of the frame, or in behind something */
+    {
+        const strand *O = g->st[!key];
+        int m = 0, most = 0;
+        for (int si = 0; si < g->nst[!key]; si++) m += O[si].n;
+        for (int s = 0; s < pp->n; s++) most = at[s + 1] - at[s] > most ? at[s + 1] - at[s] : most;
+        ep = malloc(sizeof(pt) * (size_t)(m + 1)), et = malloc(sizeof(pt) * (size_t)(m + 1)), a = malloc(sizeof(pt) * 2 * (size_t)(most + 1)), w = malloc(sizeof(double) * (size_t)(most + 1));
+        if (!ep || !et || !a || !w) goto done;
+        m = 0;
+        for (int si = 0; si < g->nst[!key]; si++)
+            for (int i = 0; i < O[si].n; i++) ep[m] = O[si].p[i], et[m++] = track_way(O[si].p, O[si].n, O[si].closed, i);
+        if (grid_build(&ge, ep, m, 4 * g->step)) goto done;
+        const float *vb = g->A->info.viewbox;
+        for (int v = 0; v < nv; v++) {
+            double most_d = 0, all[2] = {0, 0};
+            if (got[V[v].run] >= 0.5) continue;
+            for (int e = 0; e < 2; e++)
+                if (V[v].s[e] >= 0) vote_agrees(&V[v], V, at, of, V[v].s[e], ok, g->h, &all[e]);
+            int e = all[1] > all[0];
+            if (V[v].s[e] < 0) continue;
+            simil T = votes_move(V, at, of, V[v].s[e], V[v].run, ok, g->h, V[v].p, a, w, &most_d);
+            if (most_d <= 0) continue;
+            pt t = V[v].t, q = sim_apply(&T, V[v].p), c = padd(V[v].p, pmul(P(-t.y, t.x), (e ? -1 : 1) * (0.5 * S[V[v].st].w[2 * V[v].i] + 2.4 * g->step)));
+            double l = sqrt(T.lr * T.lr + T.li * T.li);
+            float x[3], y[3];
+            int is = q.x < vb[0] || q.y < vb[1] || q.x > vb[0] + vb[2] || q.y > vb[1] + vb[3] || grid_nn(&ge, ep, et, NULL, 0, q, prot(t, T.lr / l, T.li / l), 3 * g->step, 0.85) >= 0;
+            if (!is && ground_at(&g->gr[key], c, x) == 1) {
+                int there = ground_at(&g->gr[!key], sim_apply(&T, c), y);
+                is = there != 1 || (x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]) > 2.25 * FEW_R * FEW_R;
+            }
+            way[V[v].run] += is;
+        }
+    }
+    for (int r = 0; r < nr; r++) ok[r] = got[r] >= 0.5 || 2 * way[r] < num[r];
+    /* the anchors that are sure, by part, and all of them */
+    for (int k = 0; k < g->nrail[key]; k++) {
+        const rail *r = &g->rails[key][k];
+        for (int y = 0; y < r->na && r->st >= 0; y++) {
+            int i = rail_anchor(r, y), x = o0[r->st] + i, v = r->a0 + y;
+            sure[v] = S[r->st].how[i] == GO_TRACK && run[x] >= 0 && ok[run[x]] && (side[2 * x] >= 0 || side[2 * x + 1] >= 0);
+            if (sure[v]) fp[nf] = H->va[v], fi[nf++] = v;
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int v = 0; v < H->nv; v++)
+            for (int e = 0; e < 2; e++) {
+                int s = g->hside[key][2 * v + e];
+                if (!sure[v] || s < 0 || (e && s == g->hside[key][2 * v])) continue;
+                if (pass) aof[aat[s + 1]++] = v;
+                else aat[s + 2]++;
+            }
+        for (int s = 0; s < pp->n && !pass; s++) aat[s + 2] += aat[s + 1];
+    }
+    if (nf > 0 && grid_build(&gf, fp, nf, g->h)) goto done;
+    int *list = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1));
+    if (!list) goto done;
+    for (int si = 0; si < ns; si++) {
+        strand *q = &g->st[key][si];
+        int any = 0;
+        for (int i = 0; i < q->n; i++) {
+            int r = run[o0[si] + i], k = q->tk[i];
+            const track *t = k >= 0 ? &g->tv.t[k] : NULL;
+            if (q->how[i] == GO_BEHIND || (r >= 0 && ok[r]) || (t && (t->who || t->nrv)) || nf < 3) continue;
+            q->how[i] = GO_PART, any = 1;
+        }
+        if (!any) continue;
+        if (!(q->anc = calloc((size_t)q->n * IB_K, sizeof(int))) || !(q->aw = calloc((size_t)q->n * IB_K, sizeof(double)))) {
+            free(list);
+            goto done;
+        }
+        for (int i = 0; i < q->n; i++) {
+            if (q->how[i] != GO_PART) continue;
+            int s[2] = {-1, -1}, n = 0;
+            for (int d = 0; d < q->n && s[0] < 0 && s[1] < 0 && d <= 6; d++)
+                for (int e = -1; e <= 1; e += 2)
+                    if (i + e * d >= 0 && i + e * d < q->n && s[0] < 0 && s[1] < 0) s[0] = side[2 * (o0[si] + i + e * d)], s[1] = side[2 * (o0[si] + i + e * d) + 1];
+            for (int e = 0; e < 2; e++)
+                if (s[e] >= 0 && !(e && s[1] == s[0])) memcpy(list + n, aof + aat[s[e]], sizeof(int) * (size_t)(aat[s[e] + 1] - aat[s[e]])), n += aat[s[e] + 1] - aat[s[e]];
+            if (anchors_among(H, list, n, NULL, q->p[i], q->anc + (size_t)i * IB_K, q->aw + (size_t)i * IB_K) >= 3) continue;
+            near_anchors(&gf, fp, q->p[i], g->h * g->h, q->anc + (size_t)i * IB_K, q->aw + (size_t)i * IB_K);
+            for (int j = 0; j < IB_K; j++) q->anc[(size_t)i * IB_K + j] = fi[q->anc[(size_t)i * IB_K + j]];
+        }
+    }
+    free(list);
+    if (getenv("B1U_IB_LID")) {
+        for (int r = 0; r < nr; r++) {
+            int x = 0, si = 0, n = 0;
+            if (ok[r]) continue;
+            while (run[x] != r) x++;
+            while (si + 1 < ns && o0[si + 1] <= x) si++;
+            while (x + n < tot && run[x + n] == r) n++;
+            pt b = S[si].p[x - o0[si]], c = S[si].p[x - o0[si] + n - 1];
+            fprintf(stderr, "ib: key %d line %d points %d-%d (%.0f,%.0f)-(%.0f,%.0f) do not go with their part: %.2f agree\n", key + 1, si, x - o0[si], x - o0[si] + n - 1, b.x, b.y, c.x, c.y, got[r]);
+        }
+    }
+    rc = 0;
+done:
+    free(run), free(o0), free(side), free(at), free(of), free(aat), free(aof), free(fi), free(sure), free(ok), free(w), free(a), free(fp), free(ep), free(et), free(V);
+    grid_free(&ge), grid_free(&gf);
+    return rc;
 }
 
 /* the points of a key's colours that lie behind go with that, all but those on a line with the same on both sides that does
@@ -12870,7 +13190,7 @@ static void skins_behind(gap *g, int key) {
         for (int j = 0; j < f->n && !f->f; j++) {
             const rail *r = f->tk[j] >= 0 ? &g->rails[key][f->tk[j]] : NULL;
             if (i >= g->nback[key]) f->ly[j] = -1;
-            else if (!r || rail_behind(g, key, r) || !sides_behind(g, key, r->p[f->tj[j]], track_way(r->p, r->n, r->closed, f->tj[j]), r->st >= 0 ? g->st[key][r->st].w[2 * f->tj[j]] : 0)) f->ly[j] = (signed char)z;
+            else if (!r || rail_behind(g, key, r, f->tj[j]) || !sides_behind(g, key, r->p[f->tj[j]], track_way(r->p, r->n, r->closed, f->tj[j]), r->st >= 0 ? g->st[key][r->st].w[2 * f->tj[j]] : 0)) f->ly[j] = (signed char)z;
         }
     }
 }
@@ -12889,7 +13209,8 @@ static int strand_place(gap *g, const strand *z, int key, double u, int under, p
         if (under) vis[i] = !t || t->kind != TK_PAIR || !(sample_in(t, j, 1) && sample_in(t, (j + 1) % t->n, 1));
         else if (t) vis[i] = g->drawn[k] && g->tvis[g->pos0[k] + (z->tu[i] < 0.5 ? j : (j + 1) % t->n)];
         w[i] = z->w[2 * i] + (z->w[2 * i + 1] - z->w[2 * i]) * f;
-        if (z->bl && !(t && g->bl[k])) q[i] = sim_apply(&g->ly.at[key][g->back - 1], z->p[i]);
+        if (z->how[i] == GO_BEHIND && !(t && g->bl[k])) q[i] = sim_apply(&g->ly.at[key][g->back - 1], z->p[i]);
+        else if (z->how[i] == GO_PART) q[i] = z->at ? z->at[i] : z->p[i], vis[i] = !under;
         else if (t && g->drawn[k]) {
             const pt *o = g->pos + g->pos0[k];
             int lo = 0, hi = t->n - 1;
@@ -13034,23 +13355,31 @@ static int strands_at(gap *g, int key, double u, int own) {
             int k = g->st[key][si].tk[i];
             if (k >= 0 && !g->drawn[k] && !g->tv.t[k].rim) line_place(g, k, u), g->drawn[k] = 3;
         }
+    for (int si = 0; si < g->nst[key]; si++) {
+        strand *z = &g->st[key][si];
+        if (!z->at && !(z->at = malloc(sizeof(pt) * (size_t)(z->n + 1)))) goto done;
+        for (int i = 0; i < z->n; i++)
+            if (z->how[i] == GO_PART) z->at[i] = z->p[i];
+        if (strand_place(g, z, key, u, 0, z->at, w, g->vis) < 0) free(z->at), z->at = NULL;
+    }
+    rails_place(g, key);
+    for (int si = 0; si < g->nst[key]; si++) { /* (those that ride do so on others that do not) */
+        const strand *z = &g->st[key][si];
+        const motion *H = &g->held[key];
+        for (int i = 0; i < z->n && z->at && z->anc; i++)
+            if (z->how[i] == GO_PART) z->at[i] = ride(H, z->anc + (size_t)i * IB_K, z->aw + (size_t)i * IB_K, H->va, z->p[i], H->x);
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (int si = 0; si < g->nst[key]; si++) {
             strand *z = &g->st[key][si];
             const int n = z->n;
-            if (pass && (z->bl || !z->at)) continue;
-            if (!pass) {
-                if (!z->at && !(z->at = malloc(sizeof(pt) * (size_t)(n + 1)))) goto done;
-                if (strand_place(g, z, key, u, 0, z->at, w, g->vis) < 0) {
-                    free(z->at), z->at = NULL;
-                    continue;
-                }
-                if (z->bl) continue;
-            }
+            int front = 0;
+            for (int i = 0; i < n && !front; i++) front = z->how[i] != GO_BEHIND;
+            if (!front || !z->at) continue;
             for (int i = 0; i < n; i++) {
                 const track *t = z->tk[i] >= 0 ? &g->tv.t[z->tk[i]] : NULL;
                 d[i] = psub(z->at[i], z->p[i]);
-                sure[i] = !t || !g->drawn[z->tk[i]] ? 0.1 : t->kind == TK_PAIR && sample_in(t, z->tj[i], 1) && sample_in(t, (z->tj[i] + 1) % t->n, 1) ? 1 : 0.25;
+                sure[i] = z->how[i] == GO_BEHIND ? 100 : !t || !g->drawn[z->tk[i]] || z->how[i] == GO_PART ? 0.1 : t->kind == TK_PAIR && sample_in(t, z->tj[i], 1) && sample_in(t, (z->tj[i] + 1) % t->n, 1) ? 1 : 0.25;
             }
             if (!pass) {
                 for (int i = n > 2 ? 2 : 0; i < n; i += 4) V.p[V.n] = z->p[i], V.d[V.n] = d[i], V.sure[V.n] = sure[i], V.z[V.n++] = si;
@@ -13068,7 +13397,7 @@ static int strands_at(gap *g, int key, double u, int own) {
                 pt q = padd(z->p[i], d[i]), e = psub(q, z->at[i]);
                 int k = z->tk[i];
                 z->at[i] = q;
-                if (!own || k < 0 || !g->drawn[k]) continue;
+                if (!own || k < 0 || !g->drawn[k] || z->how[i] != GO_TRACK) continue;
                 int j0 = g->pos0[k] + z->tj[i], j1 = g->pos0[k] + (z->tj[i] + 1) % g->tv.t[k].n;
                 off[j0] = padd(off[j0], pmul(e, 1 - z->tu[i])), sw[j0] += 1 - z->tu[i], off[j1] = padd(off[j1], pmul(e, z->tu[i])), sw[j1] += z->tu[i];
                 any = 1;
@@ -13148,11 +13477,11 @@ static int skins_build(gap *g, int arcs) {
         const drawing *d = key ? g->B : g->A;
         const motion *H = &g->held[key];
         const int np = g->pp[key].n;
-        linepts L;
+        linepts *L = &g->lp[key];
         grid gv;
-        memset(&L, 0, sizeof L), memset(&gv, 0, sizeof gv);
+        memset(&gv, 0, sizeof gv);
         g->sk[key] = calloc((size_t)d->nsh + 1, sizeof(skin)), g->fills[key] = malloc(sizeof(skin *) * (size_t)(d->nsh + 1));
-        int so = 0, bad = !g->sk[key] || !g->fills[key] || strands_build(g, key) || rails_build(g, key, &L) || (H->nv > 0 && grid_build(&gv, H->va, H->nv, g->h));
+        int so = 0, bad = !g->sk[key] || !g->fills[key] || strands_build(g, key) || rails_build(g, key, L) || (H->nv > 0 && grid_build(&gv, H->va, H->nv, g->h));
         int *at = calloc((size_t)np + 2, sizeof(int)), *of = malloc(sizeof(int) * 2 * (size_t)(H->nv + 1)); /* each part's anchors */
         bad = bad || !at || !of;
         for (int pass = 0; pass < 2 && !bad; pass++) {
@@ -13177,17 +13506,19 @@ static int skins_build(gap *g, int arcs) {
             z->anc = calloc(n * IB_K, sizeof(int)), z->aw = calloc(n * IB_K, sizeof(double)), z->ly = calloc(n, 1);
             bad = bad || !z->tk || !z->tj || !z->tu || !z->ta || !z->tn || !z->anc || !z->aw || !z->ly;
             if (bad) break;
-            if ((bad = skin_bind(g, z, key, &L))) break;
+            if ((bad = skin_bind(g, z, key, L))) break;
             if (H->nv > 0) skin_anchors(g, key, z, at, of, &gv);
             if (z->n > most) most = z->n;
         }
-        linepts_free(&L), grid_free(&gv), free(at), free(of);
+        grid_free(&gv), free(at), free(of);
         if (bad) return -1;
     }
     if (skins_layers(g)) return -1;
-    for (int key = 0; key < 2 && g->back; key++) {
+    for (int key = 0; key < 2 && g->back; key++)
         if (strands_behind(g, key)) return -1;
-        skins_behind(g, key);
+    for (int key = 0; key < 2; key++) {
+        if (strands_vote(g, key)) return -1;
+        if (g->back) skins_behind(g, key);
     }
     int tot = 0;
     for (int k = 0; k < g->tv.n; k++) tot += g->tv.t[k].n;
@@ -13513,6 +13844,12 @@ static void tracks_visible(gap *g, double uc) {
  * shows (D) */
 enum { LN_FRONT, LN_BEHIND, LN_UNDER };
 
+/* whether a point of a line is of those */
+static int strand_with(const strand *z, int i, int which) {
+    int behind = z->how[i] == GO_BEHIND;
+    return which == LN_UNDER ? behind : (behind && !(z->up && z->up[i])) == (which == LN_BEHIND);
+}
+
 static int put_ink_lines(gap *g, sbuf *sb, double uc, int which, const inkdraw *D, double tol) {
     const int half = uc >= 0.5, key = which == LN_UNDER ? !half : half;
     const drawing *d = key ? g->B : g->A;
@@ -13527,13 +13864,15 @@ static int put_ink_lines(gap *g, sbuf *sb, double uc, int which, const inkdraw *
         const strand *z = &g->st[key][si];
         unsigned char *v = g->vis;
         const int n = z->n;
-        if (which == LN_FRONT ? z->bl && !z->up : !z->bl) continue;
+        int some = 0;
+        for (int i = 0; i < n && !some; i++) some = strand_with(z, i, which);
+        if (!some) continue;
         int nv = strand_place(g, z, key, uc, which == LN_UNDER, q, w, v);
         if (z->at && which != LN_UNDER) strand_whole(g, z, q, v);
-        if (which != LN_UNDER && z->up) { /* what of it goes over what is in front, or under it */
+        if (z->bl && nv > 0) { /* what of it goes over what is in front, or under it */
             nv = 0;
             for (int i = 0; i < n; i++) {
-                if (z->up[i] != (which == LN_FRONT)) v[i] = v[i] & 1 ? 8 : 0;
+                if (!strand_with(z, i, which)) v[i] = (unsigned char)(v[i] & 1 ? 8 | (v[i] & 4) : v[i] & 4);
                 nv += v[i] & 1;
             }
         }
