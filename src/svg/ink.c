@@ -334,6 +334,70 @@ static void clean(sheet *S, const float *C, double faint) {
     free(q), free(vis);
 }
 
+/* takes in what joins the ink and is darker than w there: e, the lightness under which a sample is ink,
+ * is w from then on */
+static void join_ink(sheet *S, const float *w, float *e, int *q) {
+    const int W = S->W, H = S->H;
+    int n = 0;
+    for (size_t i = 0; i < S->n; i++)
+        if (S->m[i]) q[n++] = (int)i;
+    for (int j = 0; j < n; j++) {
+        const int x = q[j] % W, y = q[j] / W;
+        for (int k = 0; k < 8; k++) {
+            const int xx = x + NX[k], yy = y + NY[k];
+            if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+            const size_t a = (size_t)yy * W + xx;
+            if (S->m[a] || S->V[a] >= w[a]) continue;
+            S->m[a] = 1, e[a] = w[a], q[n++] = (int)a;
+        }
+    }
+}
+
+/* An outline of something nearly as dark as the ink (black hair before a bright wall) stands out from
+ * it by little, now more and now less than ink is asked to. So it is followed: from where it is ink on
+ * along the thing's edge, for as long as it can be told from it at all. And where the thing itself is
+ * no wider than a few lines and as dark as the outline that leads there (the tip of a lock), all of it
+ * is ink. e: the lightness under which a sample is ink; C, hi: the lightness with its thin dark places
+ * filled, and the lightest within R samples; ink: how light the ink is; cmin: by how much a thin dark
+ * place is darker than what is beside it */
+static void follow_ink(sheet *S, const float *C, const float *hi, float ink, float cmin, int R, float *e) {
+    const float NONE = 1000, *V = S->V;
+    const int W = S->W, H = S->H;
+    float *lo = malloc(sizeof(float) * S->n), *w = malloc(sizeof(float) * S->n), *t = malloc(sizeof(float) * S->n), *D = malloc(sizeof(float) * S->n);
+    int *q = malloc(sizeof(int) * S->n), n = 0;
+    extreme(V, W, H, R, -1, lo, t);
+    for (size_t i = 0; i < S->n; i++) { /* the middles of such outlines */
+        const float off = C[i] - ink, low = C[i] - V[i];
+        w[i] = 3 * V[i] <= 2 * lo[i] + C[i] && off > 0 && hi[i] - C[i] > 2 * off && low > 0.5f && low > 0.06f * off ? V[i] : NONE;
+    }
+    extreme(w, W, H, 2 * R, -1, D, t); /* (so far that a gap of up to four units closes) */
+    for (size_t i = 0; i < S->n; i++) w[i] = D[i] < NONE ? 0.5f * (hi[i] + D[i]) : 0;
+    join_ink(S, w, e, q);
+    /* the tips: D, the lightness with what is up to about four units wide filled; w, how dark the
+     * outline was that led to a sample; t, the places as dark as it */
+    extreme(V, W, H, 2 * R, 1, w, t), extreme(w, W, H, 2 * R, -1, D, t);
+    for (size_t i = 0; i < S->n; i++) {
+        t[i] = NONE, w[i] = lo[i];
+        if (S->m[i]) q[n++] = (int)i;
+    }
+    for (int j = 0; j < n; j++) {
+        const int x = q[j] % W, y = q[j] / W;
+        for (int k = 0; k < 8; k++) {
+            const int xx = x + NX[k], yy = y + NY[k];
+            if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+            const size_t a = (size_t)yy * W + xx;
+            if (S->m[a] || t[a] < NONE || V[a] > w[q[j]] + 2.5f || D[a] - V[a] <= cmin || D[a] - V[a] <= 2 * (V[a] - ink)) continue;
+            t[a] = V[a], w[a] = w[q[j]], q[n++] = (int)a;
+        }
+    }
+    for (size_t i = 0; i < S->n; i++)
+        if (t[i] < NONE && !S->m[i]) S->m[i] = 1, e[i] = t[i] + 1;
+    extreme(t, W, H, R, -1, D, w);
+    for (size_t i = 0; i < S->n; i++) w[i] = D[i] < NONE ? 0.5f * (hi[i] + D[i]) : 0;
+    join_ink(S, w, e, q);
+    free(q), free(lo), free(w), free(t), free(D);
+}
+
 /* the ink: thin lines, what is darker than half way between a thin dark place's own darkest and
  * what is beside it, where those differ enough for the detail asked; and what is as dark as the
  * lines' ink, out to half way to the lightest within a unit of it */
@@ -357,8 +421,10 @@ static void find_ink(sheet *S, float det) {
         float e = level, a = 0.5f * (C[i] + lo[i]), b = 0.5f * (hi[i] + lo[i]);
         if (C[i] - lo[i] > cmin && a > e) e = a;
         if (lo[i] < level && b > e) e = b;
-        t[i] = V[i] - e, S->m[i] = V[i] < e;
+        t[i] = e, S->m[i] = V[i] < e;
     }
+    follow_ink(S, C, hi, ink, cmin, R, t);
+    for (size_t i = 0; i < S->n; i++) t[i] = V[i] - t[i];
     clean(S, C, 24 - 8 * det);
     for (size_t i = 0; i < S->n; i++)
         if (S->m[i] != (t[i] < 0)) t[i] = S->m[i] ? -1 : 1; /* what was dropped or filled */
